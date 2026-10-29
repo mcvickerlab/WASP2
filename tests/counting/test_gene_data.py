@@ -209,6 +209,7 @@ def test_rna_counting_matches_archive(rna_counts, monkeypatch, with_gt, order, t
 @pytest.mark.parametrize("pc", [0, 1])
 @pytest.mark.parametrize("model", ["single", "linear"])
 @pytest.mark.parametrize("grouping", ["exon_id", "gene_id"])
+@pytest.mark.historical_reference
 def test_rna_grouping_cli_matches_archive(tmp_path, rna_counts, phased, pc, model, grouping):
     bam, frame = rna_counts
     measured = make_count_df(str(bam), frame)

@@ -35,6 +35,7 @@ REFERENCE = json.loads(
 @pytest.mark.parametrize("phased", [False, True])
 @pytest.mark.parametrize("pc", [0, 1])
 @pytest.mark.parametrize("min_count", [0, 10, 20])
+@pytest.mark.historical_reference
 def test_live_single_cell_archive_matrix(scenario, mode, phased, pc, min_count):
     from scipy.sparse import csr_matrix
 
@@ -122,6 +123,7 @@ def test_single_cell_phasing_requires_exact_archived_genotype_set(
 
 @pytest.mark.parametrize("sample", [None, "sample1"])
 @pytest.mark.parametrize("mode", ["single", "shared", "different"])
+@pytest.mark.historical_reference
 def test_mixed_phasing_matches_unphased_archived_inference(sample, mode):
     historical = single_cell_counts()
     historical.obs["sample1"] = ["0|1", "1|0", "0/1", "1/0", "0|1", "1|0"]
@@ -184,6 +186,7 @@ def test_missing_genotypes_force_unphased_and_missing_groups_fail(phased):
 @pytest.mark.parametrize("unit", ["snv", "atac", "rna"])
 @pytest.mark.parametrize("phased", [False, True])
 @pytest.mark.parametrize("pc", [0, 1])
+@pytest.mark.historical_reference
 def test_bulk_archive_parity(tmp_path, unit, phased, pc):
     region = {"snv": None, "atac": "region", "rna": "gene"}[unit]
     counts = bulk_counts().drop(
@@ -206,24 +209,6 @@ def test_bulk_archive_parity(tmp_path, unit, phased, pc):
         )
         .rename(columns={"variant": "region", "gene": "region"})
     )
-    # Preserve the independently frozen wide-DataFrame oracle as a distinct contract.
-    import wasp2_rust
-
-    wide = wasp2_rust.analyze_imbalance_run(
-        str(count_file),
-        method="single",
-        phased=phased,
-        region_col=region,
-        pseudocount=pc,
-        numeric_policy="wide",
-    )
-    assert (
-        compare_frames(
-            pd.DataFrame(REFERENCE["bulk"][f"{unit}/{phased}/{pc}"]),
-            pd.DataFrame(wide["results"]),
-        )["status"]
-        == "PASS"
-    )
     actual = pd.read_csv(output, sep="\t")
     comparison = compare_frames(expected, actual)
     assert comparison["status"] == "PASS", comparison
@@ -234,6 +219,7 @@ def test_bulk_archive_parity(tmp_path, unit, phased, pc):
     "unit,phased", [("snv", False), ("snv", True), ("atac", False), ("rna", False)]
 )
 @pytest.mark.parametrize("pc", [0, 1])
+@pytest.mark.historical_reference
 def test_linear_shape_adapted_reference(tmp_path, unit, phased, pc):
     # The fixture records the reference-only adaptations. Phased multi-SNP
     # linear results are excluded because the archive silently ignored phasing.
@@ -259,23 +245,6 @@ def test_linear_shape_adapted_reference(tmp_path, unit, phased, pc):
             str(count_file), method="linear", phased=phased, region_col=region, pseudocount=pc
         )
         .rename(columns={"variant": "region", "gene": "region"})
-    )
-    import wasp2_rust
-
-    wide = wasp2_rust.analyze_imbalance_run(
-        str(count_file),
-        method="linear",
-        phased=phased,
-        region_col=region,
-        pseudocount=pc,
-        numeric_policy="wide",
-    )
-    assert (
-        compare_frames(
-            pd.DataFrame(REFERENCE["linear"][f"{unit}/{phased}/{pc}"]),
-            pd.DataFrame(wide["results"]),
-        )["status"]
-        == "PASS"
     )
     comparison = compare_frames(expected, pd.read_csv(output, sep="\t"))
     assert comparison["status"] == "PASS", comparison
@@ -449,3 +418,32 @@ def test_single_cell_precision_never_wraps_uint64(overflow):
         prepare_inference_counts(
             np.array([ref], dtype=np.uint64), np.array([alt], dtype=np.uint64), pc
         )
+
+
+@pytest.mark.rust
+@pytest.mark.parametrize(
+    "section,key", [(section, key) for section in ["bulk", "linear"] for key in REFERENCE[section]]
+)
+def test_bulk_frozen_wide_reference_all_supported_runtimes(tmp_path, section, key):
+    """Frozen archived DataFrame outputs remain independent of the active SciPy."""
+    import wasp2_rust
+
+    unit, phase, pc = key.split("/")
+    region = {"snv": None, "atac": "region", "rna": "gene"}[unit]
+    counts = bulk_counts().drop(
+        columns=["region", "gene"] if unit == "snv" else ["gene"] if unit == "atac" else ["region"]
+    )
+    path = tmp_path / "counts.tsv"
+    counts.to_csv(path, sep="\t", index=False)
+    actual = wasp2_rust.analyze_imbalance_run(
+        str(path),
+        method="single" if section == "bulk" else "linear",
+        phased=phase == "True",
+        region_col=region,
+        pseudocount=int(pc),
+        numeric_policy="wide",
+    )
+    comparison = compare_frames(
+        pd.DataFrame(REFERENCE[section][key]), pd.DataFrame(actual["results"])
+    )
+    assert comparison["status"] == "PASS", comparison

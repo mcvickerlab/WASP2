@@ -17,7 +17,6 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
-import scipy
 from scipy.special import expit
 from scripts.compare_archive_analysis import (
     adapt_linear_reference,
@@ -33,14 +32,11 @@ METADATA = json.loads((FIXTURES / "metadata.json").read_text())
 
 
 @pytest.mark.rust
-@pytest.mark.skipif(
-    (np.__version__, scipy.__version__) != ("1.26.4", "1.13.1"),
-    reason="Full historical matrix uses the pinned NumPy/SciPy environment (Python 3.11 CI)",
-)
 @pytest.mark.parametrize("unit", ["snv", "peak"])
 @pytest.mark.parametrize("model", ["single", "linear"])
 @pytest.mark.parametrize("phased", [False, True])
 @pytest.mark.parametrize("pc", [0, 1])
+@pytest.mark.historical_reference
 def test_full_public_atac_matrix(tmp_path, unit, model, phased, pc, record_property):
     import wasp2_rust
 

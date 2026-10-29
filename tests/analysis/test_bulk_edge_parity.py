@@ -17,6 +17,7 @@ from analysis.run_analysis_per_donor import run_per_donor_analysis
 @pytest.mark.parametrize("gt", ["0|0", "1|1"])
 @pytest.mark.parametrize("pc", [0, 1])
 @pytest.mark.parametrize("scope", [None, "per-donor", "global"])
+@pytest.mark.historical_reference
 def test_mixed_numeric_genotypes_match_python(tmp_path, gt, pc, scope):
     import wasp2_rust
 
@@ -86,6 +87,7 @@ def test_malformed_mixed_genotypes_fail_like_python(tmp_path, gt, scope):
 @pytest.mark.parametrize("orientation", ["0|1", "1|0"])
 @pytest.mark.parametrize("model", ["single", "linear"])
 @pytest.mark.parametrize("pc", [0, 1])
+@pytest.mark.historical_reference
 def test_numeric_gt_duplicates_preserve_pre_dedup_phase_decision(
     tmp_path, scope, orientation, model, pc
 ):

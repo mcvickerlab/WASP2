@@ -227,6 +227,27 @@ fn betaln_positive(mut a: f64, mut b: f64) -> f64 {
     y.abs().ln()
 }
 
+/// Batched positive-domain primitive shared with Python inference. This keeps
+/// special-function arithmetic independent of the installed SciPy release.
+pub(crate) fn betaln_batch(left: &[f64], right: &[f64]) -> Result<Vec<f64>> {
+    if left.len() != right.len() {
+        bail!("betaln operands must have matching lengths");
+    }
+    left.iter()
+        .zip(right)
+        .map(|(&a, &b)| {
+            if !a.is_finite() || !b.is_finite() || a <= 0.0 || b <= 0.0 {
+                bail!("betaln operands must be finite and positive");
+            }
+            let value = betaln_positive(a, b);
+            if !value.is_finite() {
+                bail!("betaln result exceeds the supported finite range");
+            }
+            Ok(value)
+        })
+        .collect()
+}
+
 /// NumPy 1.26.4 contiguous float64 pairwise reduction (128-value blocks).
 /// Source: numpy/core/src/umath/loops_utils.h.src; see NUMPY-LICENSE.txt.
 pub(crate) fn numpy_sum(values: &[f64]) -> f64 {

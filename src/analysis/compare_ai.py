@@ -11,10 +11,11 @@ import pandas as pd
 from anndata import AnnData
 from numpy.typing import NDArray
 from scipy.optimize import OptimizeResult, minimize_scalar
-from scipy.stats import betabinom, chi2, false_discovery_control
+from scipy.stats import chi2, false_discovery_control
 
 # Local imports
 from .as_analysis import (
+    beta_binomial_logpmf,
     clamp_rho,
     opt_phased_new,
     opt_prob,
@@ -134,7 +135,7 @@ def get_compared_imbalance(
         rho_safe = float(clamp_rho(rho))  # Prevent division by zero (Issue #228)
         return float(
             -np.sum(
-                betabinom.logpmf(
+                beta_binomial_logpmf(
                     ref_data,
                     n_data,
                     (0.5 * (1 - rho_safe) / rho_safe),
@@ -447,7 +448,7 @@ def get_compared_imbalance_diff_snps(
         rho_safe = float(clamp_rho(rho))  # Prevent division by zero (Issue #228)
         return float(
             -np.sum(
-                betabinom.logpmf(
+                beta_binomial_logpmf(
                     ref_data,
                     n_data,
                     (0.5 * (1 - rho_safe) / rho_safe),

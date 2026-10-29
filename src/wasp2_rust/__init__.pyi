@@ -9,6 +9,10 @@ __htslib_version__: str
 
 from typing import TypedDict
 
+def compat_betaln(left: list[float], right: list[float]) -> list[float]:
+    """Internal batched SciPy 1.13 positive-domain log-beta primitive."""
+    ...
+
 class UnifiedStats(TypedDict):
     """Statistics from unified pipeline execution."""
 

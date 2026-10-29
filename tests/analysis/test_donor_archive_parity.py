@@ -36,6 +36,7 @@ def csv_fit_counts(frame):
 @pytest.mark.parametrize("unit,phased", [("snv", False), ("feature", False), ("feature", True)])
 @pytest.mark.parametrize("dispersion_scope", ["global", "per-donor"])
 @pytest.mark.parametrize("pc", [0, 1])
+@pytest.mark.historical_reference
 def test_donor_results_match_separate_archived_python(tmp_path, unit, phased, dispersion_scope, pc):
     base = bulk_counts().drop(columns="gene")
     counts = pd.concat([base.assign(donor_id="donorA"), base.assign(donor_id="donorB")])
@@ -79,6 +80,7 @@ def test_donor_results_match_separate_archived_python(tmp_path, unit, phased, di
 
 
 @pytest.mark.rust
+@pytest.mark.historical_reference
 def test_donor_default_pseudocount_matches_python(tmp_path):
     counts = bulk_counts().drop(columns="gene").assign(donor_id="donorA")
     count_file = tmp_path / "counts.tsv"
@@ -101,6 +103,7 @@ def test_donor_default_pseudocount_matches_python(tmp_path):
 @pytest.mark.parametrize("phased", [False, True])
 @pytest.mark.parametrize("pc", [0, 1])
 @pytest.mark.parametrize("model", ["single", "linear"])
+@pytest.mark.historical_reference
 def test_overlapping_donor_features_match_python(tmp_path, dispersion_scope, phased, pc, model):
     """Preserve Python observation weights with heterogeneous donors and overlaps."""
     import contextlib
@@ -238,6 +241,7 @@ def test_overlapping_donor_features_match_python(tmp_path, dispersion_scope, pha
         ("informative", None),
     ],
 )
+@pytest.mark.historical_reference
 def test_donor_phasing_matches_archive_fallback(tmp_path, scope, pc, case, reason):
     import contextlib
     import io
@@ -316,6 +320,7 @@ def test_donor_phasing_decisions_are_independent(tmp_path):
 @pytest.mark.parametrize("unit,phased", [("snv", False), ("feature", False), ("feature", True)])
 @pytest.mark.parametrize("pc", [0, 1])
 @pytest.mark.parametrize("scope", ["global", "per-donor"])
+@pytest.mark.historical_reference
 def test_distinct_repeated_snp_observations_match_archive(tmp_path, unit, phased, pc, scope):
     import contextlib
     import io
@@ -369,6 +374,7 @@ def test_distinct_repeated_snp_observations_match_archive(tmp_path, unit, phased
 
 
 @pytest.mark.rust
+@pytest.mark.historical_reference
 def test_fallback_duplicate_gt_is_ignored_after_phase_decision(tmp_path):
     import contextlib
     import io
@@ -407,6 +413,7 @@ def test_fallback_duplicate_gt_is_ignored_after_phase_decision(tmp_path):
 @pytest.mark.parametrize("scope", ["global", "per-donor"])
 @pytest.mark.parametrize("pc", [0, 1])
 @pytest.mark.parametrize("phased", [False, True])
+@pytest.mark.historical_reference
 def test_linear_donor_matches_archive_fitting(tmp_path, depth_case, scope, pc, phased):
     """Explicit array repairs; phased cases also repair the archive's ignored flag."""
     import contextlib

@@ -1194,6 +1194,14 @@ fn sum_as_string(a: usize, b: usize) -> PyResult<String> {
 /// - remap_all_chromosomes: Parallel processing of all chromosomes (skeleton)
 /// - parse_intersect_bed_multi: Multi-sample intersection parsing (IMPLEMENTED)
 /// - analyze_imbalance: Fast beta-binomial analysis for AI detection (IMPLEMENTED)
+/// Internal numerical primitive for Python inference, not an analysis backend.
+/// Its non-underscore name survives Maturin's generated package star import.
+#[pyfunction]
+fn compat_betaln(left: Vec<f64>, right: Vec<f64>) -> PyResult<Vec<f64>> {
+    scipy_compat::betaln_batch(&left, &right)
+        .map_err(|error| PyValueError::new_err(error.to_string()))
+}
+
 #[pymodule]
 fn wasp2_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
@@ -1210,6 +1218,7 @@ fn wasp2_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     // Legacy test function
     m.add_function(wrap_pyfunction!(sum_as_string, m)?)?;
+    m.add_function(wrap_pyfunction!(compat_betaln, m)?)?;
 
     // Counting module (IMPLEMENTED)
     m.add_class::<BamCounter>()?;

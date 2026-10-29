@@ -23,10 +23,11 @@ import pandas as pd
 from anndata import AnnData
 from numpy.typing import NDArray
 from scipy.optimize import OptimizeResult, minimize_scalar
-from scipy.stats import betabinom, chi2, false_discovery_control, zscore
+from scipy.stats import chi2, false_discovery_control, zscore
 
 # Local imports
 from .as_analysis import (
+    beta_binomial_logpmf,
     clamp_rho,
     opt_phased_new,
     opt_prob,
@@ -138,7 +139,7 @@ def get_imbalance_sc(
         rho_safe = float(clamp_rho(rho))  # Prevent division by zero
         return float(
             -np.sum(
-                betabinom.logpmf(
+                beta_binomial_logpmf(
                     ref_data,
                     n_data,
                     (0.5 * (1 - rho_safe) / rho_safe),
@@ -251,7 +252,7 @@ def get_imbalance_per_group(
         # Null test
         null_ll: float = float(
             np.sum(
-                betabinom.logpmf(
+                beta_binomial_logpmf(
                     region_ref, region_n, (0.5 * (1 - disp) / disp), (0.5 * (1 - disp) / disp)
                 )
             )
