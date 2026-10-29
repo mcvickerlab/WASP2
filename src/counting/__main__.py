@@ -4,6 +4,7 @@ from typing import Annotated
 import typer
 
 from wasp2.cli import create_version_callback, verbosity_callback
+from wasp2.samples import normalize_names
 
 from .run_counting import run_count_variants
 from .run_counting_cohort import run_count_cohort
@@ -168,10 +169,7 @@ def count_variants(
         bool,
         typer.Option(
             "--use-rust/--no-rust",
-            help=(
-                "Use Rust acceleration for BAM counting (requires wasp2_rust extension). "
-                "Defaults to True if extension is available."
-            ),
+            help=("Use the required wasp2_rust BAM counter. Disabling Rust is unsupported."),
         ),
     ] = True,
     vcf_bed: Annotated[
@@ -199,9 +197,8 @@ def count_variants(
         typer.Option(
             "--biallelic-only/--include-multiallelic",
             help=(
-                "Keep only biallelic SNVs, dropping multi-allelic sites "
-                "(bcftools -m2 -M2 equivalent). Default. "
-                "Use --include-multiallelic to emit one row per ALT at multi-allelic sites."
+                "Keep only biallelic variants (required for bulk counting). "
+                "Multiallelic bulk counting is not supported."
             ),
         ),
     ] = True,
@@ -210,7 +207,7 @@ def count_variants(
         bam_file=bam,
         variant_file=variants,
         region_file=region_file,
-        samples=samples,
+        samples=normalize_names(samples),
         use_region_names=use_region_names,
         out_file=out_file,
         temp_loc=temp_loc,
@@ -336,9 +333,8 @@ def count_variants_sc(
         typer.Option(
             "--biallelic-only/--include-multiallelic",
             help=(
-                "Keep only biallelic SNVs, dropping multi-allelic sites "
-                "(bcftools -m2 -M2 equivalent). Default. "
-                "Use --include-multiallelic to emit one row per ALT at multi-allelic sites."
+                "Keep only biallelic SNPs (required for single-cell counting). "
+                "Multiallelic single-cell counting is not supported."
             ),
         ),
     ] = True,
@@ -350,7 +346,7 @@ def count_variants_sc(
         variant_file=variants,
         barcode_file=barcodes,
         feature_file=feature_file,
-        samples=samples,
+        samples=normalize_names(samples),
         out_file=out_file,
         temp_loc=temp_loc,
         biallelic_only=biallelic_only,

@@ -9,10 +9,9 @@ outputs. The Python CLI calls Rust for bulk inference. Single-cell imbalance
 and differential inference currently run in Python/SciPy; single-cell counting
 uses Rust.
 
-Numerical compatibility retains the archived statistical procedures with wide
-counts and consistent precision. Untouched legacy file readers and explicitly
-widened references are evaluated separately; the latter do not claim to reproduce
-historical UInt16 overflow or mixed scalar/array precision.
+Numerical compatibility retains the archived statistical procedures and valid-range
+intermediate precision. Counts remain wide in storage; inputs outside the archive's
+safe range use wide arithmetic. Original and widened references are tested separately.
 
 Commands:
 
@@ -171,6 +170,9 @@ Defaults and contracts
 ----------------------
 
 Both routes retain the archived chi-square LRT p-values (one degree of freedom).
+Bulk file input reproduces the archive's intermediate arithmetic for counts in
+its valid UInt16 range. Larger counts retain checked wide arithmetic. Reusable
+dispersion fits record their numerical policy and retain it during testing.
 Unphased feature likelihoods anchor the first SNP to its reference allele and
 average the two orientations only for subsequent SNPs. Input order therefore
 sets the reference orientation; the first SNP is not symmetrized.

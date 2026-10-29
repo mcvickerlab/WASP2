@@ -5,6 +5,13 @@ All notable changes to WASP2 will be documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- Restore primary/proper-mate remap filtering, multi-sample site selection and
+  genotype columns, paired haplotype correspondence and reverse-read qualities.
+- Restore comma/file/repeated sample and group selection; return native
+  single-cell QC statistics and reject malformed barcode or empty count inputs.
+- Reproduce original valid-range bulk and single-cell numerical precision while
+  retaining wide storage and arithmetic safety; preserve fit/test numerical policy.
+- Forward insertion qualities and align CyVCF2 export options with the common adapter.
 - Build standalone HTS tools from verified patched sources and enforce security
   baselines for independently inventoried embedded native libraries.
 - Prevent optional Parquet validation from hanging during Python 3.13 shutdown
@@ -41,7 +48,7 @@ All notable changes to WASP2 will be documented in this file.
   and update release SIF setup.
 - Compare validation count columns exactly before floating-point conversion,
   including UInt64 values above 2**53. Distinguish archived narrow CSV input
-  from explicitly widened reference counts; retain strict legacy discrepancies.
+  from explicitly widened reference counts; require original valid-range compatibility.
 - Document Rust counting/bulk inference and Python/SciPy single-cell inference,
   and correct the single-cell AnnData axes. Precision regressions cover balanced
   likelihoods, overflow and conditional unphased symmetry.

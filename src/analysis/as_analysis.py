@@ -50,6 +50,48 @@ def clamp_rho(rho: float | NDArray[np.float64]) -> float | NDArray[np.float64]:
     return np.clip(rho, RHO_EPSILON, 1.0 - RHO_EPSILON)
 
 
+def prepare_inference_counts(
+    ref_counts: NDArray[np.integer[Any]],
+    alt_counts: NDArray[np.integer[Any]],
+    pseudocount: int = 0,
+) -> tuple[NDArray[np.unsignedinteger[Any]], NDArray[np.unsignedinteger[Any]]]:
+    """Use archived SciPy count precision only when every intermediate fits.
+
+    Accumulation remains wide. The original UInt16 inputs select a different
+    SciPy arithmetic path, which is retained for its valid numerical domain.
+    Larger counts use UInt64 without reproducing the archive's overflow.
+    """
+    if not isinstance(pseudocount, (int, np.integer)) or pseudocount < 0:
+        raise ValueError("Pseudocount must be a nonnegative integer")
+    pseudocount = int(pseudocount)
+    ref = np.asarray(ref_counts)
+    alt = np.asarray(alt_counts)
+    if ref.shape != alt.shape or ref.dtype.kind not in "ui" or alt.dtype.kind not in "ui":
+        raise ValueError("Reference and alternate counts must be matching integer arrays")
+    if np.any(ref < 0) or np.any(alt < 0):
+        raise ValueError("Allele counts must be nonnegative")
+    ref = ref.astype(np.uint64, copy=False)
+    alt = alt.astype(np.uint64, copy=False)
+    maximum = int(np.iinfo(np.uint64).max)
+    if (
+        pseudocount > maximum
+        or np.any(ref > maximum - pseudocount)
+        or np.any(alt > maximum - pseudocount)
+    ):
+        raise OverflowError("Pseudocount exceeds UInt64 count capacity")
+    ref = ref + np.uint64(pseudocount)
+    alt = alt + np.uint64(pseudocount)
+    if np.any(ref > np.uint64(maximum) - alt):
+        raise OverflowError("Total allele count exceeds UInt64 capacity")
+    total = ref + alt
+    if np.any(total == maximum):
+        raise OverflowError("N + 1 exceeds UInt64 count capacity")
+    # SciPy's beta-binomial arithmetic also evaluates N + 1.
+    if np.all(total < np.iinfo(np.uint16).max):
+        return ref.astype(np.uint16), total.astype(np.uint16)
+    return ref, total
+
+
 def opt_linear(
     disp_params: NDArray[np.float64],
     ref_counts: NDArray[np.integer[Any]],

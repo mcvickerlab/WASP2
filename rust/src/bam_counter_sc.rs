@@ -28,6 +28,49 @@ pub struct BamCounterSC {
     bam_path: String,
 }
 
+type ScCoo = Vec<(u32, u32, u32, u32, u32)>;
+type ScQc = HashMap<String, HashMap<String, u64>>;
+type ScCounts = FxHashMap<(u32, usize), (u32, u32, u32)>;
+
+#[derive(Default)]
+struct ScChromStats {
+    num_snps: u64,
+    num_barcodes: u64,
+    reads_counted: u64,
+    reads_skipped_no_barcode: u64,
+    reads_skipped_barcode_no_index: u64,
+    reads_skipped_prev_counted: u64,
+    reads_skipped_no_sequence: u64,
+    reads_skipped_no_aln_pos: u64,
+    reads_skipped_seq_error: u64,
+}
+
+impl ScChromStats {
+    fn into_map(self) -> HashMap<String, u64> {
+        [
+            ("num_snps", self.num_snps),
+            ("num_barcodes", self.num_barcodes),
+            ("reads_counted", self.reads_counted),
+            ("reads_skipped_no_barcode", self.reads_skipped_no_barcode),
+            (
+                "reads_skipped_barcode_no_index",
+                self.reads_skipped_barcode_no_index,
+            ),
+            (
+                "reads_skipped_prev_counted",
+                self.reads_skipped_prev_counted,
+            ),
+            ("reads_skipped_no_sequence", self.reads_skipped_no_sequence),
+            ("reads_skipped_no_aln_pos", self.reads_skipped_no_aln_pos),
+            ("reads_skipped_seq_error", self.reads_skipped_seq_error),
+        ]
+        .into_iter()
+        .filter(|(name, value)| *value > 0 || *name == "num_barcodes")
+        .map(|(name, value)| (name.into(), value))
+        .collect()
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ScRegion {
     snp_idx: u32, // stable SNP index (the `index` column from the Python snp_df)
@@ -79,7 +122,21 @@ impl BamCounterSC {
         bc_dict: &Bound<'_, PyDict>,
         min_qual: u8,
         threads: usize,
-    ) -> PyResult<Vec<(u32, u32, u32, u32, u32)>> {
+    ) -> PyResult<ScCoo> {
+        self.count_bc_alleles_with_stats(py, regions, bc_dict, min_qual, threads)
+            .map(|(counts, _)| counts)
+    }
+
+    /// Return the COO counts and native per-chromosome counting diagnostics.
+    #[pyo3(signature = (regions, bc_dict, min_qual=0, threads=1))]
+    fn count_bc_alleles_with_stats(
+        &self,
+        py: Python<'_>,
+        regions: &Bound<'_, PyList>,
+        bc_dict: &Bound<'_, PyDict>,
+        min_qual: u8,
+        threads: usize,
+    ) -> PyResult<(ScCoo, ScQc)> {
         // Parse Python regions
         let mut rust_regions = Vec::with_capacity(regions.len());
         for item in regions.iter() {
@@ -129,14 +186,15 @@ impl BamCounterSC {
         bc_dict: &HashMap<String, usize>,
         min_qual: u8,
         threads: usize,
-    ) -> PyResult<Vec<(u32, u32, u32, u32, u32)>> {
+    ) -> PyResult<(ScCoo, ScQc)> {
         // Group regions by chromosome while preserving encounter order
         let grouped = self.group_regions_by_chrom(regions);
 
-        // Per-chromosome partial COO maps keyed by (snp_idx, bc_idx)
-        let mut combined: FxHashMap<(u32, usize), (u32, u32, u32)> = FxHashMap::default();
-
-        if threads > 1 {
+        let process = |(chrom, chrom_regions): &(String, Vec<(usize, ScRegion)>)| {
+            self.process_chromosome_reads(chrom, chrom_regions, bc_dict, min_qual)
+                .map(|(counts, stats)| (chrom.clone(), counts, stats))
+        };
+        let partials: Vec<_> = if threads > 1 {
             rayon::ThreadPoolBuilder::new()
                 .num_threads(threads)
                 .build()
@@ -146,33 +204,23 @@ impl BamCounterSC {
                     ))
                 })?
                 .install(|| {
-                    let partial_results: Result<Vec<_>, _> = grouped
+                    grouped
                         .par_iter()
-                        .map(|(chrom, chrom_regions)| {
-                            self.process_chromosome_reads(chrom, chrom_regions, bc_dict, min_qual)
-                        })
-                        .collect();
-
-                    for partial in partial_results? {
-                        for (key, (r, a, o)) in partial {
-                            let entry = combined.entry(key).or_insert((0, 0, 0));
-                            entry.0 += r;
-                            entry.1 += a;
-                            entry.2 += o;
-                        }
-                    }
-                    Ok::<(), PyErr>(())
-                })?;
+                        .map(process)
+                        .collect::<PyResult<Vec<_>>>()
+                })?
         } else {
-            for (chrom, chrom_regions) in &grouped {
-                let partial =
-                    self.process_chromosome_reads(chrom, chrom_regions, bc_dict, min_qual)?;
-                for (key, (r, a, o)) in partial {
-                    let entry = combined.entry(key).or_insert((0, 0, 0));
-                    entry.0 += r;
-                    entry.1 += a;
-                    entry.2 += o;
-                }
+            grouped.iter().map(process).collect::<PyResult<Vec<_>>>()?
+        };
+        let mut combined: ScCounts = FxHashMap::default();
+        let mut qc = HashMap::new();
+        for (chrom, partial, stats) in partials {
+            qc.insert(chrom, stats);
+            for (key, (r, a, o)) in partial {
+                let entry = combined.entry(key).or_insert((0, 0, 0));
+                entry.0 += r;
+                entry.1 += a;
+                entry.2 += o;
             }
         }
 
@@ -183,7 +231,7 @@ impl BamCounterSC {
             out.push((snp_idx, bc_idx as u32, r, a, o));
         }
 
-        Ok(out)
+        Ok((out, qc))
     }
 
     /// Process a single chromosome SNP-major with a per-SNP narrow fetch.
@@ -220,7 +268,7 @@ impl BamCounterSC {
         regions: &[(usize, ScRegion)],
         bc_dict: &HashMap<String, usize>,
         min_qual: u8,
-    ) -> PyResult<FxHashMap<(u32, usize), (u32, u32, u32)>> {
+    ) -> PyResult<(ScCounts, HashMap<String, u64>)> {
         let mut bam = bam::IndexedReader::from_path(&self.bam_path).map_err(|e| {
             PyErr::new::<pyo3::exceptions::PyIOError, _>(format!("Failed to open BAM: {e}"))
         })?;
@@ -238,10 +286,12 @@ impl BamCounterSC {
             let _ = bam.set_threads(bgzf_threads);
         }
 
-        let mut counts: FxHashMap<(u32, usize), (u32, u32, u32)> = FxHashMap::default();
+        let mut counts: ScCounts = FxHashMap::default();
+        let mut stats = ScChromStats::default();
+        let mut barcodes: FxHashSet<String> = FxHashSet::default();
 
         if regions.is_empty() {
-            return Ok(counts);
+            return Ok((counts, stats.into_map()));
         }
 
         // Global per-chromosome qname dedup set, mirroring Python's `read_set`.
@@ -288,6 +338,7 @@ impl BamCounterSC {
                 let qname = record.qname();
                 // Already counted this qname at an earlier SNP on this chromosome.
                 if seen.contains(qname) {
+                    stats.reads_skipped_prev_counted += 1;
                     continue;
                 }
 
@@ -295,20 +346,33 @@ impl BamCounterSC {
                 // Borrowed &str (no allocation); map to index then drop the borrow.
                 let cb = match record.aux(b"CB") {
                     Ok(rust_htslib::bam::record::Aux::String(s)) => s,
-                    _ => continue,
+                    _ => {
+                        stats.reads_skipped_no_barcode += 1;
+                        continue;
+                    }
                 };
                 // Map barcode -> index via bc_dict; skip barcodes not present (matches Python).
                 // bc_idx is a copied usize, so the `cb`/qname borrows end here.
                 let bc_idx = match bc_dict.get(cb) {
                     Some(i) => *i,
-                    None => continue,
+                    None => {
+                        stats.reads_skipped_barcode_no_index += 1;
+                        continue;
+                    }
                 };
+                if record.seq_len() == 0 {
+                    stats.reads_skipped_no_sequence += 1;
+                    continue;
+                }
 
                 // matches_only query-position lookup; None for deletions / non-match.
                 // CRITICAL: on None we continue WITHOUT inserting into `seen`.
                 let qpos = match find_query_position(&record, target_ref_pos) {
                     Some(q) => q,
-                    None => continue,
+                    None => {
+                        stats.reads_skipped_no_aln_pos += 1;
+                        continue;
+                    }
                 };
 
                 let quals = record.qual();
@@ -318,6 +382,7 @@ impl BamCounterSC {
 
                 let seq = record.seq();
                 if qpos >= seq.len() {
+                    stats.reads_skipped_seq_error += 1;
                     continue;
                 }
 
@@ -343,9 +408,13 @@ impl BamCounterSC {
                 }
 
                 // Mark seen ONLY after a successful classification (owning copy on success).
+                barcodes.insert(cb.to_string());
+                stats.reads_counted += 1;
                 seen.insert(record.qname().to_vec());
             }
+            stats.num_snps += 1;
         }
+        stats.num_barcodes = barcodes.len() as u64;
 
         if skipped_records > 0 {
             eprintln!(
@@ -356,7 +425,7 @@ impl BamCounterSC {
             );
         }
 
-        Ok(counts)
+        Ok((counts, stats.into_map()))
     }
 
     /// Group regions by chromosome while preserving encounter order.
@@ -386,6 +455,85 @@ impl BamCounterSC {
 #[cfg(test)]
 mod tests {
     use super::{BamCounterSC, ScRegion};
+
+    #[test]
+    fn native_qc_tracks_snp_fetch_events_without_recounting() {
+        use rust_htslib::bam::{
+            self,
+            record::{Aux, Cigar, CigarString},
+        };
+        use std::collections::HashMap;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("qc.bam");
+        let mut header = bam::Header::new();
+        header.push_record(
+            bam::header::HeaderRecord::new(b"SQ")
+                .push_tag(b"SN", "chr1")
+                .push_tag(b"LN", 1000),
+        );
+        {
+            let mut writer = bam::Writer::from_path(&path, &header, bam::Format::Bam).unwrap();
+            for (name, barcode, gap) in [
+                ("known", Some("cell"), false),
+                ("unknown", Some("other"), false),
+                ("no_cb", None, false),
+                ("gap", Some("cell"), true),
+            ] {
+                let mut read = bam::Record::new();
+                let cigar = if gap {
+                    vec![Cigar::Match(10), Cigar::Del(1), Cigar::Match(20)]
+                } else {
+                    vec![Cigar::Match(30)]
+                };
+                read.set(
+                    name.as_bytes(),
+                    Some(&CigarString(cigar)),
+                    &[b'A'; 30],
+                    &[30; 30],
+                );
+                read.set_tid(0);
+                read.set_pos(90);
+                read.set_flags(0);
+                if let Some(cb) = barcode {
+                    read.push_aux(b"CB", Aux::String(cb)).unwrap();
+                }
+                writer.write(&read).unwrap();
+            }
+        }
+        bam::index::build(&path, None, bam::index::Type::Bai, 1).unwrap();
+        let regions: Vec<_> = [101, 111]
+            .into_iter()
+            .enumerate()
+            .map(|(i, pos)| ScRegion {
+                snp_idx: i as u32,
+                chrom: "chr1".into(),
+                pos,
+                ref_allele: "A".into(),
+                alt_allele: "G".into(),
+            })
+            .collect();
+        let counter = BamCounterSC {
+            bam_path: path.to_str().unwrap().into(),
+        };
+        for threads in [1, 4] {
+            let (counts, qc) = counter
+                .count_bc_alleles_impl(&regions, &HashMap::from([("cell".into(), 0)]), 0, threads)
+                .unwrap();
+            assert_eq!(counts.len(), 2);
+            assert_eq!(
+                qc["chr1"],
+                HashMap::from([
+                    ("num_snps".into(), 2),
+                    ("num_barcodes".into(), 1),
+                    ("reads_counted".into(), 2),
+                    ("reads_skipped_prev_counted".into(), 1),
+                    ("reads_skipped_no_barcode".into(), 2),
+                    ("reads_skipped_barcode_no_index".into(), 2),
+                    ("reads_skipped_no_aln_pos".into(), 1),
+                ])
+            );
+        }
+    }
 
     #[test]
     fn groups_sc_regions_by_chrom_preserving_order() {

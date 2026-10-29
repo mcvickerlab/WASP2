@@ -32,6 +32,7 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
+use crate::bam_remapper::genotype_to_alleles_view;
 use crate::cigar_utils;
 
 // ============================================================================
@@ -150,23 +151,16 @@ pub fn parse_intersect_bed_multi<P: AsRef<Path>>(
         }
         seen.insert(key);
 
-        // Parse per-sample genotypes (columns 11, 12, 13, ...)
+        // Resolve indices using this variant's alleles before sequence generation.
         let mut sample_alleles = Vec::with_capacity(num_samples);
         for i in 0..num_samples {
             let gt_col = 11 + i;
             let gt = fields[gt_col];
 
-            // Try phased first (|), then unphased (/)
-            let alleles: Vec<&str> = if gt.contains('|') {
-                gt.split('|').collect()
+            if let Some((hap1, hap2)) = genotype_to_alleles_view(gt, &ref_allele, &alt_allele) {
+                sample_alleles.push((hap1.to_string(), hap2.to_string()));
             } else {
-                gt.split('/').collect()
-            };
-
-            if alleles.len() == 2 {
-                sample_alleles.push((alleles[0].to_string(), alleles[1].to_string()));
-            } else {
-                // Missing or malformed - use reference
+                // Missing or unphased columns cannot define a phased haplotype.
                 sample_alleles.push((".".to_string(), ".".to_string()));
             }
         }
@@ -230,40 +224,37 @@ pub fn generate_unique_haplotype_columns(
     let num_samples = variants[0].sample_alleles.len();
     let num_columns = num_samples * 2;
 
-    // Build concatenated string for each column across all variants
-    let mut column_signatures: Vec<(usize, String, Vec<String>)> = Vec::with_capacity(num_columns);
+    // Preserve allele boundaries in signatures, including variable-length alleles.
+    let mut column_signatures: Vec<(usize, Vec<String>)> = Vec::with_capacity(num_columns);
 
     for col_idx in 0..num_columns {
         let sample_idx = col_idx / 2;
         let is_hap2 = col_idx % 2 == 1;
 
-        let mut signature = String::new();
         let mut alleles = Vec::with_capacity(variants.len());
 
         for v in variants {
             if sample_idx < v.sample_alleles.len() {
                 let (hap1, hap2) = &v.sample_alleles[sample_idx];
                 let allele = if is_hap2 { hap2 } else { hap1 };
-                signature.push_str(allele);
                 alleles.push(allele.clone());
             }
         }
 
-        column_signatures.push((col_idx, signature, alleles));
+        column_signatures.push((col_idx, alleles));
     }
 
     // Find unique signatures
-    let mut seen_signatures: HashSet<String> = HashSet::new();
+    let mut seen_signatures: HashSet<Vec<String>> = HashSet::new();
     let mut unique_columns: Vec<(usize, Vec<String>)> = Vec::new();
 
-    for (col_idx, signature, alleles) in column_signatures {
+    for (col_idx, alleles) in column_signatures {
         // Skip columns with missing data
-        if signature.contains('.') {
+        if alleles.iter().any(|allele| allele.contains('.')) {
             continue;
         }
 
-        if !seen_signatures.contains(&signature) {
-            seen_signatures.insert(signature);
+        if seen_signatures.insert(alleles.clone()) {
             unique_columns.push((col_idx, alleles));
         }
     }
@@ -467,6 +458,7 @@ pub fn apply_allele_substitutions(
 ///
 /// # Returns
 /// Vector of (sequence, quality) pairs, one per unique haplotype
+#[allow(dead_code)] // Retained for callers that generate haplotypes for one record.
 pub fn generate_multi_sample_sequences_from_record(
     read: &rust_htslib::bam::Record,
     variants: &[&VariantSpanMulti],
@@ -658,8 +650,7 @@ pub fn swap_alleles_for_chrom_multi(
 
 /// Process a read pair for multi-sample remapping (CIGAR-aware)
 ///
-/// Uses `generate_multi_sample_sequences_from_record` which properly handles
-/// reads with insertions/deletions in their CIGAR string.
+/// Selects shared haplotype columns across mates and applies CIGAR-aware edits.
 fn process_read_pair_multi<W: Write>(
     read1: &bam::Record,
     read2: &bam::Record,
@@ -688,59 +679,56 @@ fn process_read_pair_multi<W: Write>(
 
     // Get original sequences for comparison
     let r1_seq = read1.seq().as_bytes();
-    let r1_qual = read1.qual().to_vec();
     let r2_seq = read2.seq().as_bytes();
-    let r2_qual = read2.qual().to_vec();
 
-    // Generate unique haplotype sequences for R1 using CIGAR-aware mapping
-    let r1_haps = if !r1_variants.is_empty() {
-        // Use the new CIGAR-aware function that takes the BAM record
-        generate_multi_sample_sequences_from_record(read1, &r1_variants)?
-    } else {
-        // No variants - use original for all haplotypes
-        let num_haps = if !r2_variants.is_empty() {
-            generate_unique_combinations(&r2_variants).len()
-        } else {
-            1
+    // Select columns jointly across both mates, preserving donor/haplotype
+    // correspondence even when one mate has fewer unique allele patterns.
+    let all_variants: Vec<&VariantSpanMulti> = read_variants.iter().collect();
+    let columns = generate_unique_haplotype_columns(&all_variants);
+    let mut pairs_to_write = Vec::new();
+    for (column, _) in columns.into_iter().take(max_seqs) {
+        let generate = |read: &rust_htslib::bam::Record, variants: &[&VariantSpanMulti]| {
+            let (left, right) = cigar_utils::build_ref2query_maps(read);
+            let mut sorted = variants.to_vec();
+            sorted.sort_by_key(|variant| variant.vcf_start);
+            let alleles: Vec<String> = sorted
+                .iter()
+                .map(|variant| {
+                    let pair = &variant.sample_alleles[column / 2];
+                    if column % 2 == 0 {
+                        pair.0.clone()
+                    } else {
+                        pair.1.clone()
+                    }
+                })
+                .collect();
+            apply_allele_substitutions_cigar_aware(
+                &read.seq().as_bytes(),
+                read.qual(),
+                &sorted,
+                &alleles,
+                &left,
+                &right,
+            )
         };
-        vec![(r1_seq.clone(), r1_qual.clone()); num_haps]
-    };
-
-    // Generate unique haplotype sequences for R2 using CIGAR-aware mapping
-    let r2_haps = if !r2_variants.is_empty() {
-        // Use the new CIGAR-aware function that takes the BAM record
-        generate_multi_sample_sequences_from_record(read2, &r2_variants)?
-    } else {
-        vec![(r2_seq.clone(), r2_qual.clone()); r1_haps.len()]
-    };
-
-    // Ensure same number of haplotypes (use minimum)
-    let num_haps = r1_haps.len().min(r2_haps.len()).min(max_seqs);
-
-    // Get positions for WASP naming
+        let ((r1_hap_seq, r1_hap_qual), (r2_hap_seq, r2_hap_qual)) =
+            match (generate(read1, &r1_variants), generate(read2, &r2_variants)) {
+                (Ok(first), Ok(second)) => (first, second),
+                // As in the archived remapper, a gap at a required variant
+                // invalidates the pair rather than silently dropping a haplotype.
+                _ => return Ok(()),
+            };
+        if r1_hap_seq != r1_seq || r2_hap_seq != r2_seq {
+            pairs_to_write.push((r1_hap_seq, r1_hap_qual, r2_hap_seq, r2_hap_qual));
+        }
+    }
     let r1_pos = read1.pos() as u32;
     let r2_pos = read2.pos() as u32;
-
-    // Write pairs where at least one sequence differs from original
     let mut write_num = 0;
-    let mut pairs_to_write = Vec::new();
-
-    for (idx, ((r1_hap_seq, r1_hap_qual), (r2_hap_seq, r2_hap_qual))) in r1_haps
-        .iter()
-        .zip(r2_haps.iter())
-        .take(num_haps)
-        .enumerate()
-    {
-        // Skip if both sequences are unchanged
-        if r1_hap_seq == &r1_seq && r2_hap_seq == &r2_seq {
-            continue;
-        }
-        pairs_to_write.push((idx, r1_hap_seq, r1_hap_qual, r2_hap_seq, r2_hap_qual));
-    }
 
     let write_total = pairs_to_write.len();
 
-    for (_, r1_hap_seq, r1_hap_qual, r2_hap_seq, r2_hap_qual) in pairs_to_write {
+    for (r1_hap_seq, r1_hap_qual, r2_hap_seq, r2_hap_qual) in pairs_to_write {
         write_num += 1;
         stats.haplotypes_generated += 2;
 
@@ -755,13 +743,51 @@ fn process_read_pair_multi<W: Write>(
         );
 
         // Write R1 FASTQ
-        write_fastq_record(r1_writer, &new_name, r1_hap_seq, r1_hap_qual)?;
+        write_oriented_fastq_record(
+            r1_writer,
+            &new_name,
+            &r1_hap_seq,
+            &r1_hap_qual,
+            read1.is_reverse(),
+        )?;
 
         // Write R2 FASTQ
-        write_fastq_record(r2_writer, &new_name, r2_hap_seq, r2_hap_qual)?;
+        write_oriented_fastq_record(
+            r2_writer,
+            &new_name,
+            &r2_hap_seq,
+            &r2_hap_qual,
+            read2.is_reverse(),
+        )?;
     }
 
     Ok(())
+}
+
+fn write_oriented_fastq_record<W: Write>(
+    writer: &mut BufWriter<W>,
+    name: &str,
+    seq: &[u8],
+    qual: &[u8],
+    reverse: bool,
+) -> Result<()> {
+    if reverse {
+        let sequence: Vec<u8> = seq
+            .iter()
+            .rev()
+            .map(|base| match base {
+                b'A' | b'a' => b'T',
+                b'C' | b'c' => b'G',
+                b'G' | b'g' => b'C',
+                b'T' | b't' => b'A',
+                _ => b'N',
+            })
+            .collect();
+        let qualities: Vec<u8> = qual.iter().rev().copied().collect();
+        write_fastq_record(writer, name, &sequence, &qualities)
+    } else {
+        write_fastq_record(writer, name, seq, qual)
+    }
 }
 
 /// Write a FASTQ record
@@ -789,6 +815,67 @@ fn write_fastq_record<W: Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_numeric_genotypes_resolve_to_variant_alleles() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            file,
+            "chr1\t100\t120\tread/1\t60\t+\tchr1\t105\t106\tA\tG\t0|1\tG|A"
+        )
+        .unwrap();
+        let variants = parse_intersect_bed_multi(file.path(), 2).unwrap();
+        assert_eq!(
+            variants[b"read".as_slice()][0].sample_alleles,
+            vec![("A".into(), "G".into()), ("G".into(), "A".into())]
+        );
+    }
+
+    #[test]
+    fn test_pair_haplotypes_share_columns_and_restore_fastq_orientation() {
+        use rust_htslib::bam::{
+            record::{Cigar, CigarString},
+            Record,
+        };
+        let make = |flag| {
+            let mut read = Record::new();
+            read.set(
+                b"pair",
+                Some(&CigarString(vec![Cigar::Match(20)])),
+                &[b'A'; 20],
+                &(0..20).collect::<Vec<u8>>(),
+            );
+            read.set_flags(flag);
+            read.set_pos(0);
+            read
+        };
+        let first = make(99);
+        let second = make(147);
+        // Three joint columns: (A,A), (G,A), (A,T). Independent mate
+        // deduplication would incorrectly zip (A,A), (G,T), losing a pair.
+        let v1 = make_test_variant(5, vec![("A", "G"), ("A", "G")]);
+        let mut v2 = make_test_variant(5, vec![("A", "A"), ("T", "A")]);
+        v2.mate = 2;
+        let variants = FxHashMap::from_iter([(b"pair".to_vec(), vec![v1, v2])]);
+        let mut r1 = BufWriter::new(Vec::new());
+        let mut r2 = BufWriter::new(Vec::new());
+        let mut stats = MultiSampleRemapStats::default();
+        process_read_pair_multi(&first, &second, &variants, &mut r1, &mut r2, &mut stats, 64)
+            .unwrap();
+        let r1 = String::from_utf8(r1.into_inner().unwrap()).unwrap();
+        let r2 = String::from_utf8(r2.into_inner().unwrap()).unwrap();
+        let first_lines: Vec<_> = r1.lines().collect();
+        let second_lines: Vec<_> = r2.lines().collect();
+        assert_eq!(first_lines.len(), 8);
+        assert_eq!(second_lines.len(), 8);
+        assert_eq!(first_lines[1], "AAAAAGAAAAAAAAAAAAAA");
+        assert_eq!(first_lines[5], "AAAAAAAAAAAAAAAAAAAA");
+        assert_eq!(second_lines[1], "TTTTTTTTTTTTTTTTTTTT");
+        assert_eq!(second_lines[5], "TTTTTTTTTTTTTTATTTTT");
+        assert_eq!(second_lines[3], "43210/.-,+*)('&%$#\"!");
+        assert!(first_lines[0].ends_with("_1_2"));
+        assert!(first_lines[4].ends_with("_2_2"));
+    }
 
     fn make_test_variant(vcf_start: u32, sample_alleles: Vec<(&str, &str)>) -> VariantSpanMulti {
         VariantSpanMulti {

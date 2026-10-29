@@ -498,6 +498,7 @@ fn generate_haplotypes_for_read(
     let remap_config = RemapConfig {
         max_seqs,
         is_phased: true,
+        ..RemapConfig::default()
     };
 
     match generate_haplotype_seqs_view_with_buffers(

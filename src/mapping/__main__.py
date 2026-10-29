@@ -3,6 +3,7 @@ from typing import Annotated
 import typer
 
 from wasp2.cli import create_version_callback, verbosity_callback
+from wasp2.samples import normalize_names
 
 from .run_mapping import run_make_remap_reads, run_wasp_filt
 
@@ -169,7 +170,7 @@ def make_reads(
     run_make_remap_reads(
         bam_file=bam,
         variant_file=variants,
-        samples=samples,
+        samples=normalize_names(samples),
         out_dir=out_dir,
         temp_loc=temp_loc,
         out_json=out_json,

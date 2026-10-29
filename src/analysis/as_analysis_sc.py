@@ -26,7 +26,13 @@ from scipy.optimize import OptimizeResult, minimize_scalar
 from scipy.stats import betabinom, chi2, false_discovery_control, zscore
 
 # Local imports
-from .as_analysis import clamp_rho, opt_phased_new, opt_prob, opt_unphased_dp
+from .as_analysis import (
+    clamp_rho,
+    opt_phased_new,
+    opt_prob,
+    opt_unphased_dp,
+    prepare_inference_counts,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -121,9 +127,11 @@ def get_imbalance_sc(
     snp_cutoff = 2 * pseudocount
 
     # Pseudobulk per-SNP sums reduce over cells (axis=0) now that cells are rows.
-    ref_counts = adata.layers["ref"].sum(axis=0, dtype=np.uint64).T.A1 + pseudocount
-    alt_counts = adata.layers["alt"].sum(axis=0, dtype=np.uint64).T.A1 + pseudocount
-    n_counts = ref_counts + alt_counts
+    ref_counts, n_counts = prepare_inference_counts(
+        adata.layers["ref"].sum(axis=0, dtype=np.uint64).T.A1,
+        adata.layers["alt"].sum(axis=0, dtype=np.uint64).T.A1,
+        pseudocount,
+    )
 
     # Calculate dispersion across dataset
     def opt_disp(rho: float, ref_data: NDArray[np.uint64], n_data: NDArray[np.uint64]) -> float:
@@ -152,9 +160,11 @@ def get_imbalance_sc(
         adata_sub = adata[adata.obs["group"] == group_name, :]
 
         # Create count data per group (per-SNP sums reduce over cells, axis=0)
-        ref_counts_group = adata_sub.layers["ref"].sum(axis=0, dtype=np.uint64).T.A1 + pseudocount
-        alt_counts_group = adata_sub.layers["alt"].sum(axis=0, dtype=np.uint64).T.A1 + pseudocount
-        n_counts_group = ref_counts_group + alt_counts_group
+        ref_counts_group, n_counts_group = prepare_inference_counts(
+            adata_sub.layers["ref"].sum(axis=0, dtype=np.uint64).T.A1,
+            adata_sub.layers["alt"].sum(axis=0, dtype=np.uint64).T.A1,
+            pseudocount,
+        )
 
         nonzero_idx = np.where(n_counts_group > snp_cutoff)  # Get indices where counts were found
 

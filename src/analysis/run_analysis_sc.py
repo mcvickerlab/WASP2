@@ -7,6 +7,8 @@ import anndata as ad
 import pandas as pd
 from anndata import AnnData
 
+from wasp2.samples import normalize_names
+
 # local imports
 from .as_analysis_sc import _assert_obs_cells_var_snps, adata_count_qc, get_imbalance_sc
 
@@ -54,14 +56,7 @@ class WaspAnalysisSC:
             raise ValueError("min_count and pseudocount must be non-negative integers")
 
         # Handle group inputs as strings to list
-        if isinstance(self.groups, str):
-            # Check if group file or comma delim string
-            if Path(self.groups).is_file():
-                with open(self.groups) as group_file:
-                    self.groups = [line.strip() for line in group_file]
-
-            else:
-                self.groups = [s.strip() for s in self.groups.split(",")]
+        self.groups = normalize_names(self.groups, label="group")
 
         # Create default outfile
         if self.out_file is None:

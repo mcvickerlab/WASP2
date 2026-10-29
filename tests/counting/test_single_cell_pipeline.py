@@ -23,6 +23,105 @@ from counting.__main__ import app as count_app
 from counting.count_alleles_sc import CountStatsSC, _sparse_from_counts, count_bc_snp_alleles
 from counting.run_counting_sc import WaspCountSC
 
+
+@pytest.mark.parametrize("command", ["find-imbalance-sc", "compare-imbalance"])
+@pytest.mark.parametrize("selection", ["comma", "file", "repeated"])
+def test_group_selection_forms(tmp_path, synthetic_count_bundle, command, selection):
+    bam, vcf, barcodes, mapping, features, _ = synthetic_count_bundle
+    counts = tmp_path / "counts.h5ad"
+    runner = CliRunner()
+    counted = runner.invoke(
+        count_app,
+        [
+            "count-variants-sc",
+            str(bam),
+            str(vcf),
+            str(barcodes),
+            "--samples",
+            "sample1",
+            "--feature",
+            str(features),
+            "-o",
+            str(counts),
+        ],
+    )
+    assert counted.exit_code == 0, counted.output
+    group_file = tmp_path / "selection.txt"
+    group_file.write_text("A\nB\n")
+    options = {
+        "comma": ["--groups", "A,B"],
+        "file": ["--groups", str(group_file)],
+        "repeated": ["--groups", "A", "--groups", "B"],
+    }[selection]
+    result = runner.invoke(
+        analysis_app,
+        [
+            command,
+            str(counts),
+            str(mapping),
+            *options,
+            "--min_count",
+            "0",
+            "-o",
+            str(tmp_path / "selected.tsv"),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert list(tmp_path.glob("selected_*.tsv"))
+
+
+@pytest.mark.parametrize("content", ["cell0\ncell0\n", "cell0\n\n", ""])
+def test_invalid_barcode_whitelist_fails(tmp_path, synthetic_count_bundle, content):
+    bam, vcf, barcodes, _mapping, features, _ = synthetic_count_bundle
+    barcodes.write_text(content)
+    counts = tmp_path / "invalid.h5ad"
+    result = CliRunner().invoke(
+        count_app,
+        [
+            "count-variants-sc",
+            str(bam),
+            str(vcf),
+            str(barcodes),
+            "--samples",
+            "sample1",
+            "--feature",
+            str(features),
+            "-o",
+            str(counts),
+        ],
+    )
+    assert result.exit_code != 0
+    assert "Barcode whitelist" in str(result.exception)
+    assert not counts.exists()
+
+
+@pytest.mark.parametrize("mode", ["empty-intersection", "multiallelic"])
+def test_unsupported_count_inputs_fail_without_h5ad(tmp_path, synthetic_count_bundle, mode):
+    bam, vcf, barcodes, _mapping, features, _ = synthetic_count_bundle
+    if mode == "empty-intersection":
+        features.write_text("chr1\t800\t900\tempty\n")
+    output = tmp_path / "unsupported.h5ad"
+    arguments = [
+        "count-variants-sc",
+        str(bam),
+        str(vcf),
+        str(barcodes),
+        "--samples",
+        "sample1",
+        "--feature",
+        str(features),
+        "-o",
+        str(output),
+    ]
+    if mode == "multiallelic":
+        arguments.append("--include-multiallelic")
+    result = CliRunner().invoke(count_app, arguments)
+    assert result.exit_code != 0
+    message = "No variants survived" if mode == "empty-intersection" else "biallelic"
+    assert message in str(result.exception)
+    assert not output.exists()
+
+
 ROOT = Path(__file__).resolve().parents[2]
 ARCHIVE = "41354fc087404ba1fa99542803ee9cb9b7e0e6bf"
 
@@ -299,3 +398,50 @@ def test_counting_cli_requires_native_counter(synthetic_count_bundle, monkeypatc
     assert isinstance(result.exception, ImportError)
     assert "requires the wasp2_rust native extension" in str(result.exception)
     assert not output.exists()
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+def test_native_count_stats_match_python_reference(tmp_path, threads):
+    wasp2_rust = pytest.importorskip("wasp2_rust")
+    bam_path = tmp_path / "qc.bam"
+    header = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": 1000}]}
+    with pysam.AlignmentFile(bam_path, "wb", header=header) as bam:
+        for name, barcode, cigar in [
+            ("known", "cell", "30M"),
+            ("unknown", "other", "30M"),
+            ("missing", None, "30M"),
+            ("gap", "cell", "10M1D20M"),
+        ]:
+            read = pysam.AlignedSegment(bam.header)
+            read.query_name = name
+            read.reference_id, read.reference_start, read.flag = 0, 90, 0
+            read.cigarstring, read.query_sequence = cigar, "A" * 30
+            read.query_qualities = [30] * 30
+            if barcode is not None:
+                read.set_tag("CB", barcode)
+            bam.write(read)
+    pysam.index(str(bam_path))
+    variants = pl.DataFrame(
+        {
+            "index": [0, 1],
+            "chrom": ["chr1", "chr1"],
+            "pos": [101, 111],
+            "ref": ["A", "A"],
+            "alt": ["G", "G"],
+        }
+    )
+    expected = CountStatsSC()
+    with pysam.AlignmentFile(bam_path) as bam:
+        count_bc_snp_alleles(
+            bam, {"cell": 0}, "chr1", iter([(0, 101, "A", "G"), (1, 111, "A", "G")]), expected
+        )
+    actual = CountStatsSC()
+    sc_counter.count_bc_snp_alleles_rust(str(bam_path), {"cell": 0}, variants, actual, threads)
+    pd.testing.assert_frame_equal(actual.stats_to_df(), expected.stats_to_df())
+    for name in ("ref_count", "alt_count", "other_count"):
+        assert dict(getattr(actual, name)) == dict(getattr(expected, name))
+    # The established native COO API remains available and unchanged.
+    counter = wasp2_rust.BamCounterSC(str(bam_path))
+    regions = list(variants.select(["index", "chrom", "pos", "ref", "alt"]).iter_rows())
+    coo, _ = counter.count_bc_alleles_with_stats(regions, {"cell": 0}, 0, threads)
+    assert sorted(coo) == sorted(counter.count_bc_alleles(regions, {"cell": 0}, 0, threads))

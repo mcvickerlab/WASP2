@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 import re
 from pathlib import Path
 
@@ -144,6 +143,9 @@ def run_count_variants_sc(
     None
         Results are written to out_file as AnnData.
     """
+    if not biallelic_only:
+        raise ValueError("Single-cell counting requires biallelic variants")
+
     # Stores file names
     count_files = WaspCountSC(
         bam_file,
@@ -178,6 +180,11 @@ def run_count_variants_sc(
             out_file=count_files.intersect_file,
         )
 
+    if Path(count_files.intersect_file).stat().st_size == 0:
+        raise ValueError(
+            "No variants survived selection/intersection; no count matrix was written."
+        )
+
     df = parse_intersect_region_new(
         intersect_file=count_files.intersect_file,
         samples=count_files.samples,
@@ -185,18 +192,19 @@ def run_count_variants_sc(
         region_col=None,
     )
 
-    # Guard: if no variants survived intersection, warn and write empty output
+    # An untyped empty AnnData cannot satisfy the downstream analysis contract.
     if df.is_empty():
-        logging.getLogger(__name__).warning(
-            "No variants found after intersection — writing empty output file."
+        raise ValueError(
+            "No variants survived selection/intersection; no count matrix was written."
         )
-        import anndata as ad
-
-        ad.AnnData().write_h5ad(count_files.out_file)
-        return
 
     with open(count_files.barcode_file) as file:
-        bc_dict = {line.rstrip(): i for i, line in enumerate(file)}
+        barcodes = [line.strip() for line in file]
+    if not barcodes or any(not barcode for barcode in barcodes):
+        raise ValueError("Barcode whitelist must contain nonempty barcode lines")
+    if len(set(barcodes)) != len(barcodes):
+        raise ValueError("Barcode whitelist contains duplicate barcodes")
+    bc_dict = {barcode: i for i, barcode in enumerate(barcodes)}
 
     # Generate Output
     adata = make_count_matrix(

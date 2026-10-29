@@ -14,6 +14,8 @@ from pathlib import Path
 from pysam import VariantFile
 from pysam.libcalignmentfile import AlignmentFile
 
+from wasp2.samples import normalize_names
+
 logger = logging.getLogger(__name__)
 
 
@@ -44,19 +46,9 @@ class WaspDataFiles:
             with AlignmentFile(str(self.bam_file), "r") as bam:
                 self.is_paired = next(bam.head(1)).is_paired
 
-        # Process samples as list
+        self.samples = normalize_names(self.samples)
         if self.samples is None:
-            self.is_phased = False  # No phasing w/o sample
-        elif isinstance(self.samples, str):
-            # Check if sample file or comma delim string
-            if Path(self.samples).is_file():
-                with open(self.samples) as sample_file:
-                    self.samples = [l.strip() for l in sample_file]
-
-            else:
-                self.samples = [s.strip() for s in self.samples.split(",")]
-
-        # At this point, self.samples is normalized to Optional[List[str]]
+            self.is_phased = False  # No phasing without a sample selection.
 
         # Check if variant file is phased (only works for VCF/BCF, not PGEN)
         if self.is_phased is None and self.samples is not None:

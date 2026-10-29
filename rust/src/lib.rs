@@ -4,7 +4,7 @@
     non_local_definitions
 )]
 
-use pyo3::exceptions::PyRuntimeError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyModule;
 
@@ -120,7 +120,7 @@ fn parse_intersect_bed(py: Python, intersect_bed: &str) -> PyResult<Py<PyAny>> {
 /// print(f"Processed {pairs} pairs, generated {haps} haplotypes")
 /// ```
 #[pyfunction]
-#[pyo3(signature = (bam_path, intersect_bed, chrom, out_r1, out_r2, max_seqs=64))]
+#[pyo3(signature = (bam_path, intersect_bed, chrom, out_r1, out_r2, max_seqs=64, insert_qual=30))]
 fn remap_chromosome(
     bam_path: &str,
     intersect_bed: &str,
@@ -128,10 +128,17 @@ fn remap_chromosome(
     out_r1: &str,
     out_r2: &str,
     max_seqs: usize,
+    insert_qual: u8,
 ) -> PyResult<(usize, usize)> {
+    if insert_qual > 60 {
+        return Err(PyValueError::new_err(
+            "insert_qual must be between 0 and 60",
+        ));
+    }
     let config = bam_remapper::RemapConfig {
         max_seqs,
         is_phased: true,
+        insert_qual,
     };
 
     // Parse intersection file
@@ -167,7 +174,7 @@ fn remap_chromosome(
 /// # Returns
 /// (pairs_processed, haplotypes_generated)
 #[pyfunction]
-#[pyo3(signature = (bam_path, intersect_bed, out_r1, out_r2, max_seqs=64, parallel=true, num_threads=0))]
+#[pyo3(signature = (bam_path, intersect_bed, out_r1, out_r2, max_seqs=64, parallel=true, num_threads=0, insert_qual=30))]
 fn remap_all_chromosomes(
     bam_path: &str,
     intersect_bed: &str,
@@ -176,10 +183,17 @@ fn remap_all_chromosomes(
     max_seqs: usize,
     parallel: bool,
     num_threads: usize,
+    insert_qual: u8,
 ) -> PyResult<(usize, usize)> {
+    if insert_qual > 60 {
+        return Err(PyValueError::new_err(
+            "insert_qual must be between 0 and 60",
+        ));
+    }
     let config = bam_remapper::RemapConfig {
         max_seqs,
         is_phased: true,
+        insert_qual,
     };
 
     // Parse intersect file ONCE, grouped by chromosome
@@ -492,7 +506,7 @@ fn results_to_py<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (tsv_path, min_count=10, pseudocount=1, method="single", phased=false, region_col=None))]
+#[pyo3(signature = (tsv_path, min_count=10, pseudocount=1, method="single", phased=false, region_col=None, numeric_policy="original-csv"))]
 fn analyze_imbalance(
     py: Python,
     tsv_path: &str,
@@ -501,12 +515,16 @@ fn analyze_imbalance(
     method: &str,
     phased: bool,
     region_col: Option<String>,
+    numeric_policy: &str,
 ) -> PyResult<Py<PyAny>> {
     let config = analysis::AnalysisConfig {
         min_count,
         pseudocount,
         method: parse_analysis_method(method)?,
         phased,
+        numeric_policy: numeric_policy
+            .parse()
+            .map_err(|e| PyValueError::new_err(format!("{e}")))?,
     };
     let variants = read_analysis_variants(tsv_path, region_col.as_deref())?;
     let output = analysis::analyze_imbalance_detailed(variants, &config)
@@ -516,7 +534,7 @@ fn analyze_imbalance(
 
 /// Fit balanced-null dispersion without testing allelic effects.
 #[pyfunction]
-#[pyo3(signature = (tsv_path, min_count=10, pseudocount=1, method="single", phased=false, region_col=None))]
+#[pyo3(signature = (tsv_path, min_count=10, pseudocount=1, method="single", phased=false, region_col=None, numeric_policy="original-csv"))]
 fn fit_imbalance_dispersion(
     py: Python,
     tsv_path: &str,
@@ -525,6 +543,7 @@ fn fit_imbalance_dispersion(
     method: &str,
     phased: bool,
     region_col: Option<String>,
+    numeric_policy: &str,
 ) -> PyResult<Py<PyAny>> {
     use pyo3::types::PyDict;
 
@@ -534,6 +553,9 @@ fn fit_imbalance_dispersion(
         pseudocount,
         method: analysis_method,
         phased,
+        numeric_policy: numeric_policy
+            .parse()
+            .map_err(|e| PyValueError::new_err(format!("{e}")))?,
     };
     let variants = read_analysis_variants(tsv_path, region_col.as_deref())?;
     let fit = analysis::fit_imbalance_dispersion(variants, &config)
@@ -563,6 +585,7 @@ fn fit_imbalance_dispersion(
             .map(|standardization| standardization.1),
     )?;
     result.set_item("n_observations", fit.n_observations)?;
+    result.set_item("numeric_policy", fit.numeric_policy.as_str())?;
     Ok(result.unbind().into_any())
 }
 
@@ -571,7 +594,7 @@ fn fit_imbalance_dispersion(
 /// Supplying `rho` (single) or all four linear parameters runs a fixed-nuisance
 /// test. Omitting them retains the legacy fit-and-test behavior.
 #[pyfunction]
-#[pyo3(signature = (tsv_path, min_count=10, pseudocount=1, phased=false, region_col=None, method="single", rho=None, linear_d1=None, linear_d2=None, linear_depth_center=None, linear_depth_scale=None, exact_snv=None))]
+#[pyo3(signature = (tsv_path, min_count=10, pseudocount=1, phased=false, region_col=None, method="single", rho=None, linear_d1=None, linear_d2=None, linear_depth_center=None, linear_depth_scale=None, exact_snv=None, numeric_policy="original-csv"))]
 #[allow(clippy::too_many_arguments)]
 fn analyze_imbalance_run(
     py: Python,
@@ -587,6 +610,7 @@ fn analyze_imbalance_run(
     linear_depth_center: Option<f64>,
     linear_depth_scale: Option<f64>,
     exact_snv: Option<bool>,
+    numeric_policy: &str,
 ) -> PyResult<Py<PyAny>> {
     use pyo3::types::PyDict;
 
@@ -611,6 +635,9 @@ fn analyze_imbalance_run(
         pseudocount,
         method: analysis_method,
         phased,
+        numeric_policy: numeric_policy
+            .parse()
+            .map_err(|e| PyValueError::new_err(format!("{e}")))?,
     };
     let variants = read_analysis_variants(tsv_path, region_col.as_deref())?;
     let output = match fixed_parameters {
@@ -637,6 +664,7 @@ fn analyze_imbalance_run(
     result.set_item("n_observations", output.n_observations)?;
     result.set_item("requested_phased", phased)?;
     result.set_item("effective_phased", output.effective_phased)?;
+    result.set_item("numeric_policy", output.numeric_policy.as_str())?;
     result.set_item(
         "nuisance_source",
         if fixed_nuisance { "fixed" } else { "fitted" },

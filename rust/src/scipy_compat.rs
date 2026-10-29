@@ -272,12 +272,67 @@ pub(crate) fn betabinom_logpmf(k: u32, n: u32, alpha: f64, beta: f64) -> Result<
     Ok(combiln + betaln_positive(k + alpha, n - k + beta) - betaln_positive(alpha, beta))
 }
 
+/// Numeric dispatch used by the archived UInt16 CSV reader in SciPy 1.13.1.
+///
+/// Array counts select float32 for floor/log and the combinatorial beta term.
+/// Scalar observations promote k to signed integer before floor, so only the
+/// log(n+1) term is float32. Shape-dependent terms remain float64 in both cases.
+/// Count storage stays wide; callers select this path only for a whole input
+/// whose adjusted counts and n+1 are representable without UInt16 overflow.
+pub(crate) fn betabinom_logpmf_csv(
+    k: u32,
+    n: u32,
+    alpha: f64,
+    beta: f64,
+    scalar_observation: bool,
+) -> Result<f64> {
+    if !alpha.is_finite() || !beta.is_finite() || alpha <= 0.0 || beta <= 0.0 {
+        bail!("beta-binomial shape parameters must be finite and positive");
+    }
+    if k > n {
+        return Ok(f64::NEG_INFINITY);
+    }
+    let k = f64::from(k);
+    let n = f64::from(n);
+    let log_depth = ((n + 1.0) as f32).ln();
+    let combinatorial_beta = betaln_positive(n - k + 1.0, k + 1.0);
+    let combiln = if scalar_observation {
+        -f64::from(log_depth) - combinatorial_beta
+    } else {
+        f64::from(-log_depth - combinatorial_beta as f32)
+    };
+    Ok(combiln + betaln_positive(k + alpha, n - k + beta) - betaln_positive(alpha, beta))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn close(actual: f64, expected: f64) {
         assert!((actual - expected).abs() <= 5e-14 * expected.abs().max(1.0));
+    }
+
+    #[test]
+    fn scipy_1131_original_csv_scalar_and_array_dispatch() {
+        // Independently measured from the untouched UInt16 input path in
+        // NumPy 1.26.4 / SciPy 1.13.1, not rounded wide-kernel expectations.
+        let cases = [
+            (0, 10, -5.8465224200188715, -5.8465224833716256),
+            (4, 10, -1.6725316728504964, -1.6725316159166894),
+            (100, 200, -3.8688931555174086, -3.8688917017021787),
+            (1000, 2000, -6.104445073873304, -6.1043958204642159),
+            (65530, 65534, -120.11274213277068, -120.1127413123919),
+        ];
+        let shape = 0.5 * (1.0 - 0.03) / 0.03;
+        for (k, n, array, scalar) in cases {
+            for (is_scalar, expected) in [(false, array), (true, scalar)] {
+                let actual = betabinom_logpmf_csv(k, n, shape, shape, is_scalar).unwrap();
+                assert!(
+                    (actual - expected).abs() < 1e-10,
+                    "k={k}, n={n}, scalar={is_scalar}: {actual} != {expected}"
+                );
+            }
+        }
     }
 
     #[test]

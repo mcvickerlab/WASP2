@@ -122,6 +122,8 @@ pub struct RemapConfig {
     pub max_seqs: usize,
     /// Whether genotypes are phased
     pub is_phased: bool,
+    /// Quality for inserted bases when neither flank provides qualities.
+    pub insert_qual: u8,
 }
 
 impl Default for RemapConfig {
@@ -129,6 +131,7 @@ impl Default for RemapConfig {
         Self {
             max_seqs: 64,
             is_phased: true,
+            insert_qual: 30,
         }
     }
 }
@@ -686,7 +689,7 @@ fn process_read_pair(
 pub fn generate_haplotype_seqs(
     read: &bam::Record,
     variants: &[&VariantSpan],
-    _config: &RemapConfig,
+    config: &RemapConfig,
 ) -> Result<Option<Vec<(Vec<u8>, Vec<u8>)>>> {
     if variants.is_empty() {
         // No variants, return original sequence twice
@@ -826,7 +829,8 @@ pub fn generate_haplotype_seqs(
                     &[]
                 };
 
-                let extra_quals = fill_insertion_quals(extra_len, left_qual, right_qual, 30);
+                let extra_quals =
+                    fill_insertion_quals(extra_len, left_qual, right_qual, config.insert_qual);
                 let mut combined = split_qual[i].to_vec();
                 combined.extend(extra_quals);
                 hap1_qual_parts.push(combined);
@@ -871,7 +875,8 @@ pub fn generate_haplotype_seqs(
                     &[]
                 };
 
-                let extra_quals = fill_insertion_quals(extra_len, left_qual, right_qual, 30);
+                let extra_quals =
+                    fill_insertion_quals(extra_len, left_qual, right_qual, config.insert_qual);
                 let mut combined = split_qual[i].to_vec();
                 combined.extend(extra_quals);
                 hap2_qual_parts.push(combined);
@@ -892,7 +897,7 @@ pub fn generate_haplotype_seqs(
 pub fn generate_haplotype_seqs_view(
     read: &bam::Record,
     variants: &[VariantSpanView<'_>],
-    _config: &RemapConfig,
+    config: &RemapConfig,
 ) -> Result<Option<Vec<(Vec<u8>, Vec<u8>)>>> {
     // Compatibility wrapper: keep the old signature for tests/other callers.
     // Hot-path callers should use `generate_haplotype_seqs_view_with_buffers`.
@@ -901,13 +906,13 @@ pub fn generate_haplotype_seqs_view(
     decode_seq_into(read, &mut seq_buf);
     copy_qual_into(read, &mut qual_buf);
 
-    generate_haplotype_seqs_view_with_buffers(read, variants, _config, &seq_buf, &qual_buf)
+    generate_haplotype_seqs_view_with_buffers(read, variants, config, &seq_buf, &qual_buf)
 }
 
 pub fn generate_haplotype_seqs_view_with_buffers(
     read: &bam::Record,
     variants: &[VariantSpanView<'_>],
-    _config: &RemapConfig,
+    config: &RemapConfig,
     original_seq: &[u8],
     original_qual: &[u8],
 ) -> Result<Option<Vec<(Vec<u8>, Vec<u8>)>>> {
@@ -1081,7 +1086,8 @@ pub fn generate_haplotype_seqs_view_with_buffers(
                     &[]
                 };
 
-                let extra_quals = fill_insertion_quals(extra_len, left_qual, right_qual, 30);
+                let extra_quals =
+                    fill_insertion_quals(extra_len, left_qual, right_qual, config.insert_qual);
                 let mut combined = split_qual[i].to_vec();
                 combined.extend(extra_quals);
                 hap1_qual_parts.push(combined);
@@ -1119,7 +1125,8 @@ pub fn generate_haplotype_seqs_view_with_buffers(
                     &[]
                 };
 
-                let extra_quals = fill_insertion_quals(extra_len, left_qual, right_qual, 30);
+                let extra_quals =
+                    fill_insertion_quals(extra_len, left_qual, right_qual, config.insert_qual);
                 let mut combined = split_qual[i].to_vec();
                 combined.extend(extra_quals);
                 hap2_qual_parts.push(combined);
@@ -1995,6 +2002,44 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::NamedTempFile;
+
+    #[test]
+    fn test_insert_quality_configuration_reaches_owned_and_borrowed_haplotypes() {
+        // A one-base read has no flanking sequence, so only the inserted bases
+        // use the configured fallback. The original base retains its quality.
+        let read = create_test_record(100, "1M");
+        let variant = VariantSpan {
+            chrom: "chr1".into(),
+            start: 100,
+            stop: 101,
+            vcf_start: 100,
+            vcf_stop: 101,
+            mate: 1,
+            hap1: "A".into(),
+            hap2: "ATT".into(),
+        };
+        let view = [VariantSpanView {
+            vcf_start: 100,
+            vcf_stop: 101,
+            hap1: "A",
+            hap2: "ATT",
+        }];
+        for quality in [7, 30, 45] {
+            let config = RemapConfig {
+                insert_qual: quality,
+                ..RemapConfig::default()
+            };
+            let owned = generate_haplotype_seqs(&read, &[&variant], &config)
+                .unwrap()
+                .unwrap();
+            let borrowed = generate_haplotype_seqs_view(&read, &view, &config)
+                .unwrap()
+                .unwrap();
+            assert_eq!(owned, borrowed);
+            assert_eq!(owned[1].0, b"ATT");
+            assert_eq!(owned[1].1, vec![30, quality, quality]);
+        }
+    }
 
     #[test]
     fn test_remap_names_count_only_changed_pairs() {

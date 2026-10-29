@@ -33,6 +33,7 @@ def test_real_atac_conditional_optimizer_matches_python(tmp_path, case):
     counts.to_csv(count_file, sep="\t", index=False)
     output = wasp2_rust.analyze_imbalance_run(
         str(count_file),
+        numeric_policy="wide",  # The frozen conditional oracle uses wide DataFrame inputs.
         method=case["method"],
         phased=case["phased"],
         pseudocount=case["pseudocount"],

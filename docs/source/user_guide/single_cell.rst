@@ -9,10 +9,10 @@ The validated workflow is scATAC-seq. Rust performs allele counting; Python/SciP
 performs single-cell imbalance and differential inference through the Python CLI.
 The current counter does not implement UMI-aware molecule counting for scRNA-seq.
 
-Counting uses wide integer storage and inference uses wide count sums. Statistical
-compatibility follows the archived likelihood and testing procedures with consistent
-precision; it does not reproduce historical UInt16 overflow or mixed-precision
-rounding. The original and explicitly widened archive references are tested separately.
+Counting and accumulation use wide integers. Within the archive's valid count
+range, inference reproduces its intermediate numerical precision. Larger totals
+retain wide arithmetic rather than wrapping UInt16 values. Overflow protection,
+stable likelihood evaluation and boundary safeguards remain in effect.
 
 Barcode File Format
 -------------------

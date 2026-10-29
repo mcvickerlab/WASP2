@@ -4,18 +4,32 @@ Use two identical donor count tables so a shared dispersion fit also has the
 same optimum as separate fits. References come from Python, not from Rust.
 """
 
+import io
 import json
-from pathlib import Path
 
 import pandas as pd
 import pytest
-from scripts.compare_archive_analysis import bulk_counts, compare_frames
+from scripts.compare_archive_analysis import bulk_counts, compare_frames, load_archive
 
 from analysis.run_analysis_per_donor import run_per_donor_analysis
 
-REFERENCE = json.loads(
-    (Path(__file__).parent / "fixtures/archive_python_reference.json").read_text()
-)
+
+def csv_reference_input(tmp_path, frame, name="reference.tsv"):
+    """Execute the archive's own CSV reader, rather than a wide DataFrame oracle."""
+    path = tmp_path / name
+    frame.to_csv(path, sep="\t", index=False)
+    return str(path)
+
+
+def csv_fit_counts(frame):
+    """Independent global-fit extension uses the same measured CSV count dtypes."""
+    import numpy as np
+
+    return pd.read_csv(
+        io.StringIO(frame.to_csv(sep="\t", index=False)),
+        sep="\t",
+        dtype={"ref_count": np.uint16, "alt_count": np.uint16},
+    )
 
 
 @pytest.mark.rust
@@ -39,8 +53,16 @@ def test_donor_results_match_separate_archived_python(tmp_path, unit, phased, di
         min_donor_observations=4,
     )
     actual = pd.read_csv(paths["results"], sep="\t")
-    reference_unit = "atac" if unit == "feature" else "snv"
-    expected = pd.DataFrame(REFERENCE["bulk"][f"{reference_unit}/{phased}/{pc}"])
+    expected = (
+        load_archive()["as_analysis"]
+        .get_imbalance(
+            csv_reference_input(tmp_path, base),
+            region_col="region" if unit == "feature" else None,
+            phased=phased,
+            pseudocount=pc,
+        )
+        .rename(columns={"variant": "region"})
+    )
     assert set(actual["donor_id"]) == {"donorA", "donorB"}
     for _, donor_results in actual.groupby("donor_id"):
         donor_results = donor_results.copy()
@@ -69,7 +91,8 @@ def test_donor_default_pseudocount_matches_python(tmp_path):
         min_donor_observations=4,
     )
     actual = pd.read_csv(paths["results"], sep="\t").rename(columns={"feature_id": "region"})
-    comparison = compare_frames(pd.DataFrame(REFERENCE["bulk"]["atac/False/1"]), actual)
+    expected = load_archive()["as_analysis"].get_imbalance(str(count_file), region_col="region")
+    comparison = compare_frames(expected, actual)
     assert comparison["status"] == "PASS", comparison
 
 
@@ -131,6 +154,7 @@ def test_overlapping_donor_features_match_python(tmp_path, dispersion_scope, pha
     original_optimizer = archive.minimize_scalar
 
     def independent_fit(frame):
+        frame = csv_fit_counts(frame)
         ref = frame["ref_count"].to_numpy() + pc
         depth = frame["ref_count"].to_numpy() + frame["alt_count"].to_numpy() + 2 * pc
         if model == "linear":
@@ -162,7 +186,7 @@ def test_overlapping_donor_features_match_python(tmp_path, dispersion_scope, pha
     for donor, base in donors.items():
         with contextlib.redirect_stdout(io.StringIO()):
             expected = archive.get_imbalance(
-                base.copy(),
+                csv_reference_input(tmp_path, base),
                 region_col="region",
                 phased=phased,
                 pseudocount=pc,
@@ -235,7 +259,7 @@ def test_donor_phasing_matches_archive_fallback(tmp_path, scope, pc, case, reaso
     base.assign(donor_id="donorA").to_csv(file, sep="\t", index=False)
     with contextlib.redirect_stdout(io.StringIO()):
         expected = load_archive()["as_analysis"].get_imbalance(
-            base.copy(),
+            csv_reference_input(tmp_path, base),
             region_col="region",
             phased=True,
             pseudocount=pc,
@@ -316,7 +340,7 @@ def test_distinct_repeated_snp_observations_match_archive(tmp_path, unit, phased
     counts.to_csv(file, sep="\t", index=False)
     with contextlib.redirect_stdout(io.StringIO()):
         expected = load_archive()["as_analysis"].get_imbalance(
-            base.copy(),
+            csv_reference_input(tmp_path, base),
             region_col="region" if unit == "feature" else None,
             phased=phased,
             pseudocount=pc,
@@ -359,7 +383,7 @@ def test_fallback_duplicate_gt_is_ignored_after_phase_decision(tmp_path):
     base.assign(donor_id="A").to_csv(file, sep="\t", index=False)
     with contextlib.redirect_stdout(io.StringIO()):
         expected = load_archive()["as_analysis"].get_imbalance(
-            base.copy(),
+            csv_reference_input(tmp_path, base),
             region_col="region",
             phased=True,
         )
@@ -424,13 +448,14 @@ def test_linear_donor_matches_archive_fitting(tmp_path, depth_case, scope, pc, p
         archive.parse_opt = forward_ignored_phase
     pooled_parameters = None
     if scope == "global":
+        csv_counts = csv_fit_counts(counts)
         pooled_parameters = original_minimize(
             archive.opt_linear,
             x0=(0, 0),
             method="Nelder-Mead",
             args=(
-                counts["ref_count"].to_numpy() + pc,
-                counts["ref_count"].to_numpy() + counts["alt_count"].to_numpy() + 2 * pc,
+                csv_counts["ref_count"].to_numpy() + pc,
+                csv_counts["ref_count"].to_numpy() + csv_counts["alt_count"].to_numpy() + 2 * pc,
             ),
         ).x
     reference_parameters = []
@@ -450,7 +475,7 @@ def test_linear_donor_matches_archive_fitting(tmp_path, depth_case, scope, pc, p
     with contextlib.redirect_stdout(io.StringIO()):
         for donor, donor_counts in donors.items():
             expected_frames[donor] = archive.get_imbalance(
-                donor_counts.copy(),
+                csv_reference_input(tmp_path, donor_counts),
                 method="linear",
                 region_col="region",
                 phased=phased,
@@ -487,3 +512,49 @@ def test_linear_donor_matches_archive_fitting(tmp_path, depth_case, scope, pc, p
     for donor, observed in actual.groupby("donor_id"):
         comparison = compare_frames(expected_frames[donor], observed)
         assert comparison["status"] == "PASS", comparison
+
+
+@pytest.mark.rust
+def test_global_wide_fit_keeps_low_depth_donor_on_same_numeric_policy(tmp_path):
+    """A high-depth donor selects Wide for both nuisance fitting and all effects."""
+    import wasp2_rust
+
+    low = bulk_counts().drop(columns="gene")
+    high = low.copy()
+    high.loc[0, ["ref_count", "alt_count"]] = [40000, 40000]
+    counts = pd.concat(
+        [low.assign(donor_id="low"), high.assign(donor_id="high")], ignore_index=True
+    )
+    counts_file = tmp_path / "mixed.tsv"
+    counts.to_csv(counts_file, sep="\t", index=False)
+    paths = run_per_donor_analysis(
+        counts_file,
+        tmp_path / "results.tsv",
+        unit="feature",
+        region_col="region",
+        dispersion_scope="global",
+        pseudocount=0,
+        min_donor_observations=4,
+    )
+    fits = pd.read_csv(paths["dispersion"], sep="\t").set_index("donor_id")
+    assert fits["numeric_policy"].eq("wide").all()
+    assert fits["fit_id"].nunique() == 1
+    provenance = json.loads(paths["provenance"].read_text())
+    assert len(provenance["dispersion_fits"]) == 1
+    assert provenance["dispersion_fits"][0]["numeric_policy"] == "wide"
+
+    low_file = tmp_path / "low.tsv"
+    low.to_csv(low_file, sep="\t", index=False)
+    fixed = {"rho": float(fits.loc["low", "rho"]), "pseudocount": 0, "region_col": "region"}
+    original = wasp2_rust.analyze_imbalance_run(str(low_file), **fixed)
+    wide = wasp2_rust.analyze_imbalance_run(str(low_file), numeric_policy="wide", **fixed)
+    # The low donor alone is legacy-representable: forwarding is necessary,
+    # rather than merely rediscovering Wide from each donor's own count range.
+    assert original["numeric_policy"] == "original-csv"
+    assert wide["numeric_policy"] == "wide"
+    assert {row["region"]: row["null_ll"] for row in original["results"]} != {
+        row["region"]: row["null_ll"] for row in wide["results"]
+    }
+    observed = pd.read_csv(paths["results"], sep="\t")
+    observed = observed.loc[observed["donor_id"] == "low"].rename(columns={"feature_id": "region"})
+    assert compare_frames(pd.DataFrame(wide["results"]), observed)["status"] == "PASS"

@@ -3,8 +3,18 @@ use rust_htslib::bam::{self, Read, Writer};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::io::{BufRead, BufReader};
 
-/// Marker for buffered first mate (position data is obtained from the BAM record directly)
-struct BufferedRead;
+/// Mate identity is retained so duplicate alignments cannot complete a pair.
+struct BufferedRead {
+    first_in_template: bool,
+}
+
+fn eligible_remapped_read(read: &bam::Record) -> bool {
+    !read.is_unmapped()
+        && read.is_proper_pair()
+        && !read.is_secondary()
+        && !read.is_supplementary()
+        && (read.is_first_in_template() != read.is_last_in_template())
+}
 
 struct ExpectedPos {
     pos1: i64,
@@ -205,6 +215,7 @@ pub fn filter_bam_wasp(
     // Buffer for incomplete pairs: keyed by full qname (with WASP suffix)
     // This mimics Python's paired_read_gen which buffers until both mates arrive
     let mut read_buffer: FxHashMap<Vec<u8>, BufferedRead> = FxHashMap::default();
+    let mut completed_copies: FxHashSet<Vec<u8>> = FxHashSet::default();
 
     let mut remapped_reader = bam::Reader::from_path(&remapped_bam).map_err(|e| {
         PyErr::new::<pyo3::exceptions::PyIOError, _>(format!("Failed to open remapped BAM: {e}"))
@@ -218,11 +229,14 @@ pub fn filter_bam_wasp(
             Ok(r) => r,
             Err(_) => continue,
         };
-        if rec.is_unmapped() {
+        if !eligible_remapped_read(&rec) {
             continue;
         }
 
         let qname = rec.qname();
+        if completed_copies.contains(qname) {
+            continue;
+        }
 
         // Parse WASP name using the new function (handles both old and extended formats)
         let wasp_info = match parse_wasp_name(qname) {
@@ -234,6 +248,9 @@ pub fn filter_bam_wasp(
         let pos1 = wasp_info.pos1;
         let pos2 = wasp_info.pos2;
         let total = wasp_info.total_seqs;
+        if total <= 0 {
+            continue;
+        }
         let dyn_slop = if same_locus_slop > 0 {
             same_locus_slop
         } else {
@@ -244,14 +261,23 @@ pub fn filter_bam_wasp(
         let rec_pos = rec.pos();
         let mate_pos = rec.mpos();
 
-        if !read_buffer.contains_key(qname) {
-            // First mate of this pair - buffer it and continue
-            read_buffer.insert(qname.to_vec(), BufferedRead);
+        if let Some(first) = read_buffer.get(qname) {
+            if first.first_in_template == rec.is_first_in_template() {
+                continue;
+            }
+        } else {
+            read_buffer.insert(
+                qname.to_vec(),
+                BufferedRead {
+                    first_in_template: rec.is_first_in_template(),
+                },
+            );
             continue;
         }
 
         // Second mate arrived - now we have a complete pair, process it
         let _first_read = read_buffer.remove(qname).unwrap();
+        completed_copies.insert(qname.to_vec());
 
         // Initialize tracking for this original read name if not seen
         if !pos_map.contains_key(name) {
@@ -295,20 +321,17 @@ pub fn filter_bam_wasp(
             }
         }
 
-        // Drop bookkeeping if all expected pairs seen
-        if let Some(rem) = remaining.get(name) {
-            if *rem <= 0 {
-                remaining.remove(name);
-                pos_map.remove(name);
-            }
-        }
+        // Retain position and failure state until EOF. A later copy must not
+        // reinitialize a completed or rejected original read.
     }
 
     // Remove reads with missing counts (tracked separately from moved reads)
-    let missing_count = remaining.len() as u64;
+    let missing_count = remaining.values().filter(|&&count| count > 0).count() as u64;
     if missing_count > 0 {
-        for name in remaining.keys() {
-            keep_set.remove(name);
+        for (name, &count) in &remaining {
+            if count > 0 {
+                keep_set.remove(name);
+            }
         }
     }
 
@@ -369,6 +392,82 @@ pub fn filter_bam_wasp(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_filter_requires_primary_proper_complementary_mates_and_unique_copies() {
+        use bam::record::{Cigar, CigarString};
+        let dir = tempfile::tempdir().unwrap();
+        let mut header = bam::Header::new();
+        header.push_record(
+            bam::header::HeaderRecord::new(b"SQ")
+                .push_tag(b"SN", "chr1")
+                .push_tag(b"LN", 1000),
+        );
+        let make = |name: &[u8], flag: u16| {
+            let mut read = bam::Record::new();
+            read.set(
+                name,
+                Some(&CigarString(vec![Cigar::Match(20)])),
+                &[b'A'; 20],
+                &[30; 20],
+            );
+            read.set_flags(flag);
+            read.set_tid(0);
+            read.set_mtid(0);
+            let first = flag & 64 != 0;
+            read.set_pos(if first { 100 } else { 200 });
+            read.set_mpos(if first { 200 } else { 100 });
+            read
+        };
+        let original = dir.path().join("original.bam");
+        {
+            let mut out = Writer::from_path(&original, &header, bam::Format::Bam).unwrap();
+            for flag in [99, 147] {
+                out.write(&make(b"read", flag)).unwrap();
+            }
+        }
+        for (label, copies, expected) in [
+            ("proper", vec![("1_1", 99), ("1_1", 147)], 2),
+            ("improper", vec![("1_1", 97), ("1_1", 145)], 0),
+            ("secondary", vec![("1_1", 99), ("1_1", 99 | 256)], 0),
+            ("supplementary", vec![("1_1", 99), ("1_1", 99 | 2048)], 0),
+            ("duplicate_mate", vec![("1_1", 99), ("1_1", 99)], 0),
+            (
+                "duplicate_copy",
+                vec![("1_2", 99), ("1_2", 147), ("1_2", 99), ("1_2", 147)],
+                0,
+            ),
+            (
+                "all_copies",
+                vec![("1_2", 99), ("1_2", 147), ("2_2", 99), ("2_2", 147)],
+                2,
+            ),
+        ] {
+            let remapped = dir.path().join(format!("{label}.bam"));
+            {
+                let mut out = Writer::from_path(&remapped, &header, bam::Format::Bam).unwrap();
+                for (suffix, flag) in copies {
+                    out.write(&make(
+                        format!("read_WASP_100_200_{suffix}").as_bytes(),
+                        flag,
+                    ))
+                    .unwrap();
+                }
+            }
+            let output = dir.path().join(format!("{label}.kept.bam"));
+            let result = filter_bam_wasp(
+                original.to_str().unwrap().into(),
+                remapped.to_str().unwrap().into(),
+                output.to_str().unwrap().into(),
+                None,
+                1,
+                0,
+                None,
+            )
+            .unwrap();
+            assert_eq!(result.0, expected, "{label}");
+        }
+    }
 
     #[test]
     fn test_parse_i64_ascii() {

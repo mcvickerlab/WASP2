@@ -81,7 +81,12 @@ def test_full_public_atac_matrix(tmp_path, unit, model, phased, pc, record_prope
     path = tmp_path / "counts.tsv"
     frame.to_csv(path, sep="\t", index=False)
     output = wasp2_rust.analyze_imbalance_run(
-        str(path), method=model, phased=phased, region_col=region, pseudocount=pc
+        str(path),
+        method=model,
+        phased=phased,
+        region_col=region,
+        pseudocount=pc,
+        numeric_policy="wide",
     )
     # DataFrame input uses inferred wide counts. Also execute the original CSV
     # reader and a separately labeled adapter changing only its count dtypes.
@@ -105,6 +110,15 @@ def test_full_public_atac_matrix(tmp_path, unit, model, phased, pc, record_prope
                 )
                 .rename(columns={"variant": "region"})
             )
+    original_output = wasp2_rust.analyze_imbalance_run(
+        str(path), method=model, phased=phased, region_col=region, pseudocount=pc
+    )
+    assert original_output["numeric_policy"] == "original-csv"
+    original_comparison = compare_frames(
+        csv_results[False], pd.DataFrame(original_output["results"])
+    )
+    record_property("original_csv_comparison", json.dumps(original_comparison))
+    assert original_comparison["status"] == "PASS", original_comparison
     classification = classify_reference_differences(
         csv_results[False], csv_results[True], pd.DataFrame(output["results"])
     )
@@ -154,7 +168,7 @@ def test_full_public_atac_matrix(tmp_path, unit, model, phased, pc, record_prope
     if phased:
         command.append("--phased")
     subprocess.run(command, check=True, capture_output=True, text=True)
-    comparison = compare_frames(expected, pd.read_csv(cli_path, sep="\t"))
+    comparison = compare_frames(csv_results[False], pd.read_csv(cli_path, sep="\t"))
     assert comparison["status"] == "PASS", ("CLI", comparison)
     if unit == "peak":
         frame.assign(donor_id="HG001").to_csv(path, sep="\t", index=False)
@@ -172,6 +186,6 @@ def test_full_public_atac_matrix(tmp_path, unit, model, phased, pc, record_prope
             actual = pd.read_csv(paths["results"], sep="\t").rename(
                 columns={"feature_id": "region"}
             )
-            comparison = compare_frames(expected, actual)
+            comparison = compare_frames(csv_results[False], actual)
             assert comparison["status"] == "PASS", (scope, comparison)
             check_dispersion(pd.read_csv(paths["dispersion"], sep="\t").iloc[0])

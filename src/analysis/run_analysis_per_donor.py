@@ -489,11 +489,15 @@ def _fit_metadata(
 ) -> dict[str, FitMetadataValue]:
     metadata: dict[str, FitMetadataValue] = {}
     for name, value in raw_fit.items():
-        if name != "fit_status" and name != "optimizer" and not name.startswith("optimizer_"):
+        if name not in {"fit_status", "optimizer", "numeric_policy"} and not name.startswith(
+            "optimizer_"
+        ):
             continue
         if value is None:
             continue
         if isinstance(value, str):
+            if name == "numeric_policy" and value not in {"original-csv", "wide"}:
+                raise RuntimeError("Rust returned an invalid numeric_policy")
             if not value or any(character in value for character in "\t\r\n"):
                 raise RuntimeError(f"Rust returned an invalid {name}")
             metadata[name] = value
@@ -740,6 +744,8 @@ def _call_analyzer_with_fit(
         "linear_depth_center": fit.linear_depth_center,
         "linear_depth_scale": fit.linear_depth_scale,
     }
+    if "numeric_policy" in fit.payload:
+        explicit_kwargs["numeric_policy"] = fit.payload["numeric_policy"]
     if _is_known_pyo3_api(analyzer):
         raw_run = analyzer(str(path), **explicit_kwargs)
     else:
@@ -763,6 +769,11 @@ def _call_analyzer_with_fit(
         raise RuntimeError("Rust donor-analysis API changed the fixed dispersion parameters")
     if raw_run.get("nuisance_source") not in {None, "fixed"}:
         raise RuntimeError("Rust donor-analysis API refitted the supplied dispersion parameters")
+    if (
+        "numeric_policy" in fit.payload
+        and raw_run.get("numeric_policy") != fit.payload["numeric_policy"]
+    ):
+        raise RuntimeError("Rust donor-analysis API changed the supplied numeric policy")
     run = {**raw_run, "dispersion_fit": fit.payload}
     if not isinstance(run, Mapping):
         raise RuntimeError("Rust donor-analysis API returned an invalid payload")

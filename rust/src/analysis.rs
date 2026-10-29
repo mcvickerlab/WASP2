@@ -1,4 +1,4 @@
-use crate::scipy_compat::{betabinom_logpmf, numpy_sum};
+use crate::scipy_compat::{betabinom_logpmf, betabinom_logpmf_csv, numpy_sum};
 /// WASP2 Analysis Module - Beta-binomial Allelic Imbalance Detection
 ///
 /// Rust implementation of the Python analysis stage (src/analysis/as_analysis.py)
@@ -61,6 +61,7 @@ pub struct ImbalanceResult {
 /// Results and fitted nuisance parameters from one independent analysis table.
 #[derive(Debug, Clone)]
 pub struct AnalysisOutput {
+    pub numeric_policy: NumericPolicy,
     pub results: Vec<ImbalanceResult>,
     pub rho: Option<f64>,
     pub linear_params: Option<(f64, f64)>,
@@ -70,9 +71,44 @@ pub struct AnalysisOutput {
     pub effective_phased: bool,
 }
 
+/// Select the numerical input contract independently of count storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NumericPolicy {
+    OriginalCsv,
+    Wide,
+}
+
+impl NumericPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OriginalCsv => "original-csv",
+            Self::Wide => "wide",
+        }
+    }
+
+    fn logpmf(self, k: u32, n: u32, alpha: f64, beta: f64, scalar: bool) -> Result<f64> {
+        match self {
+            Self::OriginalCsv => betabinom_logpmf_csv(k, n, alpha, beta, scalar),
+            Self::Wide => betabinom_logpmf(k, n, alpha, beta),
+        }
+    }
+}
+
+impl std::str::FromStr for NumericPolicy {
+    type Err = anyhow::Error;
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "original-csv" => Ok(Self::OriginalCsv),
+            "wide" => Ok(Self::Wide),
+            _ => anyhow::bail!("numeric_policy must be 'original-csv' or 'wide'"),
+        }
+    }
+}
+
 /// Configuration for analysis
 #[derive(Debug, Clone)]
 pub struct AnalysisConfig {
+    pub numeric_policy: NumericPolicy,
     pub min_count: u32,
     pub pseudocount: u32,
     pub method: AnalysisMethod,
@@ -184,6 +220,7 @@ impl DispersionParameters {
 /// Result of nuisance-only fitting on one independent table.
 #[derive(Debug, Clone, Copy)]
 pub struct DispersionFit {
+    pub numeric_policy: NumericPolicy,
     pub parameters: DispersionParameters,
     pub n_observations: usize,
 }
@@ -191,6 +228,7 @@ pub struct DispersionFit {
 impl Default for AnalysisConfig {
     fn default() -> Self {
         Self {
+            numeric_policy: NumericPolicy::Wide,
             min_count: 10,
             pseudocount: 1,
             method: AnalysisMethod::Single,
@@ -306,7 +344,19 @@ fn expit(x: f64) -> f64 {
 ///
 /// # Returns
 /// Negative log-likelihood value (for minimization)
+#[allow(dead_code)]
 pub fn opt_prob(prob: f64, rho: f64, k: u32, n: u32) -> Result<f64> {
+    opt_prob_with_policy(prob, rho, k, n, NumericPolicy::Wide, true)
+}
+
+fn opt_prob_with_policy(
+    prob: f64,
+    rho: f64,
+    k: u32,
+    n: u32,
+    policy: NumericPolicy,
+    scalar: bool,
+) -> Result<f64> {
     // Clamp rho to prevent division by zero (Issue #228)
     let rho = clamp_rho(rho);
 
@@ -314,22 +364,23 @@ pub fn opt_prob(prob: f64, rho: f64, k: u32, n: u32) -> Result<f64> {
     let alpha = prob * (1.0 - rho) / rho;
     let beta = (1.0 - prob) * (1.0 - rho) / rho;
 
-    Ok(-betabinom_logpmf(k, n, alpha, beta)?)
+    Ok(-policy.logpmf(k, n, alpha, beta, scalar)?)
 }
 
 /// Calculate beta-binomial log-likelihood for array of counts
 ///
 /// Python equivalent: Used in `single_model()` for null/alt likelihood
-pub fn betabinom_logpmf_sum(
+fn betabinom_logpmf_sum_with_policy(
     ref_counts: &[u32],
     n_array: &[u32],
     alpha: f64,
     beta: f64,
+    policy: NumericPolicy,
 ) -> Result<f64> {
     let values: Vec<_> = ref_counts
         .iter()
         .zip(n_array)
-        .map(|(&k, &n)| betabinom_logpmf(k, n, alpha, beta))
+        .map(|(&k, &n)| policy.logpmf(k, n, alpha, beta, false))
         .collect::<Result<_>>()?;
     Ok(numpy_sum(&values))
 }
@@ -341,7 +392,7 @@ pub fn betabinom_logpmf_sum(
 /// Optimize dispersion parameter using Brent's method
 ///
 /// Python equivalent: `minimize_scalar()` in scipy.optimize
-fn optimize_dispersion(ref_counts: &[u32], n_array: &[u32]) -> Result<f64> {
+fn optimize_dispersion(ref_counts: &[u32], n_array: &[u32], policy: NumericPolicy) -> Result<f64> {
     // Objective function: negative log-likelihood of null model (prob=0.5)
     let objective = |rho: f64| -> f64 {
         // Clamp rho to prevent division by zero (Issue #228)
@@ -349,7 +400,7 @@ fn optimize_dispersion(ref_counts: &[u32], n_array: &[u32]) -> Result<f64> {
         let alpha = 0.5 * (1.0 - rho) / rho;
         let beta = 0.5 * (1.0 - rho) / rho;
 
-        match betabinom_logpmf_sum(ref_counts, n_array, alpha, beta) {
+        match betabinom_logpmf_sum_with_policy(ref_counts, n_array, alpha, beta, policy) {
             Ok(ll) => -ll, // Return negative for minimization
             Err(_) => f64::INFINITY,
         }
@@ -367,6 +418,7 @@ fn optimize_dispersion_linear(
     ref_counts: &[u32],
     n_array: &[u32],
     raw_depths: &[u32],
+    policy: NumericPolicy,
 ) -> Result<(f64, f64, f64, f64)> {
     if ref_counts.len() != n_array.len() || ref_counts.len() != raw_depths.len() {
         anyhow::bail!("linear dispersion inputs have inconsistent lengths");
@@ -391,7 +443,7 @@ fn optimize_dispersion_linear(
             let alpha = 0.5 * (1.0 - rho) / rho;
 
             // Beta-binomial log-pmf with α = β (null: p=0.5)
-            if let Ok(log_pmf) = betabinom_logpmf(ref_count, n, alpha, alpha) {
+            if let Ok(log_pmf) = policy.logpmf(ref_count, n, alpha, alpha, false) {
                 values.push(log_pmf);
             } else {
                 return f64::INFINITY;
@@ -420,11 +472,17 @@ fn optimize_dispersion_linear(
 /// Optimize probability parameter for alternative model
 ///
 /// Python equivalent: `parse_opt()` calling `minimize_scalar(opt_prob, ...)`
-fn optimize_prob(ref_counts: &[u32], n_array: &[u32], disp: f64) -> Result<(f64, f64)> {
+fn optimize_prob(
+    ref_counts: &[u32],
+    n_array: &[u32],
+    disp: f64,
+    policy: NumericPolicy,
+) -> Result<(f64, f64)> {
     // For single SNP, optimize directly
     if ref_counts.len() == 1 {
         let objective = |prob: f64| -> f64 {
-            opt_prob(prob, disp, ref_counts[0], n_array[0]).unwrap_or(f64::INFINITY)
+            opt_prob_with_policy(prob, disp, ref_counts[0], n_array[0], policy, true)
+                .unwrap_or(f64::INFINITY)
         };
 
         let mu = scipy_bounded_minimize(objective, 0.0, 1.0, 1e-5, 500)?;
@@ -436,7 +494,7 @@ fn optimize_prob(ref_counts: &[u32], n_array: &[u32], disp: f64) -> Result<(f64,
     let objective = |prob: f64| -> f64 {
         let mut sum = 0.0;
         for (k, n) in ref_counts.iter().zip(n_array.iter()) {
-            match opt_prob(prob, disp, *k, *n) {
+            match opt_prob_with_policy(prob, disp, *k, *n, policy, false) {
                 Ok(nll) => sum += nll,
                 Err(_) => return f64::INFINITY,
             }
@@ -476,6 +534,7 @@ fn optimize_prob_phased(
     n_array: &[u32],
     gt_array: &[u8],
     disp: &[f64],
+    policy: NumericPolicy,
 ) -> Result<(f64, f64)> {
     // Normalize phase so the first SNP is with respect to ref (matches Python).
     let flip = gt_array.first().is_some_and(|&g| g > 0);
@@ -497,7 +556,7 @@ fn optimize_prob_phased(
         {
             let rho = if disp.len() > 1 { disp[i] } else { disp[0] };
             let phased_prob = (prob - g as f64).abs();
-            match opt_prob(phased_prob, rho, k, n) {
+            match opt_prob_with_policy(phased_prob, rho, k, n, policy, false) {
                 Ok(nll) => sum += nll,
                 Err(_) => return f64::INFINITY,
             }
@@ -528,6 +587,7 @@ fn optimize_prob_phased(
 ///
 /// # Returns
 /// Negative log-likelihood value (for minimization)
+#[allow(dead_code)]
 pub fn optimize_prob_unphased_dp(
     prob: f64,
     disp: &[f64],
@@ -535,6 +595,26 @@ pub fn optimize_prob_unphased_dp(
     first_n: u32,
     phase_ref: &[u32],
     phase_n: &[u32],
+) -> Result<f64> {
+    optimize_prob_unphased_dp_with_policy(
+        prob,
+        disp,
+        first_ref,
+        first_n,
+        phase_ref,
+        phase_n,
+        NumericPolicy::Wide,
+    )
+}
+
+fn optimize_prob_unphased_dp_with_policy(
+    prob: f64,
+    disp: &[f64],
+    first_ref: u32,
+    first_n: u32,
+    phase_ref: &[u32],
+    phase_n: &[u32],
+    policy: NumericPolicy,
 ) -> Result<f64> {
     if disp.is_empty() {
         anyhow::bail!("at least one dispersion value is required");
@@ -555,17 +635,17 @@ pub fn optimize_prob_unphased_dp(
         let rho = clamp_rho(rho);
         let alpha1 = prob * (1.0 - rho) / rho;
         let beta1 = (1.0 - prob) * (1.0 - rho) / rho;
-        let lp1 = betabinom_logpmf(ref_count, n, alpha1, beta1)?;
+        let lp1 = policy.logpmf(ref_count, n, alpha1, beta1, false)?;
         // Python calls opt_prob(1-prob), recomputing both shape parameters.
         // Swapping alpha/beta avoids a subtraction and changes last-bit rounding.
         let opposite_prob = 1.0 - prob;
         let alpha2 = opposite_prob * (1.0 - rho) / rho;
         let beta2 = (1.0 - opposite_prob) * (1.0 - rho) / rho;
-        let lp2 = betabinom_logpmf(ref_count, n, alpha2, beta2)?;
+        let lp2 = policy.logpmf(ref_count, n, alpha2, beta2, false)?;
         Ok((lp1, lp2))
     };
 
-    let first_nll = opt_prob(prob, first_disp, first_ref, first_n)?;
+    let first_nll = opt_prob_with_policy(prob, first_disp, first_ref, first_n, policy, true)?;
     let mut log_likelihood = -first_nll;
     let mut previous_probability = 1.0;
     let mut product_is_normal = true;
@@ -881,12 +961,14 @@ fn single_model_with_dispersion(
     }
 
     eprintln!("Optimizing dispersion parameter...");
-    let parameters = fit_dispersion_parameters(&variants, AnalysisMethod::Single, 0)?;
+    let parameters =
+        fit_dispersion_parameters(&variants, AnalysisMethod::Single, 0, NumericPolicy::Wide)?;
     let DispersionParameters::Single { rho: disp } = parameters else {
         unreachable!("single fit returned linear parameters")
     };
     eprintln!("  Dispersion: {disp:.6}");
-    let results = test_fixed_dispersion(variants, phased, parameters, false, 0)?;
+    let results =
+        test_fixed_dispersion(variants, phased, parameters, false, 0, NumericPolicy::Wide)?;
     Ok((results, disp))
 }
 
@@ -910,12 +992,14 @@ pub fn linear_model_with_dispersion(
     }
 
     eprintln!("Optimizing linear dispersion parameters...");
-    let parameters = fit_dispersion_parameters(&variants, AnalysisMethod::Linear, 0)?;
+    let parameters =
+        fit_dispersion_parameters(&variants, AnalysisMethod::Linear, 0, NumericPolicy::Wide)?;
     let DispersionParameters::Linear { d1, d2, .. } = parameters else {
         unreachable!("linear fit returned scalar parameters")
     };
     eprintln!("  d1 = {d1:.6}, d2 = {d2:.6}");
-    let results = test_fixed_dispersion(variants, phased, parameters, false, 0)?;
+    let results =
+        test_fixed_dispersion(variants, phased, parameters, false, 0, NumericPolicy::Wide)?;
     Ok((results, d1, d2))
 }
 
@@ -928,6 +1012,7 @@ fn fit_dispersion_parameters(
     variants: &[VariantCounts],
     method: AnalysisMethod,
     pseudocount: u32,
+    policy: NumericPolicy,
 ) -> Result<DispersionParameters> {
     if variants.is_empty() {
         anyhow::bail!("cannot fit dispersion without observations");
@@ -937,7 +1022,7 @@ fn fit_dispersion_parameters(
     let n_array: Vec<u32> = variants.iter().map(checked_depth).collect::<Result<_>>()?;
     match method {
         AnalysisMethod::Single => Ok(DispersionParameters::Single {
-            rho: optimize_dispersion(&ref_counts, &n_array)?,
+            rho: optimize_dispersion(&ref_counts, &n_array, policy)?,
         }),
         AnalysisMethod::Linear => {
             let raw_depths: Vec<u32> = variants
@@ -945,7 +1030,7 @@ fn fit_dispersion_parameters(
                 .map(|variant| raw_depth(variant, pseudocount))
                 .collect::<Result<_>>()?;
             let (d1, d2, depth_center, depth_scale) =
-                optimize_dispersion_linear(&ref_counts, &n_array, &raw_depths)?;
+                optimize_dispersion_linear(&ref_counts, &n_array, &raw_depths, policy)?;
             Ok(DispersionParameters::Linear {
                 d1,
                 d2,
@@ -994,6 +1079,7 @@ fn test_fixed_dispersion(
     parameters: DispersionParameters,
     exact_snv_pvalues: bool,
     pseudocount: u32,
+    policy: NumericPolicy,
 ) -> Result<Vec<ImbalanceResult>> {
     if exact_snv_pvalues {
         anyhow::bail!("Exact SNV p-values are not supported; use the archived chi-square LRT");
@@ -1044,7 +1130,7 @@ fn test_fixed_dispersion(
                 .zip(region_rho.iter())
             {
                 let alpha = 0.5 * (1.0 - rho) / rho;
-                null_ll += betabinom_logpmf(ref_count, n, alpha, alpha)?;
+                null_ll += policy.logpmf(ref_count, n, alpha, alpha, false)?;
             }
 
             let all_gt = indices.iter().all(|&i| variants[i].gt.is_some());
@@ -1053,20 +1139,21 @@ fn test_fixed_dispersion(
                     .iter()
                     .map(|&i| variants[i].gt.expect("gt present (checked by all_gt)"))
                     .collect();
-                optimize_prob_phased(&region_ref, &region_n, &region_gt, &region_rho)?
+                optimize_prob_phased(&region_ref, &region_n, &region_gt, &region_rho, policy)?
             } else if indices.len() > 1 {
                 let first_ref = region_ref[0];
                 let first_n = region_n[0];
                 let phase_ref = &region_ref[1..];
                 let phase_n = &region_n[1..];
                 let objective = |prob: f64| -> f64 {
-                    optimize_prob_unphased_dp(
+                    optimize_prob_unphased_dp_with_policy(
                         prob,
                         &region_rho,
                         first_ref,
                         first_n,
                         phase_ref,
                         phase_n,
+                        policy,
                     )
                     .unwrap_or(f64::INFINITY)
                 };
@@ -1075,7 +1162,7 @@ fn test_fixed_dispersion(
                 let alt_ll = -objective(mu);
                 (alt_ll, mu)
             } else {
-                optimize_prob(&region_ref, &region_n, region_rho[0])?
+                optimize_prob(&region_ref, &region_n, region_rho[0], policy)?
             };
 
             let lrt = (-2.0 * (null_ll - alt_ll)).max(0.0);
@@ -1117,6 +1204,7 @@ fn test_fixed_dispersion(
 ///
 /// Python equivalent: `get_imbalance()` in as_analysis.py
 struct PreparedAnalysis {
+    numeric_policy: NumericPolicy,
     variants: Vec<VariantCounts>,
     effective_phased: bool,
 }
@@ -1125,6 +1213,18 @@ fn prepare_analysis(
     variants: Vec<VariantCounts>,
     config: &AnalysisConfig,
 ) -> Result<PreparedAnalysis> {
+    let numeric_policy = if config.numeric_policy == NumericPolicy::OriginalCsv
+        && variants.iter().all(|v| {
+            v.ref_count
+                .checked_add(config.pseudocount)
+                .zip(v.alt_count.checked_add(config.pseudocount))
+                .and_then(|(r, a)| r.checked_add(a))
+                .is_some_and(|n| n < u32::from(u16::MAX))
+        }) {
+        NumericPolicy::OriginalCsv
+    } else {
+        NumericPolicy::Wide
+    };
     let threshold = config
         .pseudocount
         .checked_mul(2)
@@ -1168,6 +1268,7 @@ fn prepare_analysis(
         );
     }
     Ok(PreparedAnalysis {
+        numeric_policy,
         variants: deduped,
         effective_phased: phased,
     })
@@ -1216,10 +1317,12 @@ fn analyze_prepared(
         parameters,
         exact_snv_pvalues,
         config.pseudocount,
+        prepared.numeric_policy,
     )?;
     remove_result_pseudocounts(&mut results, config.pseudocount)?;
 
     Ok(AnalysisOutput {
+        numeric_policy: prepared.numeric_policy,
         results,
         rho: parameters.rho(),
         linear_params: parameters.linear_params(),
@@ -1248,8 +1351,12 @@ pub fn fit_imbalance_dispersion(
         AnalysisMethod::Single => eprintln!("Optimizing dispersion parameter..."),
         AnalysisMethod::Linear => eprintln!("Optimizing linear dispersion parameters..."),
     }
-    let parameters =
-        fit_dispersion_parameters(&prepared.variants, config.method, config.pseudocount)?;
+    let parameters = fit_dispersion_parameters(
+        &prepared.variants,
+        config.method,
+        config.pseudocount,
+        prepared.numeric_policy,
+    )?;
     match parameters {
         DispersionParameters::Single { rho } => eprintln!("  Dispersion: {rho:.6}"),
         DispersionParameters::Linear {
@@ -1264,6 +1371,7 @@ pub fn fit_imbalance_dispersion(
         }
     }
     Ok(DispersionFit {
+        numeric_policy: prepared.numeric_policy,
         parameters,
         n_observations: prepared.variants.len(),
     })
@@ -1289,6 +1397,7 @@ pub fn analyze_imbalance_detailed(
     let n_observations = prepared.variants.len();
     if n_observations == 0 {
         return Ok(AnalysisOutput {
+            numeric_policy: prepared.numeric_policy,
             results: vec![],
             rho: None,
             linear_params: None,
@@ -1303,8 +1412,12 @@ pub fn analyze_imbalance_detailed(
         AnalysisMethod::Single => eprintln!("Optimizing dispersion parameter..."),
         AnalysisMethod::Linear => eprintln!("Optimizing linear dispersion parameters..."),
     }
-    let parameters =
-        fit_dispersion_parameters(&prepared.variants, config.method, config.pseudocount)?;
+    let parameters = fit_dispersion_parameters(
+        &prepared.variants,
+        config.method,
+        config.pseudocount,
+        prepared.numeric_policy,
+    )?;
     match parameters {
         DispersionParameters::Single { rho } => eprintln!("  Dispersion: {rho:.6}"),
         DispersionParameters::Linear {
@@ -1657,6 +1770,7 @@ mod tests {
             DispersionParameters::Single { rho: 0.1 },
             false,
             0,
+            NumericPolicy::Wide,
         )
         .unwrap_err();
         assert!(error.to_string().contains("region peak1"), "{error}");
@@ -1705,6 +1819,7 @@ mod tests {
             pseudocount: 0,
             method: AnalysisMethod::Single,
             phased: true,
+            numeric_policy: NumericPolicy::Wide,
         };
         let unphased_cfg = AnalysisConfig {
             phased: false,
@@ -1736,6 +1851,7 @@ mod tests {
             pseudocount: 1,
             method: AnalysisMethod::Single,
             phased: false,
+            numeric_policy: NumericPolicy::Wide,
         };
         let output = analyze_imbalance_detailed(variants, &config).unwrap();
         assert_eq!(output.results.len(), 1);
@@ -1753,6 +1869,7 @@ mod tests {
             pseudocount: 1,
             method: AnalysisMethod::Single,
             phased: false,
+            numeric_policy: NumericPolicy::Wide,
         };
         let nuisance = DispersionParameters::Single { rho: 0.04 };
         let output = analyze_imbalance_with_fixed_dispersion(
@@ -1783,6 +1900,7 @@ mod tests {
             pseudocount: 0,
             method: AnalysisMethod::Linear,
             phased: false,
+            numeric_policy: NumericPolicy::Wide,
         };
         let nuisance = DispersionParameters::Linear {
             d1: -4.25,
@@ -1811,6 +1929,7 @@ mod tests {
             pseudocount: 0,
             method: AnalysisMethod::Linear,
             phased: false,
+            numeric_policy: NumericPolicy::Wide,
         };
         for depth_scale in [0.0, -1.0, f64::NAN, f64::INFINITY] {
             let error = analyze_imbalance_with_fixed_dispersion(
@@ -1841,6 +1960,7 @@ mod tests {
             pseudocount: 3,
             method: AnalysisMethod::Linear,
             phased: false,
+            numeric_policy: NumericPolicy::Wide,
         };
         let fit = fit_imbalance_dispersion(variants, &config).unwrap();
         let (center, scale) = fit.parameters.linear_depth_standardization().unwrap();
@@ -1862,6 +1982,7 @@ mod tests {
             pseudocount: 2,
             method: AnalysisMethod::Linear,
             phased: false,
+            numeric_policy: NumericPolicy::Wide,
         };
         let fit = fit_imbalance_dispersion(variants, &config).unwrap();
         assert_eq!(

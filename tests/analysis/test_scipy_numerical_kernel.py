@@ -32,6 +32,7 @@ def test_fixed_real_atac_matches_native_python_and_frozen_mac(tmp_path, case):
     pd.DataFrame(case["counts"]).to_csv(counts_file, sep="\t", index=False)
     output = wasp2_rust.analyze_imbalance_run(
         str(counts_file),
+        numeric_policy="wide",
         method=case["method"],
         phased=case["phased"],
         pseudocount=case["pseudocount"],
@@ -75,6 +76,7 @@ def test_fixed_dispersion_null_logpmf_matches_scipy(tmp_path, rho, ref_count, to
     ).to_csv(counts_file, sep="\t", index=False)
     output = wasp2_rust.analyze_imbalance_run(
         str(counts_file),
+        numeric_policy="wide",
         method="single",
         phased=False,
         pseudocount=0,
@@ -111,6 +113,7 @@ def test_many_high_depth_unphased_observations_remain_finite(tmp_path):
     rho = 0.1
     output = wasp2_rust.analyze_imbalance_run(
         str(counts_file),
+        numeric_policy="wide",
         method="single",
         phased=False,
         pseudocount=0,
@@ -182,7 +185,13 @@ def test_likelihood_precision_against_independent_decimal(tmp_path, ref_count, t
         }
     ).to_csv(path, sep="\t", index=False)
     result = wasp2_rust.analyze_imbalance_run(
-        str(path), method="single", min_count=0, pseudocount=0, region_col="region", rho=rho
+        str(path),
+        method="single",
+        min_count=0,
+        pseudocount=0,
+        region_col="region",
+        rho=rho,
+        numeric_policy="wide",
     )["results"][0]
     assert result["null_ll"] == pytest.approx(expected, abs=1e-12, rel=1e-12)
     if 2 * ref_count == total:
@@ -284,3 +293,70 @@ def test_wide_bulk_counts_preserve_raw_outputs_and_fitting_depth(
         np.uint64(ref_count + pc), np.uint64(ref_count + alt_count + 2 * pc), shape, shape
     )
     assert result["null_ll"] == pytest.approx(expected_null, abs=1e-9, rel=1e-9)
+
+
+@pytest.mark.rust
+@pytest.mark.parametrize("ref,total", [(0, 10), (4, 10), (100, 200), (1000, 2000)])
+def test_original_csv_fixed_null_preserves_uint16_dispatch(tmp_path, ref, total):
+    import wasp2_rust
+
+    path = tmp_path / "counts.tsv"
+    pd.DataFrame(
+        [
+            {
+                "chrom": "chr1",
+                "pos": 1,
+                "ref": "A",
+                "alt": "G",
+                "ref_count": ref,
+                "alt_count": total - ref,
+                "region": "r",
+            }
+        ]
+    ).to_csv(path, sep="\t", index=False)
+    rho = 0.03
+    result = wasp2_rust.analyze_imbalance_run(
+        str(path), region_col="region", rho=rho, pseudocount=0
+    )
+    shape = 0.5 * (1 - rho) / rho
+    expected = betabinom.logpmf(
+        np.array([ref], dtype=np.uint16), np.array([total], dtype=np.uint16), shape, shape
+    )[0]
+    assert result["numeric_policy"] == "original-csv"
+    assert abs(result["results"][0]["null_ll"] - expected) < 1e-10
+
+
+@pytest.mark.rust
+@pytest.mark.parametrize(
+    "total,pc,policy",
+    [(65534, 0, "original-csv"), (65535, 0, "wide"), (65533, 1, "wide"), (100000, 0, "wide")],
+)
+def test_original_csv_policy_selects_one_safe_contract_for_entire_run(tmp_path, total, pc, policy):
+    import wasp2_rust
+
+    path = tmp_path / "counts.tsv"
+    pd.DataFrame(
+        [
+            {
+                "chrom": "chr1",
+                "pos": pos,
+                "ref": "A",
+                "alt": "G",
+                "ref_count": r,
+                "alt_count": n - r,
+                "region": str(pos),
+            }
+            for pos, r, n in [(1, 4, 10), (2, total // 2, total)]
+        ]
+    ).to_csv(path, sep="\t", index=False)
+    result = wasp2_rust.analyze_imbalance_run(
+        str(path), region_col="region", rho=0.03, pseudocount=pc
+    )
+    assert result["numeric_policy"] == policy
+    low = next(row for row in result["results"] if row["region"] == "1")
+    dtype = np.uint16 if policy == "original-csv" else np.uint64
+    shape = 0.5 * (1 - 0.03) / 0.03
+    expected = betabinom.logpmf(
+        np.array([4 + pc], dtype=dtype), np.array([10 + 2 * pc], dtype=dtype), shape, shape
+    )[0]
+    assert abs(low["null_ll"] - expected) < 1e-10

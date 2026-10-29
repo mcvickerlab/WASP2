@@ -33,6 +33,7 @@ def _write_remap_bam_rust_optimized(
     r2_out: str,
     max_seqs: int = 64,
     parallel: bool = True,
+    insert_qual: int = 30,
 ) -> None:
     """
     Optimized Rust remapping - parses intersect file ONCE, processes chromosomes in parallel.
@@ -42,26 +43,17 @@ def _write_remap_bam_rust_optimized(
     - Uses rayon for parallel chromosome processing (4-8x speedup with 8 cores)
     - Total expected speedup: ~100x for large RNA-seq datasets
     """
-    import inspect
-
     mode = "parallel" if parallel else "sequential"
     rust_status(f"Using optimized Rust remapper (parse-once, {mode})")
-
-    # Check if the Rust function accepts 'parallel' parameter (backward compatibility)
-    sig = inspect.signature(remap_all_chromosomes)
-    has_parallel_param = "parallel" in sig.parameters
-
-    if has_parallel_param:
-        # New version with parallel parameter
-        pairs, haps = remap_all_chromosomes(
-            bam_file, intersect_file, r1_out, r2_out, max_seqs=max_seqs, parallel=parallel
-        )
-    else:
-        # Old version without parallel parameter (always runs in parallel)
-        detail("Using Rust version without 'parallel' parameter (parallel by default)")
-        pairs, haps = remap_all_chromosomes(
-            bam_file, intersect_file, r1_out, r2_out, max_seqs=max_seqs
-        )
+    pairs, haps = remap_all_chromosomes(
+        bam_file,
+        intersect_file,
+        r1_out,
+        r2_out,
+        max_seqs=max_seqs,
+        parallel=parallel,
+        insert_qual=insert_qual,
+    )
 
     success(f"Rust remapper (optimized): {pairs:,} pairs → {haps:,} haplotypes")
     print_file_path("R1 output", r1_out)
@@ -225,16 +217,24 @@ def write_remap_bam(
         r2_out: Output FASTQ for read 2
         samples: List of sample IDs
         max_seqs: Maximum haplotype sequences per read pair
-        include_indels: Include indels in remapping (not yet supported in Rust)
-        insert_qual: Quality score for inserted bases (not yet supported in Rust)
+        include_indels: Include indels in single-sample remapping
+        insert_qual: Quality for inserted bases when flanking qualities are unavailable
     """
     num_samples = len(samples)
 
     if num_samples == 1:
         # Single sample: use optimized all-chromosome Rust
         _write_remap_bam_rust_optimized(
-            bam_file, intersect_file, r1_out, r2_out, max_seqs, parallel=True
+            bam_file,
+            intersect_file,
+            r1_out,
+            r2_out,
+            max_seqs,
+            parallel=True,
+            insert_qual=insert_qual,
         )
     else:
+        if include_indels:
+            raise ValueError("Multi-sample remapping supports SNPs only; omit --indels")
         # Multi-sample: use per-chromosome Rust
         _write_remap_bam_rust_multi(bam_file, intersect_file, r1_out, r2_out, num_samples, max_seqs)
