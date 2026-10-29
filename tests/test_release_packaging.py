@@ -5,6 +5,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -14,6 +15,123 @@ from urllib.error import HTTPError
 import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def test_maintenance_without_approved_release_still_checks_development(monkeypatch):
+    resolver = load_script("maintenance_targets")
+    monkeypatch.setattr(resolver, "git", lambda *args: "a" * 40)
+
+    def absent(request, **kwargs):
+        raise HTTPError(request.full_url, 404, "No published release", {}, None)
+
+    monkeypatch.setattr(resolver, "urlopen", absent)
+    targets, version = resolver.resolve("mcvickerlab/WASP2", "unused")
+    assert version == ""
+    assert targets == {
+        "include": [{"name": "development", "sha": "a" * 40, "ref": "refs/heads/dev"}]
+    }
+
+
+def test_maintenance_does_not_hide_api_authentication_failure(monkeypatch):
+    resolver = load_script("maintenance_targets")
+    monkeypatch.setattr(resolver, "git", lambda *args: "a" * 40)
+
+    def forbidden(request, **kwargs):
+        raise HTTPError(request.full_url, 403, "Forbidden", {}, None)
+
+    monkeypatch.setattr(resolver, "urlopen", forbidden)
+    with pytest.raises(HTTPError):
+        resolver.resolve("mcvickerlab/WASP2", "unused")
+
+
+@pytest.mark.parametrize("draft,prerelease", [(True, False), (False, True)])
+def test_maintenance_requires_a_published_stable_release(monkeypatch, draft, prerelease):
+    resolver = load_script("maintenance_targets")
+    monkeypatch.setattr(resolver, "git", lambda *args: "a" * 40)
+    response = json.dumps({"tag_name": "v1.5.0", "draft": draft, "prerelease": prerelease}).encode()
+    monkeypatch.setattr(resolver, "urlopen", lambda *args, **kwargs: io.BytesIO(response))
+    with pytest.raises(ValueError, match="published stable"):
+        resolver.resolve("mcvickerlab/WASP2", "unused")
+
+
+@pytest.mark.parametrize(
+    "event,branch,sha,status,conclusion",
+    [
+        ("pull_request", "master", "a" * 40, "completed", "success"),
+        ("push", "dev", "a" * 40, "completed", "success"),
+        ("push", "master", "b" * 40, "completed", "success"),
+        ("push", "master", "a" * 40, "in_progress", None),
+        ("push", "master", "a" * 40, "completed", "failure"),
+    ],
+)
+def test_publication_gate_rejects_wrong_or_incomplete_validation(
+    event, branch, sha, status, conclusion
+):
+    gate = load_script("release_gate")
+    run = {
+        "id": 1,
+        "head_sha": sha,
+        "event": event,
+        "head_branch": branch,
+        "path": ".github/workflows/ci.yml",
+        "status": status,
+        "conclusion": conclusion,
+    }
+    with pytest.raises(ValueError):
+        gate.verify_run([run], "a" * 40, "ci.yml")
+
+
+def test_publication_gate_does_not_reuse_success_before_failed_rerun():
+    gate = load_script("release_gate")
+    success = {
+        "id": 1,
+        "run_attempt": 1,
+        "head_sha": "a" * 40,
+        "event": "push",
+        "head_branch": "master",
+        "path": ".github/workflows/ci.yml",
+        "status": "completed",
+        "conclusion": "success",
+    }
+    assert gate.verify_run([success], "a" * 40, "ci.yml") == success
+    with pytest.raises(ValueError):
+        gate.verify_run(
+            [success, {**success, "run_attempt": 2, "conclusion": "failure"}], "a" * 40, "ci.yml"
+        )
+    with pytest.raises(ValueError):
+        gate.verify_run([], "a" * 40, "ci.yml")
+
+
+def test_publication_gate_defaults_to_disabled(monkeypatch):
+    gate = load_script("release_gate")
+    monkeypatch.setenv("GITHUB_SHA", "a" * 40)
+    monkeypatch.setenv("GITHUB_REPOSITORY", "mcvickerlab/WASP2")
+    monkeypatch.delenv("WASP2_RELEASE_ENABLED", raising=False)
+    with pytest.raises(ValueError, match="disabled"):
+        gate.main()
+
+
+def test_every_external_release_job_requires_publication_gate():
+    workflow = (ROOT / ".github/workflows/release.yml").read_text()
+    jobs = dict(re.findall(r"(?ms)^  ([a-z-]+):\n(.*?)(?=^  [a-z-]+:\n|\Z)", workflow))
+    gate = jobs["publication-gate"]
+    assert "environment: release" in gate
+    assert "vars.WASP2_RELEASE_ENABLED == 'true'" in gate
+    for job in ["publish-pypi", "container", "singularity", "promote-container", "github-release"]:
+        assert re.search(r"needs: \[publication-gate,", jobs[job])
+
+
+def test_maintenance_docs_cannot_deploy_and_targets_are_explicit():
+    docs = (ROOT / ".github/workflows/docs.yml").read_text()
+    deploy = docs.split("  deploy:\n", 1)[1]
+    assert "github.event_name == 'push'" in deploy
+    assert "!inputs.source_ref" in deploy
+    maintenance = (ROOT / ".github/workflows/maintenance.yml").read_text()
+    resolver = (ROOT / "scripts/maintenance_targets.py").read_text()
+    assert "origin/dev" in resolver and "refs/tags/" in resolver
+    assert "releases/latest" in resolver and "--is-ancestor" in resolver
+    assert "needs.resolve.outputs.stable_version != ''" in maintenance
+    assert "docker push" not in maintenance
 
 
 def test_export_verification_process_exits(tmp_path):

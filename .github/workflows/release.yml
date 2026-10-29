@@ -58,6 +58,7 @@ jobs:
           test "$(git cat-file -t "$GITHUB_REF_NAME")" = tag
           git fetch origin master
           TAG_COMMIT=$(git rev-list -n 1 "$GITHUB_REF_NAME")
+          test "$TAG_COMMIT" = "$GITHUB_SHA"
           git merge-base --is-ancestor "$TAG_COMMIT" origin/master
           TAG_OBJECT=$(gh api "repos/${GITHUB_REPOSITORY}/git/ref/tags/${GITHUB_REF_NAME}" --jq .object.sha)
           test "$(gh api "repos/${GITHUB_REPOSITORY}/git/tags/${TAG_OBJECT}" --jq .verification.verified)" = true
@@ -635,10 +636,29 @@ jobs:
           path: wasp2_${{ needs.validate.outputs.version }}.sif
           if-no-files-found: error
 
+  publication-gate:
+    name: Approve exact-commit publication
+    if: startsWith(github.ref, 'refs/tags/v') && vars.WASP2_RELEASE_ENABLED == 'true'
+    needs: [validate, package, container-smoke, singularity-smoke]
+    runs-on: ubuntu-latest
+    environment: release
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Require exact-commit stable validation
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WASP2_RELEASE_ENABLED: ${{ vars.WASP2_RELEASE_ENABLED }}
+        run: python3 scripts/release_gate.py
+
   publish-pypi:
     name: Publish PyPI
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [validate, package, singularity]
+    needs: [publication-gate, validate, package, singularity]
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -676,7 +696,7 @@ jobs:
   container:
     name: Stage tested multi-architecture container
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [validate, package, container-smoke, singularity-smoke]
+    needs: [publication-gate, validate, package, container-smoke, singularity-smoke]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -753,7 +773,7 @@ jobs:
   singularity:
     name: Build Singularity artifact
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [validate, container]
+    needs: [publication-gate, validate, container]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -790,7 +810,7 @@ jobs:
   promote-container:
     name: Promote validated container tags
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [validate, publish-pypi, singularity, container]
+    needs: [publication-gate, validate, publish-pypi, singularity, container]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -822,7 +842,7 @@ jobs:
   github-release:
     name: Publish GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [publish-pypi, promote-container, singularity]
+    needs: [publication-gate, publish-pypi, promote-container, singularity]
     runs-on: ubuntu-latest
     permissions:
       contents: write  # Create the GitHub release and upload its assets.

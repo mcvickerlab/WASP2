@@ -5,6 +5,16 @@
 name: CodeQL
 
 on:
+  workflow_call:
+    inputs:
+      source_ref:
+        description: Immutable source commit for non-publishing maintenance
+        required: true
+        type: string
+      source_git_ref:
+        description: Git ref associated with the source commit
+        required: true
+        type: string
   push:
     branches: [master, dev]
   pull_request:
@@ -14,7 +24,7 @@ on:
     - cron: '0 6 * * 1'
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: codeql-${{ github.ref }}-${{ inputs.source_ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # Restrict default permissions; jobs declare their own
@@ -35,6 +45,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ inputs.source_ref || github.sha }}
 
       - name: Initialize CodeQL
         uses: github/codeql-action/init@6f2ac81f5cd81fe351a197ba0b00d91d03cd2aee  # v4.39.0
@@ -48,4 +59,6 @@ jobs:
       - name: Perform CodeQL Analysis
         uses: github/codeql-action/analyze@6f2ac81f5cd81fe351a197ba0b00d91d03cd2aee  # v4.39.0
         with:
+          sha: ${{ inputs.source_ref || github.sha }}
+          ref: ${{ inputs.source_git_ref || github.ref }}
           category: "/language:python"

@@ -1,6 +1,12 @@
 name: Ecosystem
 
 on:
+  workflow_call:
+    inputs:
+      source_ref:
+        description: Immutable source commit for non-publishing maintenance
+        required: true
+        type: string
   push:
     branches: [master, dev]
   pull_request:
@@ -8,7 +14,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ecosystem-${{ github.ref }}-${{ inputs.source_ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -23,6 +29,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ inputs.source_ref || github.sha }}
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
         with:
           python-version: "3.12"
@@ -48,7 +55,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: galaxy-test-results
+          name: galaxy-test-results-${{ inputs.source_ref || github.sha }}
           path: galaxy-test-results.json
           if-no-files-found: warn
 
@@ -67,6 +74,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ inputs.source_ref || github.sha }}
       - uses: nf-core/setup-nextflow@893c28b667aedeba26e37f296d260ccc5bc4d914  # v3.0.1
         with:
           version: "24.10.4"
@@ -92,7 +100,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: nf-test-${{ matrix.pipeline }}
+          name: nf-test-${{ matrix.pipeline }}-${{ inputs.source_ref || github.sha }}
           path: pipelines/${{ matrix.pipeline }}/ci-stub.tap
           if-no-files-found: warn
 
@@ -104,6 +112,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ inputs.source_ref || github.sha }}
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
         with:
           python-version: "3.11"
@@ -155,7 +164,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: nf-test-native-processes
+          name: nf-test-native-processes-${{ inputs.source_ref || github.sha }}
           path: native-process.tap
           if-no-files-found: warn
 
