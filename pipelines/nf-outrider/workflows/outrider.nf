@@ -170,7 +170,8 @@ workflow OUTRIDER {
     gene_counts    = ch_gene_counts                               // channel: [ val(meta), path(gene_counts) ]
     outliers       = ch_outliers                                  // channel: path(outliers.tsv)
     mae_results    = params.skip_mae ? Channel.empty() : ch_mae_results // channel: [ val(meta), path(mae_results) ]
-    multiqc_report = Channel.empty()                              // channel: placeholder (MultiQC not yet implemented)
+    // Reserved output: this workflow does not currently generate a MultiQC report.
+    multiqc_report = Channel.empty()
     ml_zarr        = ch_ml_zarr                                   // channel: [ val(meta), path(*.zarr) ]
     ml_parquet     = ch_ml_parquet                                // channel: [ val(meta), path(*.parquet) ]
     ml_anndata     = ch_ml_anndata                                // channel: [ val(meta), path(*.h5ad) ]

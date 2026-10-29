@@ -20,8 +20,11 @@
 ## Installation
 
 Published packages and container tags may lag behind `dev`. This branch targets
-the unreleased 1.5.0 version. To test development fixes, install from `dev`
-using the [source installation instructions](https://github.com/mcvickerlab/WASP2/blob/dev/docs/source/installation.rst#development-installation).
+the unreleased 1.5.0 version. `dev` contains integrated development work;
+unmerged release-candidate fixes require their exact reviewed checkout. Local
+candidate changes may not yet be available on GitHub. Follow the
+[source installation instructions](https://github.com/mcvickerlab/WASP2/blob/dev/docs/source/installation.rst#development-installation)
+and record the source commit when validating a candidate.
 
 ### Bioconda
 
@@ -65,8 +68,9 @@ WASP2 installs three command-line entry points:
 
 The Python CLI coordinates compiled Rust counting and bulk statistical inference.
 Single-cell counting uses Rust; single-cell imbalance and differential inference
-currently use Python/SciPy. A Python command entry point does not change which
-backend performs the calculations.
+use Python/SciPy with shared Rust numerical primitives for historical
+compatibility. A Python command entry point does not change which backend
+performs the calculations.
 
 ## Quick Start
 
@@ -81,9 +85,10 @@ backend performs the calculations.
 > Splitting multiallelic records beforehand changes which sites pass this filter;
 > choose that preprocessing explicitly rather than treating it as equivalent.
 >
-> By default WASP2 keeps **biallelic SNVs only** (multi-allelic sites are dropped, equivalent to
-> `bcftools view -m2 -M2`). Pass `--include-multiallelic` to `count-variants`, `count-variants-sc`,
-> or `make-reads` to instead emit one row per ALT at any remaining multi-allelic sites.
+> Bulk and single-cell counting require **biallelic SNVs** by default
+> (equivalent to `bcftools view -m2 -M2 -v snps`). Both counting commands reject
+> `--include-multiallelic`; per-ALT conversion does not establish a supported
+> multiallelic imbalance model. Bulk indel counting is a separate opt-in extension.
 
 ### 1. Correct mapping bias
 

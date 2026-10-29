@@ -72,12 +72,6 @@
                help="Only process variants overlapping these regions. BED or MACS2 peak format."/>
     </xml>
 
-    <xml name="use_rust_param">
-        <param argument="--use-rust" type="boolean" truevalue="--use-rust" falsevalue="--no-rust"
-               checked="true" label="Use Rust acceleration"
-               help="Use high-performance Rust backend for BAM processing (recommended)"/>
-    </xml>
-
     <xml name="include_indels_param">
         <param argument="--include-indels" type="boolean" truevalue="--include-indels" falsevalue="--no-indels"
                checked="false" label="Include indels"

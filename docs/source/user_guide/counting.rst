@@ -47,13 +47,32 @@ be present and nonempty on every selected annotation row.
 
 Useful options:
 
-* ``--samples`` / ``-s``: select het sites for one or more samples
+* ``--samples`` / ``-s``: select heterozygous sites for one sample. With multiple
+  samples, retain sites whose combined ALT allele count is between 1 and
+  ``2 * number_of_samples - 1``, matching the archived diploid selection rule.
+  Opposite homozygotes may therefore retain a site even without a heterozygote.
 * ``--region`` / ``-r``: restrict/annotate variants by overlapping regions
 * ``--gene_feature``: choose the GTF/GFF3 feature type
 * ``--gene_attribute``: choose the GTF/GFF3 attribute used as the feature ID
 * ``--gene_parent``: choose the parent/grouping attribute for gene annotations
 * ``--use_region_names``: prefer region names instead of coordinate strings
 * ``--include-indels``: count indels in addition to SNPs
+
+Sample selections accept repeated options, comma-separated names, or a file
+with one name per line. These forms are equivalent:
+
+.. code-block:: bash
+
+   wasp2-count count-variants input.bam variants.vcf.gz -s donor1 -s donor2
+   wasp2-count count-variants input.bam variants.vcf.gz -s donor1,donor2
+   wasp2-count count-variants input.bam variants.vcf.gz -s samples.txt
+
+Blank entries are ignored; duplicate names retain their first occurrence.
+An explicitly empty selection is rejected. Multi-sample counting writes shared
+allele counts, not separate donor-specific counts; use ``count-cohort`` for that.
+Both bulk and single-cell counting require biallelic input and reject
+``--include-multiallelic``. Indels are available only through the bulk opt-in
+above; their behavior is outside the default SNP compatibility contract.
 
 Output columns always include:
 

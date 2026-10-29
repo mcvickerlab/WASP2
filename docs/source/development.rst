@@ -16,6 +16,11 @@ the external tools required by the workflows: samtools, bcftools, and bedtools.
    pip install -e ".[dev,docs]"
    pre-commit install
 
+The clone above selects integrated ``dev``. Unmerged candidate validation must
+use the reviewed candidate branch or commit before installation; unpublished
+local work requires its existing checkout. Record ``git rev-parse HEAD`` with
+the validation results. A shared version number does not prove identical source.
+
 The ``dev`` extra provides pytest, Ruff, basedpyright, mypy, build, and
 security tools. Documentation dependencies are in the separate ``docs`` extra.
 Alternatively, let Pixi resolve the environment with ``pixi install -e dev``.
@@ -63,6 +68,27 @@ Project Layout
 * ``tests`` — unit, regression, and integration tests.
 * ``docs`` — Sphinx documentation.
 * ``pipelines`` — Nextflow workflows and their documentation.
+
+Optional Real-Data Sanity Checks
+--------------------------------
+
+No public sanity-data archive is currently published. To use a reviewed local
+HG00731 chromosome 21 dataset, point the tests to its directory:
+
+.. code-block:: bash
+
+   WASP2_SANITY_DATA_DIR=/path/to/reviewed/data pytest tests/sanity -v
+
+The directory must contain the BAM/VCF and their indexes plus the reviewed
+expected count, FASTQ and analysis outputs listed in ``tests/sanity/conftest.py``.
+Do not generate expected outputs from the implementation being evaluated.
+
+For a reviewed archive, set ``WASP2_SANITY_DATA_URL`` and its independently
+verified ``WASP2_SANITY_DATA_SHA256``, then run ``make download-sanity-data``.
+``WASP2_SANITY_DATA_DIR`` can also select the extraction directory. Afterwards,
+run ``pytest tests/sanity -v`` with the same directory setting. The downloader
+checks the digest before extraction. Missing optional data causes skips;
+skipped tests do not establish real-data validation.
 
 Documentation
 -----------------

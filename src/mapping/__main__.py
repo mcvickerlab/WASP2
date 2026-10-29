@@ -230,7 +230,7 @@ def filter_remapped(
         bool,
         typer.Option(
             "--use-rust/--no-rust",
-            help="Use Rust acceleration if available (respects WASP2_DISABLE_RUST)",
+            help="Deprecated compatibility option; remapping filtering always requires Rust.",
         ),
     ] = True,
     same_locus_slop: Annotated[

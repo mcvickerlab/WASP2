@@ -2,6 +2,7 @@
 # WASP2 Documentation
 
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -95,10 +96,22 @@ html_theme_options = {
     "announcement": f"WASP2 v{release} documentation",
 }
 
+try:
+    source_ref = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"],
+        cwd=Path(__file__).parents[2],
+        stderr=subprocess.DEVNULL,
+        text=True,
+    ).strip()
+except (OSError, subprocess.CalledProcessError):
+    source_ref = os.environ.get("READTHEDOCS_GIT_COMMIT_HASH") or os.environ.get("WASP2_DOCS_REF")
+
+# A source archive without verified provenance must not link to unrelated code.
+html_theme_options["use_edit_page_button"] = bool(source_ref)
 html_context = {
     "github_user": "mcvickerlab",
     "github_repo": "WASP2",
-    "github_version": "master",
+    "github_version": source_ref,
     "doc_path": "docs/source",
 }
 

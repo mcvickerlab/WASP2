@@ -6,8 +6,10 @@ Published Packages
 
 Package registries and container tags may lag behind ``dev``. This source
 branch targets the unreleased 1.5.0 version; installing a published package
-does not necessarily include its changes. Check ``wasp2-count --version``
-and use the source installation below when testing development fixes.
+does not necessarily include its changes. ``dev`` contains integrated changes;
+unmerged release candidates require the reviewed candidate checkout. Local
+candidate changes may not yet be available from GitHub. Record ``git rev-parse HEAD``
+when testing source code: ``wasp2-count --version`` alone does not identify a commit.
 
 Platforms
 ---------
@@ -87,6 +89,12 @@ the compilation toolchain.
    cd WASP2
    pixi install
    pixi run verify
+   git rev-parse HEAD
+
+These commands install the current ``dev`` branch. For candidate validation,
+check out the reviewed branch or commit before ``pixi install``. Use the existing
+checkout for unpublished local candidates; cloning ``dev`` does not include them.
+Keep the source checkout, compiled extension and validation results together.
 
 Optional Export Formats
 -----------------------

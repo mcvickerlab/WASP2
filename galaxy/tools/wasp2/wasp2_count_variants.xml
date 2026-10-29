@@ -18,7 +18,7 @@
                 --region '$region'
             #end if
             --out counts.tsv
-            $use_rust
+            --use-rust
             $include_indels
             $advanced.use_region_names
             #if str($advanced.gene_feature).strip()
@@ -37,7 +37,6 @@
         <expand macro="variant_input"/>
         <expand macro="sample_param"/>
         <expand macro="region_param"/>
-        <expand macro="use_rust_param"/>
         <expand macro="include_indels_param"/>
 
         <section name="advanced" title="Advanced Options" expanded="false">

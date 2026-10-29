@@ -82,6 +82,17 @@ Important options:
 * ``--out_json`` / ``-j``: explicit metadata JSON path
 * ``--indels``: include indels as well as SNPs
 * ``--threads``: BAM I/O threads
+* ``--insert-qual``: Phred quality for inserted alternate bases, default **30**
+  (accepted range 0–60). Existing aligned base qualities are retained.
+
+Sample names accept repeated ``--samples``, comma-separated names, or a file
+with one name per line. Selections preserve input order, ignore blank entries,
+and remove duplicate names. An explicitly empty selection is rejected.
+
+Indels are an opt-in extension. Bulk counting uses ``--include-indels`` rather
+than the mapping command's ``--indels``; single-cell counting has no indel mode.
+Inserted-base quality is part of remapped FASTQ construction, not an allele-count
+quality filter.
 
 Notes:
 
@@ -114,6 +125,9 @@ Common outcomes after ``filter-remapped``:
 * reads kept because they remap to the same locus
 * reads dropped because they remap elsewhere
 * reads dropped because they fail to remap cleanly
+
+Filtering requires the Rust extension. The retained ``--use-rust/--no-rust``
+option is deprecated for this command and does not change its backend.
 
 The final WASP-corrected BAM is the output of ``filter-remapped`` merged with
 the ``*_keep.bam`` reads that never required remapping.

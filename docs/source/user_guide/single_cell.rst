@@ -6,7 +6,9 @@ Overview
 
 WASP2 supports barcode-based allele counting and group-level imbalance analysis.
 The validated workflow is scATAC-seq. Rust performs allele counting; Python/SciPy
-performs single-cell imbalance and differential inference through the Python CLI.
+performs single-cell imbalance and differential inference through the Python CLI,
+using shared Rust special-function primitives to retain historical precision
+across supported numerical environments.
 The current counter does not implement UMI-aware molecule counting for scRNA-seq.
 
 Counting and accumulation use wide integers. Within the archive's valid count
@@ -371,6 +373,13 @@ regulatory variation.
      --groups excitatory_neurons --groups inhibitory_neurons \
      --sample SAMPLE_ID \
      --phased
+
+Group selection also accepts ``--groups excitatory_neurons,inhibitory_neurons``
+or ``--groups groups.txt`` with one group name per line. Repeated selections
+are deduplicated in input order; blank entries are ignored and an explicitly
+empty selection is rejected. Group names must match the barcode-to-group map.
+Counting ``--samples`` uses the same repeated/comma/file name forms, while
+analysis ``--sample`` selects a single genotype column.
 
 This identifies genomic regions where allelic imbalance differs significantly between
 the specified groups, using a likelihood ratio test with FDR correction.

@@ -5,6 +5,12 @@ All notable changes to WASP2 will be documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- Stabilize single-cell historical numerical precision across NumPy/SciPy versions
+  using the existing Rust special-function compatibility kernel.
+- Correct documentation and Galaxy backend controls, and reject incomplete
+  sanity-comparison outputs before comparing values.
+- Require exact-commit validation and explicit release enablement before publishing;
+  add development/stable maintenance checks and native dependency monitoring.
 - Restore primary/proper-mate remap filtering, multi-sample site selection and
   genotype columns, paired haplotype correspondence and reverse-read qualities.
 - Restore comma/file/repeated sample and group selection; return native

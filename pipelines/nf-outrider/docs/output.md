@@ -29,6 +29,9 @@ results/
     └── trace.txt
 ```
 
+The workflow does not generate a MultiQC report. Its reserved
+`multiqc_report` output channel is empty.
+
 ## Output Files
 
 ### WASP2 Allele Counts

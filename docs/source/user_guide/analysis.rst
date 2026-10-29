@@ -6,8 +6,8 @@ Overview
 
 ``wasp2-analyze`` runs allelic imbalance analysis on bulk or single-cell count
 outputs. The Python CLI calls Rust for bulk inference. Single-cell imbalance
-and differential inference currently run in Python/SciPy; single-cell counting
-uses Rust.
+and differential inference run in Python/SciPy with shared Rust compatibility
+primitives; single-cell counting uses Rust.
 
 Numerical compatibility retains the archived statistical procedures and valid-range
 intermediate precision. Counts remain wide in storage; inputs outside the archive's
@@ -153,6 +153,14 @@ Comparative Single-Cell Analysis
      --groups B_cell --groups T_cell \
      --out_file compare_ai.tsv
 
+``--groups`` accepts repeated options, comma-separated names, or a file with
+one group per line. For example, ``--groups B_cell,T_cell`` and
+``--groups groups.txt`` select the same groups as the command above. Order is
+preserved and duplicate names are removed. An explicitly empty selection is
+rejected. Group names must match the barcode mapping; omitted ``--groups`` uses
+all available groups. ``--sample`` selects one genotype column, rather than a
+list of cell groups or donor samples.
+
 This compares allelic imbalance between the requested groups and writes one TSV
 per comparison. Each output has per-group columns ``mu1`` and ``mu2`` alongside
 the pooled-null ``combined_mu``, plus ``null_ll`` / ``alt_ll`` / ``pval`` /
@@ -181,7 +189,13 @@ sets the reference orientation; the first SNP is not symmetrized.
   ``--scope per-donor``. It is added to both ``ref_count`` and
   ``alt_count`` — Laplace-style shrinkage toward :math:`\mu = 0.5`,
   before likelihood fitting; raw output counts exclude these pseudocounts.
-- ``min_count`` defaults to **10**; regions with :math:`N < 10` are dropped.
+- ``min_count`` defaults to **10**. Bulk analysis filters individual SNP
+  observations on raw ``ref_count + alt_count`` before feature grouping and
+  dispersion fitting. Single-cell imbalance and the shared-SNP comparison first
+  remove SNPs with zero raw allele counts in a group, then apply the minimum
+  to the region's summed raw counts (over shared SNPs for comparison). The
+  Python different-SNP comparison API instead applies the minimum per SNP in
+  each group. Pseudocounts do not make otherwise ineligible counts pass.
 - Beta-binomial LRT: :math:`\rho` is held at its **null-model MLE** while
   maximizing the alternative likelihood over :math:`\mu` (profile likelihood,
   df = 1). :math:`\rho` is not jointly re-estimated under :math:`H_1`.
