@@ -1,5 +1,6 @@
 """Publication guards must fail before changing files or uploading artifacts."""
 
+import csv
 import hashlib
 import importlib.util
 import io
@@ -17,6 +18,203 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def test_public_installation_rejects_old_package_before_loading_native(monkeypatch):
+    checker = load_script("public_install_check")
+    monkeypatch.setenv("EXPECTED_WASP2_VERSION", "1.5.0")
+    monkeypatch.setattr(checker.importlib.metadata, "version", lambda name: "1.4.1")
+    monkeypatch.setattr(
+        checker.importlib, "import_module", lambda name: pytest.fail("Loaded wrong package")
+    )
+    with pytest.raises(ValueError, match="expected 1.5.0"):
+        checker.main()
+
+
+def test_public_installation_rejects_missing_rust_extension(monkeypatch):
+    checker = load_script("public_install_check")
+    monkeypatch.setenv("EXPECTED_WASP2_VERSION", "1.5.0")
+    monkeypatch.setattr(checker.importlib.metadata, "version", lambda name: "1.5.0")
+
+    def missing(name):
+        raise ImportError("Native extension unavailable")
+
+    monkeypatch.setattr(checker.importlib, "import_module", missing)
+    with pytest.raises(ImportError, match="Native extension"):
+        checker.main()
+
+
+@pytest.mark.parametrize("reported", ["1.4.0", "1.4.1rc1", "1.4.1.post1", "1.4.1+local"])
+def test_public_installation_rejects_stale_cli_version(monkeypatch, reported):
+    checker = load_script("public_install_check")
+    monkeypatch.setenv("EXPECTED_WASP2_VERSION", "1.4.1")
+    monkeypatch.setattr(checker.importlib.metadata, "version", lambda name: "1.4.1")
+    monkeypatch.setattr(
+        checker.importlib,
+        "import_module",
+        lambda name: SimpleNamespace(__file__="native.so", __version__="1.4.1"),
+    )
+    monkeypatch.setattr(
+        checker.subprocess, "check_output", lambda *args, **kwargs: f"WASP2 {reported}"
+    )
+    with pytest.raises(ValueError, match="unexpected version"):
+        checker.main()
+
+
+@pytest.mark.parametrize("native_version", [None, "1.4.0", "1.5.0rc1"])
+def test_public_installation_rejects_native_version_mismatch(monkeypatch, native_version):
+    checker = load_script("public_install_check")
+    monkeypatch.setenv("EXPECTED_WASP2_VERSION", "1.5.0")
+    monkeypatch.setattr(checker.importlib.metadata, "version", lambda name: "1.5.0")
+    monkeypatch.setattr(
+        checker.importlib,
+        "import_module",
+        lambda name: SimpleNamespace(__file__="native.so", __version__=native_version),
+    )
+    monkeypatch.setattr(
+        checker.subprocess, "run", lambda *a, **k: pytest.fail("Ran wrong native code")
+    )
+    with pytest.raises(ValueError, match="Native extension version"):
+        checker.main()
+
+
+@pytest.mark.parametrize("output", ["WASP2 1.5.0", "│ WASP2 │ 1.5.0 │"])
+def test_public_installation_requires_functional_analysis_after_versions(monkeypatch, output):
+    checker = load_script("public_install_check")
+    monkeypatch.setenv("EXPECTED_WASP2_VERSION", "1.5.0")
+    monkeypatch.setattr(checker.importlib.metadata, "version", lambda name: "1.5.0")
+    monkeypatch.setattr(
+        checker.importlib,
+        "import_module",
+        lambda name: SimpleNamespace(__file__="native.so", __version__="1.5.0"),
+    )
+    monkeypatch.setattr(checker.subprocess, "check_output", lambda *a, **k: output)
+    monkeypatch.setattr(checker.subprocess, "run", lambda *a, **k: None)
+
+    def broken_analysis(executable):
+        assert Path(executable).name == "wasp2-analyze"
+        raise RuntimeError("Native analysis failed")
+
+    monkeypatch.setattr(checker, "verify_analysis", broken_analysis)
+    with pytest.raises(RuntimeError, match="Native analysis failed"):
+        checker.main()
+
+
+@pytest.mark.parametrize(
+    "damage", [None, "identity", "duplicate", "counts", "nonfinite", "range", "lrt", "pval"]
+)
+def test_public_installation_checks_independent_analysis_contract(tmp_path, damage):
+    checker = load_script("public_install_check")
+    row = {
+        "region": "r1",
+        "ref_count": "18",
+        "alt_count": "2",
+        "snp_count": "1",
+        "mu": "0.5",
+        "null_ll": "-10",
+        "alt_ll": "-9",
+        "lrt": "2",
+        "pval": "0.15729920705028513",
+        "fdr_pval": "0.15729920705028513",
+    }
+    if damage == "identity":
+        row["region"] = "wrong"
+    if damage == "counts":
+        row["ref_count"] = "19"
+    if damage == "nonfinite":
+        row["mu"] = "nan"
+    if damage == "range":
+        row["fdr_pval"] = "2"
+    if damage == "lrt":
+        row["lrt"] = "3"
+    if damage == "pval":
+        row["pval"] = "0.5"
+    path = tmp_path / "results.tsv"
+    with path.open("w") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(row), delimiter="\t")
+        writer.writeheader()
+        writer.writerows([row, row] if damage == "duplicate" else [row])
+    if damage is None:
+        checker.verify_analysis_output(path, {"r1": (18, 2, 1)})
+    else:
+        with pytest.raises(ValueError):
+            checker.verify_analysis_output(path, {"r1": (18, 2, 1)})
+
+
+@pytest.mark.parametrize("qualified", [False, True])
+def test_maintenance_qualifies_stable_before_using_modern_source_workflows(monkeypatch, qualified):
+    resolver = load_script("maintenance_targets")
+    monkeypatch.setattr(resolver, "git", lambda *args: "a" * 40)
+    monkeypatch.setattr(resolver.subprocess, "run", lambda *args, **kwargs: None)
+    monkeypatch.setattr(resolver, "qualifies_for_source_checks", lambda commit: qualified)
+    response = json.dumps({"tag_name": "v1.4.1", "draft": False, "prerelease": False}).encode()
+    monkeypatch.setattr(resolver, "urlopen", lambda *args, **kwargs: io.BytesIO(response))
+    targets, version, status = resolver.resolve("mcvickerlab/WASP2", "unused")
+    assert version == "1.4.1"
+    assert status == ("supported" if qualified else "unsupported")
+    assert [target["name"] for target in targets["include"]] == (
+        ["development", "stable"] if qualified else ["development"]
+    )
+
+
+@pytest.mark.parametrize(
+    "source,expected",
+    [
+        ("MAINTENANCE_CONTRACT = 1", True),
+        ("MAINTENANCE_CONTRACT = 2", False),
+        ("MAINTENANCE_CONTRACT = True", False),
+        ("MAINTENANCE_CONTRACT = runtime()", False),
+        ("import os", False),
+        ("not valid syntax )", False),
+    ],
+)
+def test_maintenance_source_contract_is_explicit(monkeypatch, source, expected):
+    resolver = load_script("maintenance_targets")
+    monkeypatch.setattr(resolver, "git", lambda *args: source)
+    assert resolver.qualifies_for_source_checks("a" * 40) is expected
+
+
+def test_maintenance_issue_reporting_is_disabled_without_configuration(monkeypatch):
+    reporter = load_script("maintenance_failure")
+    monkeypatch.delenv("WASP2_MAINTENANCE_ISSUES_ENABLED", raising=False)
+    reporter.main()  # Requires no credentials, network calls or repository metadata.
+
+
+def test_maintenance_failure_updates_existing_bot_issue_without_duplicate():
+    reporter = load_script("maintenance_failure")
+    calls = []
+
+    def request(method, path, data=None):
+        calls.append((method, path, data))
+        if method == "GET":
+            return [
+                {
+                    "number": 7,
+                    "title": reporter.TITLE,
+                    "body": reporter.MARKER,
+                    "user": {"login": "github-actions[bot]"},
+                }
+            ]
+        return {"number": 7}
+
+    assert (
+        reporter.report({"core": {"result": "failure"}}, request, "https://example.test/run") == 7
+    )
+    assert [call[0] for call in calls] == ["GET", "PATCH"]
+
+
+def test_maintenance_failure_creates_only_one_issue_when_absent():
+    reporter = load_script("maintenance_failure")
+    calls = []
+
+    def request(method, path, data=None):
+        calls.append((method, path, data))
+        return [] if method == "GET" else {"number": 8}
+
+    assert (
+        reporter.report({"core": {"result": "failure"}}, request, "https://example.test/run") == 8
+    )
+    assert [call[0] for call in calls] == ["GET", "POST"]
+
+
 def test_maintenance_without_approved_release_still_checks_development(monkeypatch):
     resolver = load_script("maintenance_targets")
     monkeypatch.setattr(resolver, "git", lambda *args: "a" * 40)
@@ -25,8 +223,9 @@ def test_maintenance_without_approved_release_still_checks_development(monkeypat
         raise HTTPError(request.full_url, 404, "No published release", {}, None)
 
     monkeypatch.setattr(resolver, "urlopen", absent)
-    targets, version = resolver.resolve("mcvickerlab/WASP2", "unused")
+    targets, version, qualification = resolver.resolve("mcvickerlab/WASP2", "unused")
     assert version == ""
+    assert qualification == "unavailable"
     assert targets == {
         "include": [{"name": "development", "sha": "a" * 40, "ref": "refs/heads/dev"}]
     }
@@ -117,8 +316,136 @@ def test_every_external_release_job_requires_publication_gate():
     gate = jobs["publication-gate"]
     assert "environment: release" in gate
     assert "vars.WASP2_RELEASE_ENABLED == 'true'" in gate
-    for job in ["publish-pypi", "container", "singularity", "promote-container", "github-release"]:
+    for job in [
+        "attest-packages",
+        "publish-pypi",
+        "container",
+        "singularity",
+        "promote-container",
+        "github-release",
+    ]:
         assert re.search(r"needs: \[publication-gate,", jobs[job])
+    assert "attestations: write" not in jobs["package"]
+    assert "actions/attest@" not in jobs["package"]
+    assert "attest-packages" in jobs["publish-pypi"]
+
+
+def test_release_pull_requests_cannot_skip_metadata_or_test_only_changes():
+    workflow = (ROOT / ".github/workflows/release.yml").read_text()
+    trigger = workflow.split("  pull_request:\n", 1)[1].split("\nconcurrency:", 1)[0]
+    assert "branches: [master, dev]" in trigger
+    assert "paths:" not in trigger and "paths-ignore:" not in trigger
+
+
+@pytest.fixture
+def tested_package_bundle(tmp_path):
+    packages = tmp_path / "packages"
+    packages.mkdir()
+    for name in ["wasp2-1.5.0-test.whl", "wasp2-1.5.0.tar.gz"]:
+        (packages / name).write_bytes(name.encode())
+    manifest = tmp_path / "SHA256SUMS.packages"
+    manifest.write_text(
+        "".join(
+            f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {path.name}\n"
+            for path in sorted(packages.iterdir())
+        )
+    )
+    return packages, manifest
+
+
+def test_package_provenance_checks_the_exact_source_and_signer(monkeypatch, tested_package_bundle):
+    gate = load_script("release_gate")
+    commands = []
+    monkeypatch.setattr(
+        gate.subprocess, "run", lambda command, **kwargs: commands.append((command, kwargs))
+    )
+    packages, manifest = tested_package_bundle
+    gate.verify_packages(packages, manifest, "a" * 40, "mcvickerlab/WASP2", "refs/tags/v1.5.0")
+    assert len(commands) == 2
+    for command, kwargs in commands:
+        assert command[:3] == ["gh", "attestation", "verify"]
+        assert Path(command[3]).parent == packages
+        for option, value in {
+            "--repo": "mcvickerlab/WASP2",
+            "--signer-workflow": "mcvickerlab/WASP2/.github/workflows/release.yml",
+            "--source-digest": "a" * 40,
+            "--source-ref": "refs/tags/v1.5.0",
+        }.items():
+            assert command[command.index(option) + 1] == value
+        assert "--deny-self-hosted-runners" in command
+        assert kwargs["check"] is True
+
+
+@pytest.mark.parametrize(
+    "damage", ["bytes", "missing", "extra", "duplicate", "path", "empty", "symlink"]
+)
+def test_invalid_bundle_fails_before_attestation_lookup(monkeypatch, tested_package_bundle, damage):
+    gate = load_script("release_gate")
+    monkeypatch.setattr(
+        gate.subprocess, "run", lambda *a, **k: pytest.fail("unverified bundle reached GitHub")
+    )
+    packages, manifest = tested_package_bundle
+    artifact = sorted(packages.iterdir())[0]
+    if damage == "bytes":
+        artifact.write_bytes(b"changed after testing")
+    elif damage == "missing":
+        artifact.unlink()
+    elif damage == "extra":
+        (packages / "untested.whl").write_bytes(b"extra")
+    elif damage == "duplicate":
+        manifest.write_text(manifest.read_text() * 2)
+    elif damage == "path":
+        manifest.write_text(manifest.read_text().replace(artifact.name, "../" + artifact.name))
+    elif damage == "empty":
+        manifest.write_text("")
+    else:
+        target = packages.parent / "outside.whl"
+        target.write_bytes(artifact.read_bytes())
+        artifact.unlink()
+        artifact.symlink_to(target)
+    with pytest.raises(ValueError):
+        gate.verify_packages(packages, manifest, "a" * 40, "mcvickerlab/WASP2", "refs/tags/v1.5.0")
+
+
+def test_failed_signed_provenance_is_not_ignored(monkeypatch, tested_package_bundle):
+    gate = load_script("release_gate")
+    packages, manifest = tested_package_bundle
+
+    def failure(command, **kwargs):
+        raise subprocess.CalledProcessError(1, command)
+
+    monkeypatch.setattr(gate.subprocess, "run", failure)
+    with pytest.raises(subprocess.CalledProcessError):
+        gate.verify_packages(packages, manifest, "a" * 40, "mcvickerlab/WASP2", "refs/tags/v1.5.0")
+
+
+@pytest.mark.parametrize(
+    "sha,repository,ref",
+    [
+        ("dev", "mcvickerlab/WASP2", "refs/tags/v1.5.0"),
+        ("a" * 40, "../WASP2", "refs/tags/v1.5.0"),
+        ("a" * 40, "mcvickerlab/WASP2", "refs/heads/dev"),
+    ],
+)
+def test_package_verification_requires_immutable_release_identity(
+    monkeypatch, tested_package_bundle, sha, repository, ref
+):
+    gate = load_script("release_gate")
+    monkeypatch.setattr(
+        gate.subprocess, "run", lambda *a, **k: pytest.fail("invalid identity reached GitHub")
+    )
+    packages, manifest = tested_package_bundle
+    with pytest.raises(ValueError):
+        gate.verify_packages(packages, manifest, sha, repository, ref)
+
+
+def test_package_verification_precedes_pypi_staging():
+    workflow = (ROOT / ".github/workflows/release.yml").read_text()
+    upload = workflow.split("  publish-pypi:\n", 1)[1].split("\n  container:\n", 1)[0]
+    assert upload.index("scripts/release_gate.py --packages") < upload.index(
+        "scripts/prepare_pypi_upload.py"
+    )
+    assert "GH_TOKEN: ${{ github.token }}" in upload
 
 
 def test_maintenance_docs_cannot_deploy_and_targets_are_explicit():

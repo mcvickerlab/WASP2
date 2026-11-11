@@ -58,6 +58,42 @@ Python references. Preserve the statistical contract and keep legacy precision
 limitations distinct from corrected wide-integer reference results. See the
 existing counting and analysis tests for fixture requirements and tolerances.
 
+Historical inference tests execute the frozen Python archive with NumPy 1.26.4
+and SciPy 1.13.1. In other environments, those live-reference tests are skipped;
+the frozen-output regressions remain active. A skipped reference test is not
+evidence of compatibility. Do not regenerate expected results from the native
+implementation or loosen tolerances to accept a dependency update.
+
+Native counting and bulk inference are tested through their Python interfaces.
+Single-cell statistical orchestration remains Python/SciPy, with a shared native
+primitive for historical numerical compatibility. A peak or gene can contain
+multiple biallelic SNPs; this is distinct from a multiallelic variant at one
+position. Preserve first-SNP orientation where the archived likelihood uses it.
+
+Performance Qualification
+-------------------------
+
+The ``archive_parity`` benchmark group explicitly compares native bulk file
+inference with the unchanged Python archive. It verifies counts and statistics
+before and after five measured repetitions and one warm-up. Run it with the
+historical numerical dependencies and an optimized native extension:
+
+.. code-block:: bash
+
+   python -m pip install -e ".[benchmark]" numpy==1.26.4 scipy==1.13.1
+   RAYON_NUM_THREADS=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 \
+     python tests/benchmarks/run_benchmarks.py --groups archive_parity \
+       --output-dir /path/to/validation/benchmarks --no-figures
+
+The benchmark includes TSV parsing and result construction; preparation and
+interpreter startup are excluded. JSON output records input hashes, dependency
+versions, the archive commit, native module location, and machine information.
+The loaded native binary hash and source commit/dirty state are also recorded.
+These measurements do not establish alignment, single-cell, pipeline, or memory
+speedups. Existing Python-only analysis benchmarks do not measure native bulk
+inference. Shared CI runner timings are advisory; compare performance and peak
+memory on the same controlled hardware before updating published claims.
+
 Project Layout
 ------------------
 
@@ -122,6 +158,40 @@ to Bioconda after PyPI publication; do not submit an unavailable source URL as
 an installable release. Promotion to
 ``master`` and publication are separate release operations; an updated source
 version does not establish that registry packages or images exist.
+
+Maintenance and Publication
+----------------------------
+
+Pull requests run validation before integration into ``dev``. After review,
+promote the qualified source to ``master`` and validate that exact commit again.
+The release workflow checks a signed, version-matched tag against ``master``.
+Publication is disabled unless ``WASP2_RELEASE_ENABLED`` is explicitly ``true``;
+publishing jobs additionally depend on the release approval gate. Configure
+required reviewers and branch/tag protections in GitHub, rather than assuming
+that workflow YAML alone supplies those controls.
+
+Scheduled maintenance checks explicit development and published stable commits.
+Historical releases without the current maintenance contract require separate
+qualification; missing capabilities must not be reported as successful tests.
+Increment the maintenance contract when reusable workflows require incompatible
+source layouts or interfaces.
+Upstream native dependency checks generate version and checksum proposals. They
+do not replace native libraries embedded in Python wheels or Rust dependencies,
+and do not merge changes or publish software. Re-run scientific and installation
+checks after numerical or native dependency updates.
+
+PyPI, GHCR and GitHub release publication share a gated workflow. Bioconda and
+Galaxy Tool Shed submissions need separate review. Nextflow configuration must
+pin approved package versions or image digests. Verify GitHub Pages and Read the
+Docs branches, versions and webhooks independently. After release, test clean
+public installations and confirm each downstream channel's actual version;
+partial availability is not a completed rollout.
+
+Automation may propose bounded fixes in draft pull requests. It must not alter
+frozen references, relax statistical tolerances, suppress security findings,
+merge code, or publish artifacts. Maintenance failures require review; additional
+agent tooling must use scoped credentials and cannot inherit publication access.
+The maintenance workflow does not configure an autonomous fixer.
 
 See `CONTRIBUTING.md <https://github.com/mcvickerlab/WASP2/blob/dev/CONTRIBUTING.md>`_
 for contribution details. Report problems using the

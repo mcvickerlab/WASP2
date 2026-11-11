@@ -26,6 +26,7 @@ from typing import Any
 # ============================================================================
 
 BENCHMARK_GROUPS = {
+    "archive_parity": "tests/benchmarks/test_archive_comparison.py",
     "variant_scaling": "tests/benchmarks/test_scaling_benchmarks.py::TestVariantScaling",
     "region_scaling": "tests/benchmarks/test_scaling_benchmarks.py::TestRegionScaling",
     "method_comparison": "tests/benchmarks/test_scaling_benchmarks.py::TestMethodComparison",
@@ -85,12 +86,16 @@ def run_pytest_benchmarks(
         Tuple of (success, results_path)
     """
     project_root = get_project_root()
+    unknown = set(groups or []) - BENCHMARK_GROUPS.keys()
+    if unknown:
+        print(f"Error: Unknown benchmark groups: {', '.join(sorted(unknown))}")
+        return False, None
     output_dir = output_dir or DEFAULT_OUTPUT_DIR
     output_dir = project_root / output_dir
     output_dir.mkdir(parents=True, exist_ok=True)
 
     # Build pytest command
-    cmd = ["python", "-m", "pytest"]
+    cmd = [sys.executable, "-m", "pytest"]
 
     # Add benchmark-specific options
     timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -139,6 +144,13 @@ def run_pytest_benchmarks(
         )
 
         if json_output.exists():
+            with json_output.open() as handle:
+                measurements = json.load(handle).get("benchmarks", [])
+            if not measurements:
+                print(
+                    "Error: No benchmark measurements were collected; skipped tests are not results"
+                )
+                return False, json_output
             print(f"\nBenchmark results saved to: {json_output}")
             return result.returncode == 0, json_output
         else:

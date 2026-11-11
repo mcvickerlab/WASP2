@@ -178,6 +178,11 @@ Defaults and contracts
 ----------------------
 
 Both routes retain the archived chi-square LRT p-values (one degree of freedom).
+This is an asymptotic approximation, not an exact finite-sample test. Matching
+the archived implementation does not establish nominal false-positive control
+for every depth, dispersion, SNP configuration, or donor structure; low-count
+and boundary cases require separate calibration. No automatic switch to a
+different test is applied.
 Bulk file input reproduces the archive's intermediate arithmetic for counts in
 its valid UInt16 range. Larger counts retain checked wide arithmetic. Reusable
 dispersion fits record their numerical policy and retain it during testing.

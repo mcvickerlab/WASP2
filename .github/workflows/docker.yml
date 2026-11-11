@@ -71,6 +71,18 @@ jobs:
           test "$(docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.version" }}' wasp2:ci)" = "$EXPECTED_VERSION"
           test "$(docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' wasp2:ci)" = "$EXPECTED_REVISION"
           docker run --rm --platform "$PLATFORM" -e EXPECTED_WASP2_VERSION="$EXPECTED_VERSION" wasp2:ci /opt/wasp2/scripts/container_smoke_test.sh
+      - name: Check installed image likelihoods and phase invariants
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          docker run --rm --platform "$PLATFORM" \
+            -v "$GITHUB_WORKSPACE/tests/analysis/test_inference_invariants.py:/validation/test_inference_invariants.py:ro" \
+            wasp2:ci sh -ec '
+              python -m venv --system-site-packages /tmp/qualification
+              /tmp/qualification/bin/python -m pip install --disable-pip-version-check pytest
+              cd /tmp
+              /tmp/qualification/bin/python -m pytest /validation/test_inference_invariants.py -q
+            '
       - name: Build dependency image for scanning
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
         with:

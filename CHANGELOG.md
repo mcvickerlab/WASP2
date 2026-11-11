@@ -5,6 +5,13 @@ All notable changes to WASP2 will be documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- Verify the complete tested package bundle and signed source provenance before
+  upload; require release approval before publishing provenance attestations.
+- Validate historical maintenance capabilities explicitly, check fresh public
+  installations monthly, and support opt-in deduplicated maintenance failure reports.
+- Exercise native bulk inference against archived Python in explicit performance
+  benchmarks; reject benchmark runs without measurements and extend independent
+  likelihood, phase-orientation, pseudocount and thread-count regressions.
 - Stabilize single-cell historical numerical precision across NumPy/SciPy versions
   using the existing Rust special-function compatibility kernel.
 - Correct documentation and Galaxy backend controls, and reject incomplete

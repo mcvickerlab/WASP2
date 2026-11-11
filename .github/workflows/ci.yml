@@ -50,10 +50,10 @@ jobs:
         run: uv pip install --system ruff
 
       - name: Ruff check
-        run: ruff check src/ tests/
+        run: ruff check src/ tests/ scripts/
 
       - name: Ruff format check
-        run: ruff format --check src/ tests/
+        run: ruff format --check src/ tests/ scripts/
 
       - name: Check release metadata
         run: python scripts/release_version.py --check
@@ -149,6 +149,17 @@ jobs:
           source .venv/bin/activate
           pytest tests/sanity/test_real_data_sanity.py::test_sanity_comparisons_require_complete_outputs -q
 
+      - name: Measure native versus archived bulk inference (advisory timings)
+        if: matrix.python-version == '3.11' && matrix.runner == 'ubuntu-24.04'
+        env:
+          RAYON_NUM_THREADS: "1"
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+        run: |
+          uv pip install --python .venv/bin/python pytest-benchmark py-cpuinfo
+          .venv/bin/python -m pytest tests/benchmarks/test_archive_comparison.py -q \
+            --benchmark-json=archive-benchmarks.json
+
       - name: Check minimum supported scientific dependencies
         if: matrix.minimum-dependencies == true
         run: |
@@ -161,7 +172,9 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
           name: pytest-${{ matrix.runner }}-${{ matrix.python-version }}-${{ inputs.source_ref || github.sha }}
-          path: test-results.xml
+          path: |
+            test-results.xml
+            archive-benchmarks.json
           if-no-files-found: warn
 
   # ===========================================================================

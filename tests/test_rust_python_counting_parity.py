@@ -245,7 +245,7 @@ def _write_counting_bam(tmp_path, scenario):
 
 @pytest.mark.parametrize("scenario", ["mates", "spanning", "deletion", "skip", "repeated", "other"])
 @pytest.mark.parametrize("positions", [[101, 201], [201, 101]])
-@pytest.mark.parametrize("threads", [1, 2])
+@pytest.mark.parametrize("threads", [1, 2, 4])
 def test_archived_snp_priority(tmp_path, scenario, positions, threads):
     import wasp2_rust
 
