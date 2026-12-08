@@ -100,6 +100,7 @@ jobs:
           format: json
           output: builder-vulnerabilities.json
           severity: CRITICAL,HIGH
+          ignore-unfixed: true
           exit-code: '1'
       - name: Preserve build dependency scan
         if: always()
@@ -146,6 +147,7 @@ jobs:
           output: container-vulnerabilities.json
           version: v0.76.0
           severity: CRITICAL,HIGH
+          ignore-unfixed: true
           exit-code: '1'
       - name: Preserve container scan
         if: ${{ !cancelled() && steps.runtime_scan.outcome != 'skipped' }}

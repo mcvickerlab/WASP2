@@ -6,7 +6,7 @@
 # ============================================================================
 # Stage 1: Install cargo-chef
 # ============================================================================
-FROM rust:1.88-bookworm@sha256:af306cfa71d987911a781c37b59d7d67d934f49684058f96cf72079c3626bfe0 AS chef
+FROM rust:1.88-trixie@sha256:f2a17efbe58b00470be6e73dbea79705a789ee20ee8de2dcdaf73c0c6091f1db AS chef
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
     && rm -rf /var/lib/apt/lists/* \
     && cargo install cargo-chef --version 0.1.77 --locked
@@ -72,7 +72,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
 # ============================================================================
 # Stage 4: Patched command-line HTS tools and remediated pysam wheel
 # ============================================================================
-FROM python:3.11-slim-bookworm@sha256:94a8fee35252d06ab75856f15f12c7bae67b10e8a6da93c7fded82b2610926cd AS hts-tools-builder
+FROM python:3.13-slim-trixie@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 AS hts-tools-builder
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
     && apt-get install -y --no-install-recommends \
     build-essential bzip2 ca-certificates curl pkg-config \
@@ -90,7 +90,7 @@ RUN bash /tmp/build_remediated_pysam.sh /opt/wasp2/wheels
 # ============================================================================
 # Stage 5: Runtime image
 # ============================================================================
-FROM python:3.11-slim-bookworm@sha256:94a8fee35252d06ab75856f15f12c7bae67b10e8a6da93c7fded82b2610926cd
+FROM python:3.13-slim-trixie@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
 
 # Version: keep in sync with rust/Cargo.toml (single source of truth)
 # Run scripts/check-version-consistency.sh to verify
@@ -119,11 +119,11 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
     libbz2-1.0 \
     liblzma5 \
     zlib1g \
-    libcurl4 \
-    libssl3 \
+    libcurl4t64 \
+    libssl3t64 \
     libdeflate0 \
     libncursesw6 \
-    libgsl27 \
+    libgsl28 \
     libgslcblas0 \
     perl \
     # Procps for ps command (Nextflow needs it)
