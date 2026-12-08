@@ -227,8 +227,11 @@ pub fn intersect_bam_with_store(
         result?;
         read_count += 1;
 
-        // Skip unmapped, secondary, supplementary
+        // Skip unmapped, secondary, supplementary, or malformed paired flags
         if read.is_unmapped() || read.is_secondary() || read.is_supplementary() {
+            continue;
+        }
+        if read.is_paired() && (read.is_first_in_template() == read.is_last_in_template()) {
             continue;
         }
 
@@ -485,6 +488,9 @@ pub fn intersect_bam_with_store_multi(
         read_count += 1;
 
         if read.is_unmapped() || read.is_secondary() || read.is_supplementary() {
+            continue;
+        }
+        if read.is_paired() && (read.is_first_in_template() == read.is_last_in_template()) {
             continue;
         }
 

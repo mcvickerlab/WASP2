@@ -602,20 +602,46 @@ pub fn swap_alleles_for_chrom_multi(
     let mut r2_writer = BufWriter::with_capacity(1024 * 1024, r2_file);
 
     // Pair reads using HashMap
+    // Pair reads with strict mate-flag and duplicate-primary validation
+    use rustc_hash::FxHashSet;
     let mut read_dict: FxHashMap<Vec<u8>, bam::Record> = FxHashMap::default();
+    let mut corrupt_qnames: FxHashSet<Vec<u8>> = FxHashSet::default();
+    let mut completed_qnames: FxHashSet<Vec<u8>> = FxHashSet::default();
 
     for result in bam.records() {
         let read = result.context("Failed to read BAM record")?;
 
-        // Filter: proper pairs only, no secondary/supplementary
-        if !read.is_proper_pair() || read.is_secondary() || read.is_supplementary() {
+        if read.is_secondary() || read.is_supplementary() {
             stats.reads_discarded += 1;
             continue;
         }
 
-        let read_name = read.qname().to_vec();
+        // Filter: mapped proper pairs with complementary mate bit set
+        if read.is_unmapped()
+            || !read.is_paired()
+            || !read.is_proper_pair()
+            || (read.is_first_in_template() == read.is_last_in_template())
+        {
+            stats.reads_discarded += 1;
+            continue;
+        }
+
+        let qname_slice = read.qname();
+        if corrupt_qnames.contains(qname_slice) || completed_qnames.contains(qname_slice) {
+            corrupt_qnames.insert(qname_slice.to_vec());
+            stats.reads_discarded += 1;
+            continue;
+        }
+
+        let read_name = qname_slice.to_vec();
 
         if let Some(mate) = read_dict.remove(&read_name) {
+            if read.is_first_in_template() == mate.is_first_in_template() {
+                corrupt_qnames.insert(read_name);
+                stats.reads_discarded += 2;
+                continue;
+            }
+            completed_qnames.insert(read_name);
             stats.pairs_processed += 1;
 
             // Determine R1 and R2

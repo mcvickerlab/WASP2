@@ -1139,6 +1139,8 @@ pub fn unified_make_reads(
     // Pair buffer: read_name -> first-seen mate
     let mut pair_buffer: FxHashMap<Vec<u8>, BufferedMate> = FxHashMap::default();
     pair_buffer.reserve(config.pair_buffer_reserve);
+    let mut corrupt_qnames: rustc_hash::FxHashSet<Vec<u8>> = rustc_hash::FxHashSet::default();
+    let mut completed_qnames: rustc_hash::FxHashSet<Vec<u8>> = rustc_hash::FxHashSet::default();
 
     // Pre-allocate a single record for reading - avoids per-read allocation
     let mut record = bam::Record::new();
@@ -1164,13 +1166,20 @@ pub fn unified_make_reads(
                 if record.is_unmapped() || record.is_secondary() || record.is_supplementary() {
                     continue;
                 }
-                // Also check proper_pair like bam_remapper.rs:374 does
-                if !record.is_proper_pair() {
+                // Enforce proper paired records with exactly one of R1/R2 mate bits set
+                if !record.is_paired()
+                    || !record.is_proper_pair()
+                    || (record.is_first_in_template() == record.is_last_in_template())
+                {
                     continue;
                 }
 
                 // Try to complete a pair without allocating the qname
                 let qname = record.qname();
+                if corrupt_qnames.contains(qname) || completed_qnames.contains(qname) {
+                    corrupt_qnames.insert(qname.to_vec());
+                    continue;
+                }
                 let record_variants = if enable_timing {
                     let t_overlap = Instant::now();
                     let v = match check_overlaps(&record, &mut querents_by_tid, &store) {
@@ -1187,6 +1196,11 @@ pub fn unified_make_reads(
                 };
 
                 if let Some(mate) = pair_buffer.remove(qname) {
+                    if record.is_first_in_template() == mate.record.is_first_in_template() {
+                        corrupt_qnames.insert(qname.to_vec());
+                        continue;
+                    }
+                    completed_qnames.insert(qname.to_vec());
                     // Pair complete - process it
                     stats.pairs_processed += 1;
 
@@ -1476,6 +1490,8 @@ fn process_chromosome(
     // Per-chromosome pair buffer
     let mut pair_buffer: FxHashMap<Vec<u8>, BufferedMate> = FxHashMap::default();
     pair_buffer.reserve(100_000); // Smaller per-chromosome
+    let mut corrupt_qnames: rustc_hash::FxHashSet<Vec<u8>> = rustc_hash::FxHashSet::default();
+    let mut completed_qnames: rustc_hash::FxHashSet<Vec<u8>> = rustc_hash::FxHashSet::default();
 
     // Pre-allocated record for reading
     let mut record = bam::Record::new();
@@ -1491,12 +1507,19 @@ fn process_chromosome(
                 if record.is_unmapped() || record.is_secondary() || record.is_supplementary() {
                     continue;
                 }
-                if !record.is_proper_pair() {
+                if !record.is_paired()
+                    || !record.is_proper_pair()
+                    || (record.is_first_in_template() == record.is_last_in_template())
+                {
                     continue;
                 }
 
                 // Try to complete a pair without allocating the qname
                 let qname = record.qname();
+                if corrupt_qnames.contains(qname) || completed_qnames.contains(qname) {
+                    corrupt_qnames.insert(qname.to_vec());
+                    continue;
+                }
                 let record_variants = if enable_timing {
                     let t_overlap = Instant::now();
                     let v = match check_overlaps(&record, &mut querents_by_tid, store) {
@@ -1513,6 +1536,11 @@ fn process_chromosome(
                 };
 
                 if let Some(mate) = pair_buffer.remove(qname) {
+                    if record.is_first_in_template() == mate.record.is_first_in_template() {
+                        corrupt_qnames.insert(qname.to_vec());
+                        continue;
+                    }
+                    completed_qnames.insert(qname.to_vec());
                     // Pair complete
                     stats.pairs_processed += 1;
 
