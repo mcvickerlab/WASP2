@@ -329,7 +329,9 @@ fn remap_chromosome_multi_single(
         bam_path, &variants, chrom, out_fq, max_seqs,
     )
     .map_err(|e| {
-        PyRuntimeError::new_err(format!("Failed to remap multi-sample single-end reads: {e}"))
+        PyRuntimeError::new_err(format!(
+            "Failed to remap multi-sample single-end reads: {e}"
+        ))
     })?;
     Ok((stats.pairs_processed, stats.haplotypes_generated))
 }

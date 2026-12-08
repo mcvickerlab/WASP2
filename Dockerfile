@@ -16,10 +16,14 @@ WORKDIR /build
 # Stage 2: Plan — generate dependency recipe (only depends on Cargo.toml/lock)
 # ============================================================================
 FROM chef AS planner
+COPY scripts/prepare_remediated_hts_sys.sh /tmp/prepare_remediated_hts_sys.sh
+RUN bash /tmp/prepare_remediated_hts_sys.sh /opt/wasp2/hts-sys-1.23.3
 WORKDIR /build/rust
 COPY rust/Cargo.toml rust/Cargo.lock ./
 COPY rust/src/ src/
-RUN cargo chef prepare --recipe-path /build/recipe.json
+RUN printf '\n[patch.crates-io]\nhts-sys = { path = "/opt/wasp2/hts-sys-1.23.3" }\n' >> /build/rust/Cargo.toml \
+    && cargo update --manifest-path /build/rust/Cargo.toml -p hts-sys -p cc \
+    && cargo chef prepare --recipe-path /build/recipe.json
 
 # ============================================================================
 # Stage 3: Cook + Build — compile deps (cached), then compile source
@@ -42,17 +46,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN pip3 install --break-system-packages --no-cache-dir "maturin==1.14.1"
 
 # Cook dependencies — this layer only rebuilds when Cargo.toml/lock changes
+COPY --from=planner /opt/wasp2/hts-sys-1.23.3 /opt/wasp2/hts-sys-1.23.3
 WORKDIR /build/rust
 COPY --from=planner /build/recipe.json /build/recipe.json
-COPY rust/Cargo.toml rust/Cargo.lock ./
+COPY --from=planner /build/rust/Cargo.toml /build/rust/Cargo.lock ./
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/usr/local/cargo/git \
     --mount=type=cache,target=/build/rust/target \
     cargo chef cook --release --locked --recipe-path /build/recipe.json
 
-# Copy full source and build wheel
+# Copy full source and build wheel against remediated hts-sys (HTSlib 1.23.3)
 WORKDIR /build
 COPY rust/ rust/
+COPY --from=planner /build/rust/Cargo.toml /build/rust/Cargo.lock /build/rust/
 COPY src/ src/
 COPY pyproject.toml .
 COPY README.md .
@@ -64,7 +70,7 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     maturin build --release --locked -m rust/Cargo.toml -o /wheels
 
 # ============================================================================
-# Stage 4: Patched command-line HTS tools
+# Stage 4: Patched command-line HTS tools and remediated pysam wheel
 # ============================================================================
 FROM python:3.11-slim-bookworm@sha256:94a8fee35252d06ab75856f15f12c7bae67b10e8a6da93c7fded82b2610926cd AS hts-tools-builder
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
@@ -72,11 +78,14 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
     build-essential bzip2 ca-certificates curl pkg-config \
     libbz2-dev liblzma-dev zlib1g-dev libcurl4-openssl-dev libssl-dev \
     libdeflate-dev libncurses-dev libgsl-dev \
-    && rm -rf /var/lib/apt/lists/*
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir cython setuptools wheel
 COPY scripts/install_bowtie2_release.py /tmp/install_bowtie2_release.py
 RUN python3 /tmp/install_bowtie2_release.py /opt/wasp2/bowtie2
 COPY scripts/build_hts_tools.sh /tmp/build_hts_tools.sh
 RUN bash /tmp/build_hts_tools.sh
+COPY scripts/build_remediated_pysam.sh /tmp/build_remediated_pysam.sh
+RUN bash /tmp/build_remediated_pysam.sh /opt/wasp2/wheels
 
 # ============================================================================
 # Stage 5: Runtime image
@@ -131,10 +140,13 @@ ENV PATH="/opt/wasp2/bowtie2/bin:/opt/wasp2/hts-tools/bin:${PATH}"
 RUN printf '%s\n' /opt/wasp2/hts-tools/lib > /etc/ld.so.conf.d/wasp2-hts.conf \
     && ldconfig
 
-# Copy wheel from builder and install, then purge build tools in same layer
+# Copy remediated pysam and wasp2 wheels from builders and install, then purge build tools
+COPY --from=hts-tools-builder /opt/wasp2/wheels/*.whl /tmp/
 COPY --from=rust-builder /wheels/*.whl /tmp/
 RUN --mount=type=cache,target=/root/.cache/pip \
-    for wheel in /tmp/*.whl; do pip install "${wheel}[export]" || exit; done \
+    pip install --no-deps /tmp/pysam-*.whl \
+    && for wheel in /tmp/wasp2-*.whl; do pip install "${wheel}[export]" || exit; done \
+    && python3 -c 'import pysam.version as v; assert v.__htslib_version__ == "1.24.1" and v.__samtools_version__ == "1.24.1", (v.__htslib_version__, v.__samtools_version__)' \
     # Runtime dependencies do not require setuptools or its vendored build helpers.
     && pip uninstall -y setuptools \
     && rm -rf /tmp/*.whl \

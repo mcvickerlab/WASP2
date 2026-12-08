@@ -102,7 +102,10 @@ pub fn iupac_union_byte(b1: u8, b2: u8) -> u8 {
 #[allow(dead_code)]
 pub fn iupac_marker_union_byte(b1: u8, b2: u8) -> u8 {
     let u = iupac_union_byte(b1, b2);
-    if matches!(u, b'R' | b'Y' | b'S' | b'W' | b'K' | b'M' | b'B' | b'D' | b'H' | b'V') {
+    if matches!(
+        u,
+        b'R' | b'Y' | b'S' | b'W' | b'K' | b'M' | b'B' | b'D' | b'H' | b'V'
+    ) {
         u.to_ascii_lowercase()
     } else {
         u
@@ -120,7 +123,10 @@ pub(crate) fn iupac_emit_ln(query_base: u8, hap_base: u8, pe: &PhredEntry) -> f6
     if !matches!(qu, b'A' | b'C' | b'G' | b'T') {
         return pe.ln_hit_k4;
     }
-    if matches!(hap_base, b'A' | b'C' | b'G' | b'T' | b'a' | b'c' | b'g' | b't') {
+    if matches!(
+        hap_base,
+        b'A' | b'C' | b'G' | b'T' | b'a' | b'c' | b'g' | b't'
+    ) {
         return if qu == hap_base.to_ascii_uppercase() {
             pe.ln_hit
         } else {
@@ -1036,6 +1042,7 @@ fn myers_multiword(pattern: &[u8], text: &[u8]) -> usize {
 ///   `>= 0.389 + 2.302385 > 2.302` nats.
 /// - Each deleted base adds `extend` (with the first deleted base costing `open + close - stay = 9.3155`
 ///   nats), deducting at least `-extend = 2.3025850929940455` nats per deleted base.
+///
 /// Therefore each edit deducts at least `min_i(ln_hit(q_i) - ln_mis(q_i), -extend)`, and summing
 /// the `min_edits` smallest per-position bounds (using `-extend` as a universal cap) never
 /// over-deducts.
@@ -1279,7 +1286,9 @@ pub fn free_end_viterbi_spans_localized_fast(
         return (neg, Vec::new());
     }
     if m <= 320 {
-        return free_end_viterbi_spans_bounded_fast(query, qualities, haplotype, min_start0, max_start0);
+        return free_end_viterbi_spans_bounded_fast(
+            query, qualities, haplotype, min_start0, max_start0,
+        );
     }
 
     let random = 0.25_f64.ln();
@@ -1364,7 +1373,9 @@ pub fn free_end_viterbi_spans_localized_fast(
     });
 
     let Some(intervals) = intervals_opt else {
-        return free_end_viterbi_spans_bounded_fast(query, qualities, haplotype, min_start0, max_start0);
+        return free_end_viterbi_spans_bounded_fast(
+            query, qualities, haplotype, min_start0, max_start0,
+        );
     };
     if intervals.is_empty() {
         return (neg, Vec::new());
@@ -1528,11 +1539,14 @@ pub fn free_end_viterbi_spans_localized_cached(
             if let Some(hit) = cache.map.get(&key) {
                 return hit.clone();
             }
-            let res = free_end_viterbi_spans_bounded_fast(query, qualities, haplotype, 0, max_start0);
+            let res =
+                free_end_viterbi_spans_bounded_fast(query, qualities, haplotype, 0, max_start0);
             cache.map.insert(key, res.clone());
             return res;
         }
-        return free_end_viterbi_spans_bounded_fast(query, qualities, haplotype, min_start0, max_start0);
+        return free_end_viterbi_spans_bounded_fast(
+            query, qualities, haplotype, min_start0, max_start0,
+        );
     }
 
     let random = 0.25_f64.ln();
@@ -1616,7 +1630,9 @@ pub fn free_end_viterbi_spans_localized_cached(
     });
 
     let Some(intervals) = intervals_opt else {
-        return free_end_viterbi_spans_bounded_fast(query, qualities, haplotype, min_start0, max_start0);
+        return free_end_viterbi_spans_bounded_fast(
+            query, qualities, haplotype, min_start0, max_start0,
+        );
     };
     if intervals.is_empty() {
         return (neg, Vec::new());
@@ -1815,19 +1831,38 @@ pub fn free_end_viterbi_fr_pair_score_pruned_bidirectional(
     haplotype: &[u8],
     cutoff_nats: f64,
 ) -> f64 {
-    let (sc_fwd, _) =
-        free_end_viterbi_fr_pair_score_pruned(q_fwd, qual_fwd, q_rev, qual_rev, haplotype, cutoff_nats);
+    let (sc_fwd, _) = free_end_viterbi_fr_pair_score_pruned(
+        q_fwd,
+        qual_fwd,
+        q_rev,
+        qual_rev,
+        haplotype,
+        cutoff_nats,
+    );
     let sc_rev = DECOY_RC_SCRATCH.with(|cell| {
         let mut rc_buf = cell.borrow_mut();
         rc_buf.clear();
-        rc_buf.extend(haplotype.iter().rev().map(|&b| match b.to_ascii_uppercase() {
-            b'A' => b'T',
-            b'T' => b'A',
-            b'C' => b'G',
-            b'G' => b'C',
-            _ => b'N',
-        }));
-        free_end_viterbi_fr_pair_score_pruned(q_fwd, qual_fwd, q_rev, qual_rev, &rc_buf, cutoff_nats).0
+        rc_buf.extend(
+            haplotype
+                .iter()
+                .rev()
+                .map(|&b| match b.to_ascii_uppercase() {
+                    b'A' => b'T',
+                    b'T' => b'A',
+                    b'C' => b'G',
+                    b'G' => b'C',
+                    _ => b'N',
+                }),
+        );
+        free_end_viterbi_fr_pair_score_pruned(
+            q_fwd,
+            qual_fwd,
+            q_rev,
+            qual_rev,
+            &rc_buf,
+            cutoff_nats,
+        )
+        .0
     });
     sc_fwd.max(sc_rev)
 }
@@ -1939,8 +1974,8 @@ impl<'a> PrecomputedMateBound<'a> {
             };
             rolling = ((rolling << 2) | code) & 0x00FF_FFFF;
             if idx + 1 >= 12 {
-                for k in 0..self.n_12mers {
-                    if self.disjoint_12mers[k] == rolling {
+                for (k, &kmer) in self.disjoint_12mers.iter().enumerate().take(self.n_12mers) {
+                    if kmer == rolling {
                         found_mask |= 1_u8 << k;
                     }
                 }
@@ -2078,13 +2113,18 @@ impl<'a> PrecomputedMateBound<'a> {
         let sc_rev = DECOY_RC_SCRATCH.with(|cell| {
             let mut rc_buf = cell.borrow_mut();
             rc_buf.clear();
-            rc_buf.extend(haplotype.iter().rev().map(|&b| match b.to_ascii_uppercase() {
-                b'A' => b'T',
-                b'T' => b'A',
-                b'C' => b'G',
-                b'G' => b'C',
-                _ => b'N',
-            }));
+            rc_buf.extend(
+                haplotype
+                    .iter()
+                    .rev()
+                    .map(|&b| match b.to_ascii_uppercase() {
+                        b'A' => b'T',
+                        b'T' => b'A',
+                        b'C' => b'G',
+                        b'G' => b'C',
+                        _ => b'N',
+                    }),
+            );
             Self::score_pair_pruned_unidir(fwd, rev, &rc_buf, cutoff_nats).0
         });
         sc_fwd.max(sc_rev)
@@ -2094,292 +2134,313 @@ impl<'a> PrecomputedMateBound<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-fn logsum(values: &[f64]) -> f64 {
-    let maximum = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    if maximum == f64::NEG_INFINITY { maximum }
-    else { maximum + values.iter().map(|v| (v - maximum).exp()).sum::<f64>().ln() }
-}
-
-pub(crate) fn hmm(query: &[u8], qualities: &[u8], haplotype: &[u8]) -> f64 {
-    let m = haplotype.len();
-    let neg = f64::NEG_INFINITY;
-    let (stay, open, extend, close) = ((1.0_f64 - 2.0e-4).ln(), 1e-4_f64.ln(),
-        0.1_f64.ln(), 0.9_f64.ln());
-    let random = 0.25_f64.ln();
-    let mut previous = vec![[neg; 3]; m + 1];
-    previous[0][0] = 0.0;
-    for j in 1..=m {
-        previous[j][2] = logsum(&[previous[j-1][0] + open, previous[j-1][2] + extend]);
-    }
-    for (i, &base) in query.iter().enumerate() {
-        let mut current = vec![[neg; 3]; m + 1];
-        let error = 10.0_f64.powf(-(qualities[i].clamp(2, 60) as f64) / 10.0);
-        for j in 0..=m {
-            current[j][1] = random + logsum(&[previous[j][0] + open, previous[j][1] + extend]);
-            if j > 0 {
-                current[j][2] = logsum(&[current[j-1][0] + open, current[j-1][2] + extend]);
-                let emission = if base == haplotype[j-1] { 1.0 - error } else { error / 3.0 };
-                current[j][0] = emission.ln() + logsum(&[previous[j-1][0] + stay,
-                    previous[j-1][1] + close, previous[j-1][2] + close]);
-            }
-        }
-        previous = current;
-    }
-    logsum(&previous[m])
-}
-
-pub(crate) fn free_end_viterbi_spans_bounded(
-    query: &[u8],
-    qualities: &[u8],
-    haplotype: &[u8],
-    min_start0: usize,
-    max_start0: usize,
-) -> (f64, Vec<(f64, usize, usize, usize)>) {
-    let n = query.len();
-    let m = haplotype.len();
-    let neg = f64::NEG_INFINITY;
-    if n == 0 || m == 0 || min_start0 > max_start0 || min_start0 >= m {
-        return (neg, Vec::new());
-    }
-    let (stay, open, extend, close) = (
-        (1.0_f64 - 2.0e-4).ln(),
-        1e-4_f64.ln(),
-        0.1_f64.ln(),
-        0.9_f64.ln(),
-    );
-    let random = 0.25_f64.ln();
-    let eps = 1e-12_f64;
-
-    let err0 = 10.0_f64.powf(-(qualities[0].clamp(2, 60) as f64) / 10.0);
-    let (m0_hit, m0_mis) = ((1.0 - err0).ln(), (err0 / 3.0).ln());
-
-    let mut vm = vec![neg; m + 1];
-    let mut vi = vec![neg; m + 1];
-    let mut vd = vec![neg; m + 1];
-    let mut min_m = vec![0usize; m + 1];
-    let mut max_m = vec![0usize; m + 1];
-    let mut min_i = vec![0usize; m + 1];
-    let mut max_i = vec![0usize; m + 1];
-    let mut min_d = vec![0usize; m + 1];
-    let mut max_d = vec![0usize; m + 1];
-
-    for j in 1..=m {
-        let s0 = j - 1;
-        if s0 >= min_start0 && s0 <= max_start0 {
-            vm[j] = if query[0] == haplotype[s0] { m0_hit } else { m0_mis };
-            min_m[j] = s0;
-            max_m[j] = s0;
+    fn logsum(values: &[f64]) -> f64 {
+        let maximum = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        if maximum == f64::NEG_INFINITY {
+            maximum
+        } else {
+            maximum + values.iter().map(|v| (v - maximum).exp()).sum::<f64>().ln()
         }
     }
-    if n > 1 {
-        for j in 2..=m {
-            let c_open = vm[j - 1] + open;
-            let c_ext = vd[j - 1] + extend;
-            let best = c_open.max(c_ext);
-            if best.is_finite() {
-                let mut lo = usize::MAX;
-                let mut hi = 0usize;
-                if (c_open - best).abs() <= eps {
-                    lo = lo.min(min_m[j - 1]);
-                    hi = hi.max(max_m[j - 1]);
+
+    pub(crate) fn hmm(query: &[u8], qualities: &[u8], haplotype: &[u8]) -> f64 {
+        let m = haplotype.len();
+        let neg = f64::NEG_INFINITY;
+        let (stay, open, extend, close) = (
+            (1.0_f64 - 2.0e-4).ln(),
+            1e-4_f64.ln(),
+            0.1_f64.ln(),
+            0.9_f64.ln(),
+        );
+        let random = 0.25_f64.ln();
+        let mut previous = vec![[neg; 3]; m + 1];
+        previous[0][0] = 0.0;
+        for j in 1..=m {
+            previous[j][2] = logsum(&[previous[j - 1][0] + open, previous[j - 1][2] + extend]);
+        }
+        for (i, &base) in query.iter().enumerate() {
+            let mut current = vec![[neg; 3]; m + 1];
+            let error = 10.0_f64.powf(-(qualities[i].clamp(2, 60) as f64) / 10.0);
+            for j in 0..=m {
+                current[j][1] = random + logsum(&[previous[j][0] + open, previous[j][1] + extend]);
+                if j > 0 {
+                    current[j][2] = logsum(&[current[j - 1][0] + open, current[j - 1][2] + extend]);
+                    let emission = if base == haplotype[j - 1] {
+                        1.0 - error
+                    } else {
+                        error / 3.0
+                    };
+                    current[j][0] = emission.ln()
+                        + logsum(&[
+                            previous[j - 1][0] + stay,
+                            previous[j - 1][1] + close,
+                            previous[j - 1][2] + close,
+                        ]);
                 }
-                if (c_ext - best).abs() <= eps {
-                    lo = lo.min(min_d[j - 1]);
-                    hi = hi.max(max_d[j - 1]);
-                }
-                vd[j] = best;
-                min_d[j] = lo;
-                max_d[j] = hi;
             }
+            previous = current;
         }
+        logsum(&previous[m])
     }
 
-    for i in 1..n {
-        let base = query[i];
-        let err = 10.0_f64.powf(-(qualities[i].clamp(2, 60) as f64) / 10.0);
-        let (em_hit, em_mis) = ((1.0 - err).ln(), (err / 3.0).ln());
+    pub(crate) fn free_end_viterbi_spans_bounded(
+        query: &[u8],
+        qualities: &[u8],
+        haplotype: &[u8],
+        min_start0: usize,
+        max_start0: usize,
+    ) -> (f64, Vec<(f64, usize, usize, usize)>) {
+        let n = query.len();
+        let m = haplotype.len();
+        let neg = f64::NEG_INFINITY;
+        if n == 0 || m == 0 || min_start0 > max_start0 || min_start0 >= m {
+            return (neg, Vec::new());
+        }
+        let (stay, open, extend, close) = (
+            (1.0_f64 - 2.0e-4).ln(),
+            1e-4_f64.ln(),
+            0.1_f64.ln(),
+            0.9_f64.ln(),
+        );
+        let random = 0.25_f64.ln();
+        let eps = 1e-12_f64;
 
-        let mut cur_m = vec![neg; m + 1];
-        let mut cur_i = vec![neg; m + 1];
-        let mut cur_d = vec![neg; m + 1];
-        let mut cmin_m = vec![0usize; m + 1];
-        let mut cmax_m = vec![0usize; m + 1];
-        let mut cmin_i = vec![0usize; m + 1];
-        let mut cmax_i = vec![0usize; m + 1];
-        let mut cmin_d = vec![0usize; m + 1];
-        let mut cmax_d = vec![0usize; m + 1];
+        let err0 = 10.0_f64.powf(-(qualities[0].clamp(2, 60) as f64) / 10.0);
+        let (m0_hit, m0_mis) = ((1.0 - err0).ln(), (err0 / 3.0).ln());
+
+        let mut vm = vec![neg; m + 1];
+        let mut vi = vec![neg; m + 1];
+        let mut vd = vec![neg; m + 1];
+        let mut min_m = vec![0usize; m + 1];
+        let mut max_m = vec![0usize; m + 1];
+        let mut min_i = vec![0usize; m + 1];
+        let mut max_i = vec![0usize; m + 1];
+        let mut min_d = vec![0usize; m + 1];
+        let mut max_d = vec![0usize; m + 1];
 
         for j in 1..=m {
-            if i + 1 < n {
-                let io = vm[j] + open;
-                let ie = vi[j] + extend;
-                let best_ins = io.max(ie);
-                if best_ins.is_finite() {
+            let s0 = j - 1;
+            if s0 >= min_start0 && s0 <= max_start0 {
+                vm[j] = if query[0] == haplotype[s0] {
+                    m0_hit
+                } else {
+                    m0_mis
+                };
+                min_m[j] = s0;
+                max_m[j] = s0;
+            }
+        }
+        if n > 1 {
+            for j in 2..=m {
+                let c_open = vm[j - 1] + open;
+                let c_ext = vd[j - 1] + extend;
+                let best = c_open.max(c_ext);
+                if best.is_finite() {
                     let mut lo = usize::MAX;
                     let mut hi = 0usize;
-                    if (io - best_ins).abs() <= eps {
-                        lo = lo.min(min_m[j]);
-                        hi = hi.max(max_m[j]);
+                    if (c_open - best).abs() <= eps {
+                        lo = lo.min(min_m[j - 1]);
+                        hi = hi.max(max_m[j - 1]);
                     }
-                    if (ie - best_ins).abs() <= eps {
-                        lo = lo.min(min_i[j]);
-                        hi = hi.max(max_i[j]);
+                    if (c_ext - best).abs() <= eps {
+                        lo = lo.min(min_d[j - 1]);
+                        hi = hi.max(max_d[j - 1]);
                     }
-                    cur_i[j] = random + best_ins;
-                    cmin_i[j] = lo;
-                    cmax_i[j] = hi;
+                    vd[j] = best;
+                    min_d[j] = lo;
+                    max_d[j] = hi;
                 }
             }
+        }
 
-            let tm = vm[j - 1] + stay;
-            let ti = vi[j - 1] + close;
-            let td = vd[j - 1] + close;
-            let best_prev = tm.max(ti).max(td);
-            if best_prev.is_finite() {
-                let mut lo = usize::MAX;
-                let mut hi = 0usize;
-                if (tm - best_prev).abs() <= eps {
-                    lo = lo.min(min_m[j - 1]);
-                    hi = hi.max(max_m[j - 1]);
-                }
-                if (ti - best_prev).abs() <= eps {
-                    lo = lo.min(min_i[j - 1]);
-                    hi = hi.max(max_i[j - 1]);
-                }
-                if (td - best_prev).abs() <= eps {
-                    lo = lo.min(min_d[j - 1]);
-                    hi = hi.max(max_d[j - 1]);
-                }
-                let emit = if base == haplotype[j - 1] { em_hit } else { em_mis };
-                cur_m[j] = emit + best_prev;
-                cmin_m[j] = lo;
-                cmax_m[j] = hi;
-            }
+        for i in 1..n {
+            let base = query[i];
+            let err = 10.0_f64.powf(-(qualities[i].clamp(2, 60) as f64) / 10.0);
+            let (em_hit, em_mis) = ((1.0 - err).ln(), (err / 3.0).ln());
 
-            if i + 1 < n && j >= 2 {
-                let do_p = cur_m[j - 1] + open;
-                let de_p = cur_d[j - 1] + extend;
-                let best_del = do_p.max(de_p);
-                if best_del.is_finite() {
+            let mut cur_m = vec![neg; m + 1];
+            let mut cur_i = vec![neg; m + 1];
+            let mut cur_d = vec![neg; m + 1];
+            let mut cmin_m = vec![0usize; m + 1];
+            let mut cmax_m = vec![0usize; m + 1];
+            let mut cmin_i = vec![0usize; m + 1];
+            let mut cmax_i = vec![0usize; m + 1];
+            let mut cmin_d = vec![0usize; m + 1];
+            let mut cmax_d = vec![0usize; m + 1];
+
+            for j in 1..=m {
+                if i + 1 < n {
+                    let io = vm[j] + open;
+                    let ie = vi[j] + extend;
+                    let best_ins = io.max(ie);
+                    if best_ins.is_finite() {
+                        let mut lo = usize::MAX;
+                        let mut hi = 0usize;
+                        if (io - best_ins).abs() <= eps {
+                            lo = lo.min(min_m[j]);
+                            hi = hi.max(max_m[j]);
+                        }
+                        if (ie - best_ins).abs() <= eps {
+                            lo = lo.min(min_i[j]);
+                            hi = hi.max(max_i[j]);
+                        }
+                        cur_i[j] = random + best_ins;
+                        cmin_i[j] = lo;
+                        cmax_i[j] = hi;
+                    }
+                }
+
+                let tm = vm[j - 1] + stay;
+                let ti = vi[j - 1] + close;
+                let td = vd[j - 1] + close;
+                let best_prev = tm.max(ti).max(td);
+                if best_prev.is_finite() {
                     let mut lo = usize::MAX;
                     let mut hi = 0usize;
-                    if (do_p - best_del).abs() <= eps {
-                        lo = lo.min(cmin_m[j - 1]);
-                        hi = hi.max(cmax_m[j - 1]);
+                    if (tm - best_prev).abs() <= eps {
+                        lo = lo.min(min_m[j - 1]);
+                        hi = hi.max(max_m[j - 1]);
                     }
-                    if (de_p - best_del).abs() <= eps {
-                        lo = lo.min(cmin_d[j - 1]);
-                        hi = hi.max(cmax_d[j - 1]);
+                    if (ti - best_prev).abs() <= eps {
+                        lo = lo.min(min_i[j - 1]);
+                        hi = hi.max(max_i[j - 1]);
                     }
-                    cur_d[j] = best_del;
-                    cmin_d[j] = lo;
-                    cmax_d[j] = hi;
+                    if (td - best_prev).abs() <= eps {
+                        lo = lo.min(min_d[j - 1]);
+                        hi = hi.max(max_d[j - 1]);
+                    }
+                    let emit = if base == haplotype[j - 1] {
+                        em_hit
+                    } else {
+                        em_mis
+                    };
+                    cur_m[j] = emit + best_prev;
+                    cmin_m[j] = lo;
+                    cmax_m[j] = hi;
+                }
+
+                if i + 1 < n && j >= 2 {
+                    let do_p = cur_m[j - 1] + open;
+                    let de_p = cur_d[j - 1] + extend;
+                    let best_del = do_p.max(de_p);
+                    if best_del.is_finite() {
+                        let mut lo = usize::MAX;
+                        let mut hi = 0usize;
+                        if (do_p - best_del).abs() <= eps {
+                            lo = lo.min(cmin_m[j - 1]);
+                            hi = hi.max(cmax_m[j - 1]);
+                        }
+                        if (de_p - best_del).abs() <= eps {
+                            lo = lo.min(cmin_d[j - 1]);
+                            hi = hi.max(cmax_d[j - 1]);
+                        }
+                        cur_d[j] = best_del;
+                        cmin_d[j] = lo;
+                        cmax_d[j] = hi;
+                    }
                 }
             }
+            vm = cur_m;
+            vi = cur_i;
+            vd = cur_d;
+            min_m = cmin_m;
+            max_m = cmax_m;
+            min_i = cmin_i;
+            max_i = cmax_i;
+            min_d = cmin_d;
+            max_d = cmax_d;
         }
-        vm = cur_m;
-        vi = cur_i;
-        vd = cur_d;
-        min_m = cmin_m;
-        max_m = cmax_m;
-        min_i = cmin_i;
-        max_i = cmax_i;
-        min_d = cmin_d;
-        max_d = cmax_d;
+
+        let best = vm[1..=m].iter().copied().fold(neg, f64::max);
+        if !best.is_finite() {
+            return (neg, Vec::new());
+        }
+        let threshold = 100.0_f64.ln();
+        let fit = best - (n as f64) * random;
+        if fit < threshold {
+            return (neg, Vec::new());
+        }
+        let window_cut = best - 40.0;
+        let mut spans = Vec::new();
+        for j in 1..=m {
+            let sc = vm[j];
+            if sc >= window_cut && (sc - (n as f64) * random) >= threshold {
+                spans.push((sc, min_m[j], max_m[j], j));
+            }
+        }
+        (best, spans)
     }
 
-    let best = vm[1..=m].iter().copied().fold(neg, f64::max);
-    if !best.is_finite() {
-        return (neg, Vec::new());
-    }
-    let threshold = 100.0_f64.ln();
-    let fit = best - (n as f64) * random;
-    if fit < threshold {
-        return (neg, Vec::new());
-    }
-    let window_cut = best - 40.0;
-    let mut spans = Vec::new();
-    for j in 1..=m {
-        let sc = vm[j];
-        if sc >= window_cut && (sc - (n as f64) * random) >= threshold {
-            spans.push((sc, min_m[j], max_m[j], j));
+    pub(crate) fn free_end_viterbi_fr_pair_score(
+        q_fwd: &[u8],
+        qual_fwd: &[u8],
+        q_rev: &[u8],
+        qual_rev: &[u8],
+        haplotype: &[u8],
+    ) -> f64 {
+        let m = haplotype.len();
+        let neg = f64::NEG_INFINITY;
+        let (_, f_spans) = free_end_viterbi_spans_bounded(q_fwd, qual_fwd, haplotype, 0, m);
+        if f_spans.is_empty() {
+            return neg;
         }
-    }
-    (best, spans)
-}
-
-pub(crate) fn free_end_viterbi_fr_pair_score(
-    q_fwd: &[u8],
-    qual_fwd: &[u8],
-    q_rev: &[u8],
-    qual_rev: &[u8],
-    haplotype: &[u8],
-) -> f64 {
-    let m = haplotype.len();
-    let neg = f64::NEG_INFINITY;
-    let (_, f_spans) = free_end_viterbi_spans_bounded(q_fwd, qual_fwd, haplotype, 0, m);
-    if f_spans.is_empty() {
-        return neg;
-    }
-    let (_, r_spans) = free_end_viterbi_spans_bounded(q_rev, qual_rev, haplotype, 0, m);
-    if r_spans.is_empty() {
-        return neg;
-    }
-    let mut best_pair = neg;
-    let mut crossed_candidates: Vec<(f64, usize, usize)> = Vec::new();
-    for &(sf, f0_min, _, f1) in &f_spans {
-        for &(sr, _, r0_max, r1) in &r_spans {
-            if f1 <= r1 {
-                if f0_min <= r0_max {
-                    if sf + sr > best_pair {
-                        best_pair = sf + sr;
-                    }
-                } else if sf + sr > best_pair {
-                    crossed_candidates.push((sf + sr, r0_max, f0_min));
-                }
-            }
+        let (_, r_spans) = free_end_viterbi_spans_bounded(q_rev, qual_rev, haplotype, 0, m);
+        if r_spans.is_empty() {
+            return neg;
         }
-    }
-    if !crossed_candidates.is_empty() {
-        crossed_candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
-        let mut tried_splits: Vec<usize> = Vec::new();
-        for (upper_sc, r0_max, f0_min) in crossed_candidates {
-            if upper_sc <= best_pair || tried_splits.len() >= 6 {
-                break;
-            }
-            let mid = r0_max + (f0_min - r0_max) / 2;
-            for split in [r0_max, mid, f0_min] {
-                if tried_splits.len() >= 6 || tried_splits.contains(&split) {
-                    continue;
-                }
-                tried_splits.push(split);
-                let f_sub = if split == f0_min {
-                    f_spans.clone()
-                } else {
-                    free_end_viterbi_spans_bounded(q_fwd, qual_fwd, haplotype, 0, split).1
-                };
-                if f_sub.is_empty() {
-                    continue;
-                }
-                let r_sub = if split == r0_max {
-                    r_spans.clone()
-                } else {
-                    free_end_viterbi_spans_bounded(q_rev, qual_rev, haplotype, split, m).1
-                };
-                for &(sf, f0_s, _, f1) in &f_sub {
-                    for &(sr, _, r0_s, r1) in &r_sub {
-                        if f1 <= r1 && f0_s <= r0_s && sf + sr > best_pair {
+        let mut best_pair = neg;
+        let mut crossed_candidates: Vec<(f64, usize, usize)> = Vec::new();
+        for &(sf, f0_min, _, f1) in &f_spans {
+            for &(sr, _, r0_max, r1) in &r_spans {
+                if f1 <= r1 {
+                    if f0_min <= r0_max {
+                        if sf + sr > best_pair {
                             best_pair = sf + sr;
+                        }
+                    } else if sf + sr > best_pair {
+                        crossed_candidates.push((sf + sr, r0_max, f0_min));
+                    }
+                }
+            }
+        }
+        if !crossed_candidates.is_empty() {
+            crossed_candidates.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let mut tried_splits: Vec<usize> = Vec::new();
+            for (upper_sc, r0_max, f0_min) in crossed_candidates {
+                if upper_sc <= best_pair || tried_splits.len() >= 6 {
+                    break;
+                }
+                let mid = r0_max + (f0_min - r0_max) / 2;
+                for split in [r0_max, mid, f0_min] {
+                    if tried_splits.len() >= 6 || tried_splits.contains(&split) {
+                        continue;
+                    }
+                    tried_splits.push(split);
+                    let f_sub = if split == f0_min {
+                        f_spans.clone()
+                    } else {
+                        free_end_viterbi_spans_bounded(q_fwd, qual_fwd, haplotype, 0, split).1
+                    };
+                    if f_sub.is_empty() {
+                        continue;
+                    }
+                    let r_sub = if split == r0_max {
+                        r_spans.clone()
+                    } else {
+                        free_end_viterbi_spans_bounded(q_rev, qual_rev, haplotype, split, m).1
+                    };
+                    for &(sf, f0_s, _, f1) in &f_sub {
+                        for &(sr, _, r0_s, r1) in &r_sub {
+                            if f1 <= r1 && f0_s <= r0_s && sf + sr > best_pair {
+                                best_pair = sf + sr;
+                            }
                         }
                     }
                 }
             }
         }
+        best_pair
     }
-    best_pair
-}
-
-
 
     fn textbook_semiglobal_edit_distance(pattern: &[u8], text: &[u8]) -> usize {
         let m = pattern.len();
@@ -2483,8 +2544,7 @@ pub(crate) fn free_end_viterbi_fr_pair_score(
             assert_eq!(sp_fast, sp_ref, "spans vector trial {trial}");
 
             let pair_ref = free_end_viterbi_fr_pair_score(&qf, &qf_qual, &qr, &qr_qual, &hap);
-            let pair_fast =
-                free_end_viterbi_fr_pair_score_fast(&qf, &qf_qual, &qr, &qr_qual, &hap);
+            let pair_fast = free_end_viterbi_fr_pair_score_fast(&qf, &qf_qual, &qr, &qr_qual, &hap);
             assert_eq!(
                 pair_fast.to_bits(),
                 pair_ref.to_bits(),
@@ -2603,14 +2663,34 @@ pub(crate) fn free_end_viterbi_fr_pair_score(
         r_with_g[10] = b'G';
         let quals = vec![37_u8; right.len()];
 
-        let (vc_ref, _) =
-            free_end_viterbi_spans_bounded_fast(&r_with_c, &quals, &target_ref, 0, target_ref.len());
-        let (vc_alt, _) =
-            free_end_viterbi_spans_bounded_fast(&r_with_c, &quals, &target_alt, 0, target_alt.len());
-        let (vg_ref, _) =
-            free_end_viterbi_spans_bounded_fast(&r_with_g, &quals, &target_ref, 0, target_ref.len());
-        let (vg_alt, _) =
-            free_end_viterbi_spans_bounded_fast(&r_with_g, &quals, &target_alt, 0, target_alt.len());
+        let (vc_ref, _) = free_end_viterbi_spans_bounded_fast(
+            &r_with_c,
+            &quals,
+            &target_ref,
+            0,
+            target_ref.len(),
+        );
+        let (vc_alt, _) = free_end_viterbi_spans_bounded_fast(
+            &r_with_c,
+            &quals,
+            &target_alt,
+            0,
+            target_alt.len(),
+        );
+        let (vg_ref, _) = free_end_viterbi_spans_bounded_fast(
+            &r_with_g,
+            &quals,
+            &target_ref,
+            0,
+            target_ref.len(),
+        );
+        let (vg_alt, _) = free_end_viterbi_spans_bounded_fast(
+            &r_with_g,
+            &quals,
+            &target_alt,
+            0,
+            target_alt.len(),
+        );
         // 1. Viterbi optimal-path score is 0-ULP bit-identical for C vs G on both Target_REF and Target_ALT,
         //    and gives exact 0.0 focal log-odds for both alleles:
         assert_eq!(vc_ref.to_bits(), vg_ref.to_bits());

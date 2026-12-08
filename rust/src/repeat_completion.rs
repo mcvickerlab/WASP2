@@ -8,7 +8,7 @@
 //!    each independently possesses at least one mate `R_a` containing `m_disj >= g_req >= 3`
 //!    pairwise-disjoint `16-bp` exact `ACGT` blocks with genome-wide (`+/-` strand + `1..=5`
 //!    `'N'`/IUPAC-compatible) multiplicity `<= 64`, where `g_req` satisfies:
-//!      `viterbi_mate_upper_bound(qual_a, g_req) + viterbi_mate_upper_bound(qual_b, 0) < s_req - ln(100) - 1e-6`.
+//!    `viterbi_mate_upper_bound(qual_a, g_req) + viterbi_mate_upper_bound(qual_b, 0) < s_req - ln(100) - 1e-6`.
 //! 2. **Non-`ACGT` / `'N'`-Flank Exactness**: Any `16-bp` reference window with `>= 6` `'N'`s
 //!    incurs `>= 6 * (ln(0.36904) - ln(0.25)) = 2.3367 > 2.302585` nats even at `Q = 2`, whereas
 //!    all `16-bp` reference windows with `1..=5` `'N'`/IUPAC bases are expanded exactly across
@@ -133,7 +133,11 @@ fn bloom_bit_index(canon_kmer: u32) -> (usize, u64) {
 }
 
 #[inline]
-fn required_disjoint_blocks(qual_anchor: &[u8], qual_partner: &[u8], s_target_min: f64) -> Option<usize> {
+fn required_disjoint_blocks(
+    qual_anchor: &[u8],
+    qual_partner: &[u8],
+    s_target_min: f64,
+) -> Option<usize> {
     if qual_anchor.len() < BLOCK_LEN * MIN_DISJOINT_BLOCKS || !s_target_min.is_finite() {
         return None;
     }
@@ -172,7 +176,8 @@ fn required_dual_mate_blocks(
     for g in MIN_DUAL_BLOCKS..=MAX_DISJOINT_BLOCKS_SEARCH {
         let gf = g.min(max_gf);
         let gr = g.min(max_gr);
-        let ub_pair = viterbi_mate_upper_bound(qual_fwd, gf) + viterbi_mate_upper_bound(qual_rev, gr);
+        let ub_pair =
+            viterbi_mate_upper_bound(qual_fwd, gf) + viterbi_mate_upper_bound(qual_rev, gr);
         if ub_pair < strict_cutoff {
             return Some((gf, gr));
         }
@@ -470,11 +475,7 @@ fn build_required_queries_for_request(
     Ok(checks)
 }
 
-fn expand_ambig_window_canon_16mers(
-    w16: &[u8],
-    bloom: &[u64],
-    out_set: &mut SmallVec<[u32; 64]>,
-) {
+fn expand_ambig_window_canon_16mers(w16: &[u8], bloom: &[u64], out_set: &mut SmallVec<[u32; 64]>) {
     out_set.clear();
     let mut masks = [0_u8; BLOCK_LEN];
     let mut n_ambig = 0usize;
@@ -572,7 +573,10 @@ struct PackedRefIndex {
 static PACKED_REF_MEM_CACHE: OnceLock<Mutex<Option<(RefIdentity, Arc<PackedRefIndex>)>>> =
     OnceLock::new();
 
-fn compute_ref_identity(fa: &SafeIndexedFasta, contigs: &[(String, usize)]) -> io::Result<RefIdentity> {
+fn compute_ref_identity(
+    fa: &SafeIndexedFasta,
+    contigs: &[(String, usize)],
+) -> io::Result<RefIdentity> {
     let (dev, ino, size, mtime_ns) = fa.file_identity()?;
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let fnv_mix = |acc: &mut u64, bytes: &[u8]| {
@@ -639,8 +643,8 @@ fn build_packed_ref_index(
     ident: RefIdentity,
     pool: &rayon::ThreadPool,
 ) -> io::Result<PackedRefIndex> {
-    let per_contig: io::Result<Vec<(Vec<AcgtRun>, Vec<(u32, u32, [u8; BLOCK_LEN])>)>> =
-        pool.install(|| {
+    let per_contig: io::Result<Vec<(Vec<AcgtRun>, Vec<(u32, u32, [u8; BLOCK_LEN])>)>> = pool
+        .install(|| {
             contigs
                 .par_iter()
                 .enumerate()
@@ -768,11 +772,7 @@ fn write_packed_sidecar_atomic(idx: &PackedRefIndex, sidecar_path: &Path) -> io:
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let tmp_path = parent.join(format!(
-        ".tmp_w2v7_{}_{}.bin",
-        std::process::id(),
-        nanos
-    ));
+    let tmp_path = parent.join(format!(".tmp_w2v7_{}_{}.bin", std::process::id(), nanos));
 
     let write_res = (|| -> io::Result<()> {
         let f = File::create(&tmp_path)?;
@@ -882,18 +882,27 @@ fn read_packed_sidecar(
 
     let n_contigs = read_u32(&mut r)? as usize;
     if n_contigs != expected_contigs.len() {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "contig count mismatch"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "contig count mismatch",
+        ));
     }
     for (exp_name, exp_len) in expected_contigs {
         let nlen = read_u32(&mut r)? as usize;
         if nlen != exp_name.len() {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "contig name len mismatch"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "contig name len mismatch",
+            ));
         }
         let mut nb = vec![0_u8; nlen];
         r.read_exact(&mut nb)?;
         let clen = read_u64(&mut r)? as usize;
         if nb != exp_name.as_bytes() || clen != *exp_len {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "contig metadata mismatch"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "contig metadata mismatch",
+            ));
         }
     }
 
@@ -907,7 +916,10 @@ fn read_packed_sidecar(
         let len_bp = read_u32(&mut r)?;
         let n_words = read_u32(&mut r)? as usize;
         if n_words != (len_bp as usize).div_ceil(32) || (c_idx as usize) >= n_contigs {
-            return Err(io::Error::new(io::ErrorKind::InvalidData, "corrupt run header"));
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "corrupt run header",
+            ));
         }
         total_words = total_words.wrapping_add(n_words as u64);
         let mut words = vec![0_u64; n_words];
@@ -947,11 +959,17 @@ fn read_packed_sidecar(
         ^ ((acgt_runs.len() as u64) << 32)
         ^ (ambig_windows.len() as u64);
     if trailer != expected_trailer {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "trailer checksum mismatch"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "trailer checksum mismatch",
+        ));
     }
     let mut eof_probe = [0_u8; 1];
     if r.read(&mut eof_probe)? != 0 {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "trailing garbage after trailer"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "trailing garbage after trailer",
+        ));
     }
 
     Ok(PackedRefIndex {
@@ -1072,7 +1090,9 @@ fn certify_repeat_incomplete_batch_inner(
     let req_checks: Vec<Result<Vec<RequiredQueryCheck>, &'static str>> = pool.install(|| {
         requests
             .par_iter()
-            .map(|(cl, fr, ctor)| build_required_queries_for_request(cl, fr, *ctor, insert_qual, cfg))
+            .map(|(cl, fr, ctor)| {
+                build_required_queries_for_request(cl, fr, *ctor, insert_qual, cfg)
+            })
             .collect()
     });
 
@@ -1087,7 +1107,8 @@ fn certify_repeat_incomplete_batch_inner(
         };
         for chk in checks {
             uniq_queries_set.insert((chk.q_fwd.clone(), chk.rv_rev.clone()));
-            if (chk.g_req_fwd.is_some() || chk.g_req_dual.is_some()) && chk.q_fwd.len() >= BLOCK_LEN {
+            if (chk.g_req_fwd.is_some() || chk.g_req_dual.is_some()) && chk.q_fwd.len() >= BLOCK_LEN
+            {
                 for w in chk.q_fwd.windows(BLOCK_LEN) {
                     if let Some(canon) = encode_canonical_16mer(w) {
                         let next_id = kmer_to_id.len() as u32;
@@ -1099,7 +1120,9 @@ fn certify_repeat_incomplete_batch_inner(
                     }
                 }
             }
-            if (chk.g_req_rev.is_some() || chk.g_req_dual.is_some()) && chk.rv_rev.len() >= BLOCK_LEN {
+            if (chk.g_req_rev.is_some() || chk.g_req_dual.is_some())
+                && chk.rv_rev.len() >= BLOCK_LEN
+            {
                 for w in chk.rv_rev.windows(BLOCK_LEN) {
                     if let Some(canon) = encode_canonical_16mer(w) {
                         let next_id = kmer_to_id.len() as u32;
@@ -1120,7 +1143,13 @@ fn certify_repeat_incomplete_batch_inner(
     let mut contigs: Vec<(String, usize)> = fa
         .contig_lengths()
         .iter()
-        .filter_map(|(k, &v)| if v >= BLOCK_LEN as i64 { Some((k.clone(), v as usize)) } else { None })
+        .filter_map(|(k, &v)| {
+            if v >= BLOCK_LEN as i64 {
+                Some((k.clone(), v as usize))
+            } else {
+                None
+            }
+        })
         .collect();
     contigs.sort_by(|a, b| a.0.cmp(&b.0));
 
@@ -1131,132 +1160,135 @@ fn certify_repeat_incomplete_batch_inner(
     // enabled/cached, or direct `SafeIndexedFasta` scan when `WASP2_V7A_CACHE_DIR=0` or small FASTA):
     if n_kmers > 0 && !contigs.is_empty() {
         let t_scan = Instant::now();
-        let per_task_hits: Vec<Vec<(u32, u32, u32)>> =
-            if let Some(packed) =
-                get_or_build_packed_ref_index(fa, &contigs, &pool, cache_dir_override)?
-            {
-                let mut run_tasks: Vec<(usize, usize, usize)> = Vec::new();
-                for (r_idx, run) in packed.acgt_runs.iter().enumerate() {
-                    let max_start_excl = (run.len_bp as usize) - BLOCK_LEN + 1;
-                    let mut t_lo = 0usize;
-                    while t_lo < max_start_excl {
-                        let t_hi = (t_lo + FASTA_SCAN_CHUNK_BP).min(max_start_excl);
-                        run_tasks.push((r_idx, t_lo, t_hi));
-                        t_lo = t_hi;
+        let per_task_hits: Vec<Vec<(u32, u32, u32)>> = if let Some(packed) =
+            get_or_build_packed_ref_index(fa, &contigs, pool, cache_dir_override)?
+        {
+            let mut run_tasks: Vec<(usize, usize, usize)> = Vec::new();
+            for (r_idx, run) in packed.acgt_runs.iter().enumerate() {
+                let max_start_excl = (run.len_bp as usize) - BLOCK_LEN + 1;
+                let mut t_lo = 0usize;
+                while t_lo < max_start_excl {
+                    let t_hi = (t_lo + FASTA_SCAN_CHUNK_BP).min(max_start_excl);
+                    run_tasks.push((r_idx, t_lo, t_hi));
+                    t_lo = t_hi;
+                }
+            }
+            let mut chunks: Vec<Vec<(u32, u32, u32)>> = pool.install(|| {
+                run_tasks
+                    .par_iter()
+                    .map(|&(r_idx, t_lo, t_hi)| {
+                        let run = &packed.acgt_runs[r_idx];
+                        let end_base_excl = t_hi + BLOCK_LEN - 1;
+                        let mut local_hits: Vec<(u32, u32, u32)> = Vec::new();
+                        let mut fwd = 0_u32;
+                        let mut rc = 0_u32;
+                        let mut seen = 0usize;
+                        for rel_b in t_lo..end_base_excl {
+                            let code = ((run.words[rel_b >> 5] >> ((rel_b & 31) << 1)) & 3) as u32;
+                            fwd = (fwd << 2) | code;
+                            rc = (rc >> 2) | ((3 - code) << 30);
+                            seen += 1;
+                            if seen >= BLOCK_LEN {
+                                let canon = fwd.min(rc);
+                                let (wi, bit) = bloom_bit_index(canon);
+                                if (bloom[wi] & bit) != 0 {
+                                    if let Some(&kid) = kmer_to_id.get(&canon) {
+                                        let p0 = run.start0 + (rel_b + 1 - BLOCK_LEN) as u32;
+                                        local_hits.push((kid, run.c_idx, p0));
+                                    }
+                                }
+                            }
+                        }
+                        local_hits
+                    })
+                    .collect()
+            });
+            if !packed.ambig_windows.is_empty() {
+                let mut ambig_hits: Vec<(u32, u32, u32)> = Vec::new();
+                let mut ambig_scratch: SmallVec<[u32; 64]> = SmallVec::new();
+                for &(c_idx, p0, ref raw16) in &packed.ambig_windows {
+                    expand_ambig_window_canon_16mers(raw16, &bloom, &mut ambig_scratch);
+                    for &canon in &ambig_scratch {
+                        if let Some(&kid) = kmer_to_id.get(&canon) {
+                            ambig_hits.push((kid, c_idx, p0));
+                        }
                     }
                 }
-                let mut chunks: Vec<Vec<(u32, u32, u32)>> = pool.install(|| {
-                    run_tasks
-                        .par_iter()
-                        .map(|&(r_idx, t_lo, t_hi)| {
-                            let run = &packed.acgt_runs[r_idx];
-                            let end_base_excl = t_hi + BLOCK_LEN - 1;
-                            let mut local_hits: Vec<(u32, u32, u32)> = Vec::new();
-                            let mut fwd = 0_u32;
-                            let mut rc = 0_u32;
-                            let mut seen = 0usize;
-                            for rel_b in t_lo..end_base_excl {
-                                let code = ((run.words[rel_b >> 5] >> ((rel_b & 31) << 1)) & 3) as u32;
+                if !ambig_hits.is_empty() {
+                    chunks.push(ambig_hits);
+                }
+            }
+            chunks
+        } else {
+            let mut tasks: Vec<(u32, usize, usize)> = Vec::new();
+            for (c_idx, (_c_name, c_len)) in contigs.iter().enumerate() {
+                let max_start_excl = c_len - BLOCK_LEN + 1;
+                let mut s_lo = 0usize;
+                while s_lo < max_start_excl {
+                    let s_hi = (s_lo + FASTA_SCAN_CHUNK_BP).min(max_start_excl);
+                    tasks.push((c_idx as u32, s_lo, s_hi));
+                    s_lo = s_hi;
+                }
+            }
+
+            let raw_chunks: io::Result<Vec<Vec<(u32, u32, u32)>>> = pool.install(|| {
+                tasks
+                    .par_iter()
+                    .map(|&(c_idx, s_lo, s_hi)| -> io::Result<Vec<(u32, u32, u32)>> {
+                        let (ref c_name, c_len) = contigs[c_idx as usize];
+                        let fetch_hi = (s_hi + BLOCK_LEN - 1).min(c_len);
+                        let buf = fa.fetch_upper(c_name, s_lo, fetch_hi)?;
+                        let n_starts = s_hi - s_lo;
+                        let mut local_hits: Vec<(u32, u32, u32)> = Vec::new();
+                        let mut ambig_scratch: SmallVec<[u32; 64]> = SmallVec::new();
+
+                        let mut fwd = 0_u32;
+                        let mut rc = 0_u32;
+                        let mut acgt_run = 0usize;
+
+                        for (idx, &b) in buf.iter().enumerate() {
+                            if let Some(code) = base_to_2bit(b) {
                                 fwd = (fwd << 2) | code;
                                 rc = (rc >> 2) | ((3 - code) << 30);
-                                seen += 1;
-                                if seen >= BLOCK_LEN {
+                                acgt_run += 1;
+                            } else {
+                                acgt_run = 0;
+                            }
+                            if idx + 1 >= BLOCK_LEN {
+                                let start_idx = idx + 1 - BLOCK_LEN;
+                                if start_idx >= n_starts {
+                                    break;
+                                }
+                                let p0 = (s_lo + start_idx) as u32;
+                                if acgt_run >= BLOCK_LEN {
                                     let canon = fwd.min(rc);
                                     let (wi, bit) = bloom_bit_index(canon);
                                     if (bloom[wi] & bit) != 0 {
                                         if let Some(&kid) = kmer_to_id.get(&canon) {
-                                            let p0 = run.start0 + (rel_b + 1 - BLOCK_LEN) as u32;
-                                            local_hits.push((kid, run.c_idx, p0));
+                                            local_hits.push((kid, c_idx, p0));
+                                        }
+                                    }
+                                } else {
+                                    let w16 = &buf[start_idx..start_idx + BLOCK_LEN];
+                                    expand_ambig_window_canon_16mers(
+                                        w16,
+                                        &bloom,
+                                        &mut ambig_scratch,
+                                    );
+                                    for &canon in &ambig_scratch {
+                                        if let Some(&kid) = kmer_to_id.get(&canon) {
+                                            local_hits.push((kid, c_idx, p0));
                                         }
                                     }
                                 }
-                            }
-                            local_hits
-                        })
-                        .collect()
-                });
-                if !packed.ambig_windows.is_empty() {
-                    let mut ambig_hits: Vec<(u32, u32, u32)> = Vec::new();
-                    let mut ambig_scratch: SmallVec<[u32; 64]> = SmallVec::new();
-                    for &(c_idx, p0, ref raw16) in &packed.ambig_windows {
-                        expand_ambig_window_canon_16mers(raw16, &bloom, &mut ambig_scratch);
-                        for &canon in &ambig_scratch {
-                            if let Some(&kid) = kmer_to_id.get(&canon) {
-                                ambig_hits.push((kid, c_idx, p0));
                             }
                         }
-                    }
-                    if !ambig_hits.is_empty() {
-                        chunks.push(ambig_hits);
-                    }
-                }
-                chunks
-            } else {
-                let mut tasks: Vec<(u32, usize, usize)> = Vec::new();
-                for (c_idx, (_c_name, c_len)) in contigs.iter().enumerate() {
-                    let max_start_excl = c_len - BLOCK_LEN + 1;
-                    let mut s_lo = 0usize;
-                    while s_lo < max_start_excl {
-                        let s_hi = (s_lo + FASTA_SCAN_CHUNK_BP).min(max_start_excl);
-                        tasks.push((c_idx as u32, s_lo, s_hi));
-                        s_lo = s_hi;
-                    }
-                }
-
-                let raw_chunks: io::Result<Vec<Vec<(u32, u32, u32)>>> = pool.install(|| {
-                    tasks
-                        .par_iter()
-                        .map(|&(c_idx, s_lo, s_hi)| -> io::Result<Vec<(u32, u32, u32)>> {
-                            let (ref c_name, c_len) = contigs[c_idx as usize];
-                            let fetch_hi = (s_hi + BLOCK_LEN - 1).min(c_len);
-                            let buf = fa.fetch_upper(c_name, s_lo, fetch_hi)?;
-                            let n_starts = s_hi - s_lo;
-                            let mut local_hits: Vec<(u32, u32, u32)> = Vec::new();
-                            let mut ambig_scratch: SmallVec<[u32; 64]> = SmallVec::new();
-
-                            let mut fwd = 0_u32;
-                            let mut rc = 0_u32;
-                            let mut acgt_run = 0usize;
-
-                            for (idx, &b) in buf.iter().enumerate() {
-                                if let Some(code) = base_to_2bit(b) {
-                                    fwd = (fwd << 2) | code;
-                                    rc = (rc >> 2) | ((3 - code) << 30);
-                                    acgt_run += 1;
-                                } else {
-                                    acgt_run = 0;
-                                }
-                                if idx + 1 >= BLOCK_LEN {
-                                    let start_idx = idx + 1 - BLOCK_LEN;
-                                    if start_idx >= n_starts {
-                                        break;
-                                    }
-                                    let p0 = (s_lo + start_idx) as u32;
-                                    if acgt_run >= BLOCK_LEN {
-                                        let canon = fwd.min(rc);
-                                        let (wi, bit) = bloom_bit_index(canon);
-                                        if (bloom[wi] & bit) != 0 {
-                                            if let Some(&kid) = kmer_to_id.get(&canon) {
-                                                local_hits.push((kid, c_idx, p0));
-                                            }
-                                        }
-                                    } else {
-                                        let w16 = &buf[start_idx..start_idx + BLOCK_LEN];
-                                        expand_ambig_window_canon_16mers(w16, &bloom, &mut ambig_scratch);
-                                        for &canon in &ambig_scratch {
-                                            if let Some(&kid) = kmer_to_id.get(&canon) {
-                                                local_hits.push((kid, c_idx, p0));
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            Ok(local_hits)
-                        })
-                        .collect()
-                });
-                raw_chunks?
-            };
+                        Ok(local_hits)
+                    })
+                    .collect()
+            });
+            raw_chunks?
+        };
 
         for chunk_vec in per_task_hits {
             for (kid, c_idx, p0) in chunk_vec {
@@ -1315,7 +1347,7 @@ fn certify_repeat_incomplete_batch_inner(
 
     // Step 4: Finalize per-request certificates & extract merged off-window decoy slices:
     let mut results = Vec::with_capacity(requests.len());
-    for ((cl, _fr, _ctor), chk_res) in requests.iter().zip(req_checks.into_iter()) {
+    for ((cl, _fr, _ctor), chk_res) in requests.iter().zip(req_checks) {
         let checks = match chk_res {
             Ok(v) => v,
             Err("split_guard") => {
@@ -1346,9 +1378,9 @@ fn certify_repeat_incomplete_batch_inner(
             let cand_f = chk
                 .g_req_fwd
                 .and_then(|g| certify_mate(&chk.q_fwd, g).map(|(nh, h)| (nh, h, chk.q_fwd.len())));
-            let cand_r = chk
-                .g_req_rev
-                .and_then(|g| certify_mate(&chk.rv_rev, g).map(|(nh, h)| (nh, h, chk.rv_rev.len())));
+            let cand_r = chk.g_req_rev.and_then(|g| {
+                certify_mate(&chk.rv_rev, g).map(|(nh, h)| (nh, h, chk.rv_rev.len()))
+            });
             let chosen: Option<(Vec<Vec<(usize, u32, u32)>>, usize)> = match (cand_f, cand_r) {
                 (Some(f), Some(r)) => {
                     if f.0 <= r.0 {
@@ -1384,7 +1416,7 @@ fn certify_repeat_incomplete_batch_inner(
                         .or_default()
                         .push((blk_ord, p0_u32 as usize));
                 }
-                for (_c_idx_m, bpts) in &mate_hits_by_contig {
+                for bpts in mate_hits_by_contig.values() {
                     if bpts.len() < 2 {
                         continue;
                     }
@@ -1397,12 +1429,10 @@ fn certify_repeat_incomplete_batch_inner(
                             }
                             let dist = pu.abs_diff(pv);
                             if dist > 250 && dist <= MAX_CIS_RETROCOPY_SPAN_BP {
-                                let pu_has_bv = bpts
-                                    .iter()
-                                    .any(|&(b, p)| b == bv && p.abs_diff(pu) <= 250);
-                                let pv_has_bu = bpts
-                                    .iter()
-                                    .any(|&(b, p)| b == bu && p.abs_diff(pv) <= 250);
+                                let pu_has_bv =
+                                    bpts.iter().any(|&(b, p)| b == bv && p.abs_diff(pu) <= 250);
+                                let pv_has_bu =
+                                    bpts.iter().any(|&(b, p)| b == bu && p.abs_diff(pv) <= 250);
                                 if !pu_has_bv && !pv_has_bu {
                                     split_anchor_detected = true;
                                     break;
@@ -1466,21 +1496,30 @@ fn certify_repeat_incomplete_batch_inner(
                         let lo = p0.saturating_sub(pad);
                         let hi = (p0 + BLOCK_LEN + pad).min(f_guard_lo).min(c_len);
                         if hi > lo {
-                            raw_intervals_by_contig.entry(c_idx).or_default().push((lo, hi));
+                            raw_intervals_by_contig
+                                .entry(c_idx)
+                                .or_default()
+                                .push((lo, hi));
                         }
                     }
                     if p0 + BLOCK_LEN > f_guard_hi {
                         let lo = p0.saturating_sub(pad).max(f_guard_hi);
                         let hi = (p0 + BLOCK_LEN + pad).min(c_len);
                         if hi > lo {
-                            raw_intervals_by_contig.entry(c_idx).or_default().push((lo, hi));
+                            raw_intervals_by_contig
+                                .entry(c_idx)
+                                .or_default()
+                                .push((lo, hi));
                         }
                     }
                 } else {
                     let lo = p0.saturating_sub(pad);
                     let hi = (p0 + BLOCK_LEN + pad).min(c_len);
                     if hi > lo {
-                        raw_intervals_by_contig.entry(c_idx).or_default().push((lo, hi));
+                        raw_intervals_by_contig
+                            .entry(c_idx)
+                            .or_default()
+                            .push((lo, hi));
                     }
                 }
             }
@@ -1654,7 +1693,10 @@ pub fn certify_repeat_incomplete_batch_py(
         stats.rejected_dual_repeat_or_window_cap,
     )?;
     stats_d.set_item("total_extra_decoy_windows", stats.total_extra_decoy_windows)?;
-    stats_d.set_item("fasta_scan_wall_s", (stats.fasta_scan_wall_s * 1000.0).round() / 1000.0)?;
+    stats_d.set_item(
+        "fasta_scan_wall_s",
+        (stats.fasta_scan_wall_s * 1000.0).round() / 1000.0,
+    )?;
 
     Ok((py_res, stats_d.unbind()))
 }
@@ -1709,7 +1751,12 @@ mod tests {
                 off += hdr.len() as u64;
                 wf.write_all(seq).unwrap();
                 wf.write_all(b"\n").unwrap();
-                fai_s.push_str(&format!("{nm}\t{}\t{off}\t{}\t{}\n", seq.len(), seq.len(), seq.len() + 1));
+                fai_s.push_str(&format!(
+                    "{nm}\t{}\t{off}\t{}\t{}\n",
+                    seq.len(),
+                    seq.len(),
+                    seq.len() + 1
+                ));
                 off += (seq.len() + 1) as u64;
             }
             fs::write(&fai_path, fai_s).unwrap();
@@ -1724,7 +1771,10 @@ mod tests {
             full_reference: chr1_up[1400..2600].to_vec(),
             sites: vec![MultiVariantSite {
                 pos0: 2000,
-                alleles: vec![vec![chr1_up[2000]], vec![chr1_up[2000], b'G', b'T', b'A', b'C', b'G', b'T']],
+                alleles: vec![
+                    vec![chr1_up[2000]],
+                    vec![chr1_up[2000], b'G', b'T', b'A', b'C', b'G', b'T'],
+                ],
                 donor_gt: [0, 1],
                 phase_set: Some(1),
                 is_held_out_truth_marker: false,
@@ -1762,25 +1812,40 @@ mod tests {
             certify_repeat_incomplete_batch_inner(&fa, &reqs, 20, 2, &cfg_def, Some(None)).unwrap();
 
         // 2) Cold `PackedRefIndex` build + disk write + disk reload:
-        let built = build_packed_ref_index(&fa, &contigs, ident, &pool).unwrap();
+        let built = build_packed_ref_index(&fa, &contigs, ident, pool).unwrap();
         let sc_path = cache_dir.join("sidecar.bin");
         write_packed_sidecar_atomic(&built, &sc_path).unwrap();
         let reloaded = read_packed_sidecar(&sc_path, ident, &contigs).unwrap();
         assert_eq!(built.acgt_runs.len(), reloaded.acgt_runs.len());
         assert_eq!(built.ambig_windows, reloaded.ambig_windows);
 
-        let (res_packed_cold, st_packed_cold) =
-            certify_repeat_incomplete_batch_inner(&fa, &reqs, 20, 2, &cfg_def, Some(Some(&cache_dir)))
-                .unwrap();
-        let (res_packed_warm, st_packed_warm) =
-            certify_repeat_incomplete_batch_inner(&fa, &reqs, 20, 2, &cfg_def, Some(Some(&cache_dir)))
-                .unwrap();
+        let (res_packed_cold, st_packed_cold) = certify_repeat_incomplete_batch_inner(
+            &fa,
+            &reqs,
+            20,
+            2,
+            &cfg_def,
+            Some(Some(&cache_dir)),
+        )
+        .unwrap();
+        let (res_packed_warm, st_packed_warm) = certify_repeat_incomplete_batch_inner(
+            &fa,
+            &reqs,
+            20,
+            2,
+            &cfg_def,
+            Some(Some(&cache_dir)),
+        )
+        .unwrap();
 
         assert_eq!(res_direct, res_packed_cold);
         assert_eq!(res_direct, res_packed_warm);
         assert_eq!(st_direct.certified_count, st_packed_cold.certified_count);
         assert_eq!(st_direct.certified_count, st_packed_warm.certified_count);
-        assert_eq!(st_direct.total_extra_decoy_windows, st_packed_warm.total_extra_decoy_windows);
+        assert_eq!(
+            st_direct.total_extra_decoy_windows,
+            st_packed_warm.total_extra_decoy_windows
+        );
         assert!(res_packed_warm[0].0 && !res_packed_warm[0].1.is_empty());
     }
 }

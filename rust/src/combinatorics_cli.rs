@@ -20,7 +20,9 @@ use pyo3::types::{PyDict, PyList};
 use rayon::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
 
-use crate::active_dag::{build_active_dag_compressed_pairs, CompressedBackgroundPair, MultiVariantSite};
+use crate::active_dag::{
+    build_active_dag_compressed_pairs, CompressedBackgroundPair, MultiVariantSite,
+};
 use crate::combinatorics_types::EquivalenceEnvelope;
 use crate::fast_kernels::{
     align_mate_to_span_ops, free_end_viterbi_fr_pair_score_pruned,
@@ -403,11 +405,25 @@ fn max_ectopic_in_window_score_9c2_cached(
         true
     };
     if pass_fwd {
-        let (_, f_spans) =
-            free_end_viterbi_spans_localized_cached(fwd_b.query, fwd_b.qual, false, cand_hap, 0, m, cache);
+        let (_, f_spans) = free_end_viterbi_spans_localized_cached(
+            fwd_b.query,
+            fwd_b.qual,
+            false,
+            cand_hap,
+            0,
+            m,
+            cache,
+        );
         if !f_spans.is_empty() {
-            let (_, r_spans) =
-                free_end_viterbi_spans_localized_cached(rev_b.query, rev_b.qual, true, cand_hap, 0, m, cache);
+            let (_, r_spans) = free_end_viterbi_spans_localized_cached(
+                rev_b.query,
+                rev_b.qual,
+                true,
+                cand_hap,
+                0,
+                m,
+                cache,
+            );
             for &(sf, f0_min, f0_max, f1) in &f_spans {
                 for &(sr, _, r0_max, r1) in &r_spans {
                     if f0_min <= r0_max && f1 <= r1 && sf + sr > best_ect {
@@ -453,14 +469,29 @@ fn max_ectopic_in_window_score_9c2_cached(
         true
     };
     if pass_rev {
-        let (_, f_spans) =
-            free_end_viterbi_spans_localized_cached(fwd_b.query, fwd_b.qual, false, &rc_cand, 0, m, cache);
+        let (_, f_spans) = free_end_viterbi_spans_localized_cached(
+            fwd_b.query,
+            fwd_b.qual,
+            false,
+            &rc_cand,
+            0,
+            m,
+            cache,
+        );
         if !f_spans.is_empty() {
-            let (_, r_spans) =
-                free_end_viterbi_spans_localized_cached(rev_b.query, rev_b.qual, true, &rc_cand, 0, m, cache);
+            let (_, r_spans) = free_end_viterbi_spans_localized_cached(
+                rev_b.query,
+                rev_b.qual,
+                true,
+                &rc_cand,
+                0,
+                m,
+                cache,
+            );
             for &(sf, rc_f0_min, rc_f0_max, rc_f1) in &f_spans {
                 for &(sr, _, rc_r0_max, rc_r1) in &r_spans {
-                    if rc_f0_min <= rc_r0_max && rc_f1 <= rc_r1 && rc_r1 <= m && sf + sr > best_ect {
+                    if rc_f0_min <= rc_r0_max && rc_f1 <= rc_r1 && rc_r1 <= m && sf + sr > best_ect
+                    {
                         for rc_f0 in [rc_f0_min, rc_f0_max.min(rc_r0_max)] {
                             let sp = rc_r1.saturating_sub(rc_f0);
                             let p0 = m - rc_r1;
@@ -504,8 +535,10 @@ fn build_outer_flank_iupac_9c2(
                     && s.alleles[d0].len() == 1
                     && s.alleles[d1].len() == 1
                 {
-                    out[s.pos0 - lo0] =
-                        crate::fast_kernels::iupac_marker_union_byte(s.alleles[d0][0], s.alleles[d1][0]);
+                    out[s.pos0 - lo0] = crate::fast_kernels::iupac_marker_union_byte(
+                        s.alleles[d0][0],
+                        s.alleles[d1][0],
+                    );
                 }
             }
         }
@@ -534,8 +567,10 @@ fn best_fr_placement_cached(
     cache: &mut FragmentMateSliceCache,
 ) -> Option<(f64, usize, usize, usize, usize)> {
     let m = hap.len();
-    let (_, f_spans) = free_end_viterbi_spans_localized_cached(q_fwd, qual_fwd, false, hap, 0, m, cache);
-    let (_, r_spans) = free_end_viterbi_spans_localized_cached(q_rev, qual_rev, true, hap, 0, m, cache);
+    let (_, f_spans) =
+        free_end_viterbi_spans_localized_cached(q_fwd, qual_fwd, false, hap, 0, m, cache);
+    let (_, r_spans) =
+        free_end_viterbi_spans_localized_cached(q_rev, qual_rev, true, hap, 0, m, cache);
     let mut best: Option<(f64, usize, usize, usize, usize)> = None;
     for &(sf, f0_min, f0_max, f1) in &f_spans {
         if f0_min != f0_max {
@@ -855,25 +890,23 @@ pub(crate) fn construct_2a_twin5p_with_cfg(
         return None;
     }
     let env_pre = compute_general_envelope(src_hap, opp_hap);
-    let (_, f0, f1, r0, r1) = if cfg.enable_8d1_sym_frag
-        || cfg.enable_8d2_forward_quot
-        || cfg.enable_8d3_repeat_hmm
-    {
-        best_fr_placement_stage8(
-            q_fwd,
-            qual_fwd,
-            q_rev,
-            qual_rev,
-            src_hap,
-            env_pre.env_start,
-            env_pre.env_end_ref,
-            env_pre.env_end_alt,
-            MAX_READ_INDEL_TRANSPORT_BP,
-            cfg,
-        )?
-    } else {
-        best_fr_placement(q_fwd, qual_fwd, q_rev, qual_rev, src_hap)?
-    };
+    let (_, f0, f1, r0, r1) =
+        if cfg.enable_8d1_sym_frag || cfg.enable_8d2_forward_quot || cfg.enable_8d3_repeat_hmm {
+            best_fr_placement_stage8(
+                q_fwd,
+                qual_fwd,
+                q_rev,
+                qual_rev,
+                src_hap,
+                env_pre.env_start,
+                env_pre.env_end_ref,
+                env_pre.env_end_alt,
+                MAX_READ_INDEL_TRANSPORT_BP,
+                cfg,
+            )?
+        } else {
+            best_fr_placement(q_fwd, qual_fwd, q_rev, qual_rev, src_hap)?
+        };
     if f1 <= f0
         || r1 <= r0
         || f1 > src_hap.len()
@@ -1075,25 +1108,23 @@ pub(crate) fn construct_2b_shared_footprint_with_cfg(
         return None;
     }
     let env_pre = compute_general_envelope(src_hap, opp_hap);
-    let (_, f0, f1, r0, r1) = if cfg.enable_8d1_sym_frag
-        || cfg.enable_8d2_forward_quot
-        || cfg.enable_8d3_repeat_hmm
-    {
-        best_fr_placement_stage8(
-            q_fwd,
-            qual_fwd,
-            q_rev,
-            qual_rev,
-            src_hap,
-            env_pre.env_start,
-            env_pre.env_end_ref,
-            env_pre.env_end_alt,
-            MAX_READ_INDEL_TRANSPORT_BP,
-            cfg,
-        )?
-    } else {
-        best_fr_placement(q_fwd, qual_fwd, q_rev, qual_rev, src_hap)?
-    };
+    let (_, f0, f1, r0, r1) =
+        if cfg.enable_8d1_sym_frag || cfg.enable_8d2_forward_quot || cfg.enable_8d3_repeat_hmm {
+            best_fr_placement_stage8(
+                q_fwd,
+                qual_fwd,
+                q_rev,
+                qual_rev,
+                src_hap,
+                env_pre.env_start,
+                env_pre.env_end_ref,
+                env_pre.env_end_alt,
+                MAX_READ_INDEL_TRANSPORT_BP,
+                cfg,
+            )?
+        } else {
+            best_fr_placement(q_fwd, qual_fwd, q_rev, qual_rev, src_hap)?
+        };
     if f1 <= f0
         || r1 <= r0
         || f1 > src_hap.len()
@@ -1327,24 +1358,25 @@ pub(crate) fn infer_fragment_orientation_on_cluster(
         iupac_union_byte,
     );
 
-    let score_orient = |qf: &[u8], qfq: &[u8], qr: &[u8], qrq: &[u8], hap: &[u8]| -> Option<(f64, usize, usize)> {
-        let m = hap.len();
-        let (_, fs) = free_end_viterbi_spans_localized_fast(qf, qfq, hap, 0, m);
-        let (_, rs) = free_end_viterbi_spans_localized_fast(qr, qrq, hap, 0, m);
-        let mut best: Option<(f64, usize, usize)> = None;
-        for &(sf, f0, _, f1) in &fs {
-            for &(sr, _, r0, r1) in &rs {
-                if f1 <= r1
-                    && f0 <= r0
-                    && (MIN_PROPER_SPAN_BP..=MAX_PROPER_SPAN_BP).contains(&(r1 - f0))
-                    && best.is_none_or(|b| sf + sr > b.0)
-                {
-                    best = Some((sf + sr, f0, r1));
+    let score_orient =
+        |qf: &[u8], qfq: &[u8], qr: &[u8], qrq: &[u8], hap: &[u8]| -> Option<(f64, usize, usize)> {
+            let m = hap.len();
+            let (_, fs) = free_end_viterbi_spans_localized_fast(qf, qfq, hap, 0, m);
+            let (_, rs) = free_end_viterbi_spans_localized_fast(qr, qrq, hap, 0, m);
+            let mut best: Option<(f64, usize, usize)> = None;
+            for &(sf, f0, _, f1) in &fs {
+                for &(sr, _, r0, r1) in &rs {
+                    if f1 <= r1
+                        && f0 <= r0
+                        && (MIN_PROPER_SPAN_BP..=MAX_PROPER_SPAN_BP).contains(&(r1 - f0))
+                        && best.is_none_or(|b| sf + sr > b.0)
+                    {
+                        best = Some((sf + sr, f0, r1));
+                    }
                 }
             }
-        }
-        best
-    };
+            best
+        };
 
     let ub_orient = |qf: &[u8], qfq: &[u8], qr: &[u8], qrq: &[u8], hap: &[u8]| -> f64 {
         let ef = myers_semiglobal_min_edits(qf, hap);
@@ -2922,11 +2954,12 @@ pub fn evaluate_fragment_on_cluster_with_config(
         let obs_rev_bound = PrecomputedMateBound::new(q_rev, qual_rev);
         let mut best_obs_decoy = f64::NEG_INFINITY;
         if use_s8_scorer {
-            let slot_for_meta = eval_slot_opt.unwrap_or(if pair_scores[best_idx].1 >= pair_scores[best_idx].0 {
-                1
-            } else {
-                0
-            });
+            let slot_for_meta =
+                eval_slot_opt.unwrap_or(if pair_scores[best_idx].1 >= pair_scores[best_idx].0 {
+                    1
+                } else {
+                    0
+                });
             let (ev0_b, ev1_b, rep_b) = pair_s8_meta[best_idx];
             let win_ev = if slot_for_meta == 0 { ev0_b } else { ev1_b };
             if frag.decoy_windows_are_unidirectional {
@@ -3033,9 +3066,14 @@ pub fn evaluate_fragment_on_cluster_with_config(
                 } else {
                     (&p_b.seq_slot1[..], &p_b.seq_slot0[..])
                 };
-                if let Some((_, t_f0, _, _, t_r1)) =
-                    best_fr_placement_cached(q_fwd, qual_fwd, q_rev, qual_rev, src_h, &mut mate_slice_cache)
-                {
+                if let Some((_, t_f0, _, _, t_r1)) = best_fr_placement_cached(
+                    q_fwd,
+                    qual_fwd,
+                    q_rev,
+                    qual_rev,
+                    src_h,
+                    &mut mate_slice_cache,
+                ) {
                     let env_b = compute_general_envelope(src_h, opp_h);
                     let full_src =
                         stitch_full_window_9c2(&outer_prefix_9c2, src_h, &outer_suffix_9c2);
@@ -3248,9 +3286,14 @@ pub fn evaluate_fragment_on_cluster_with_config(
                             }
                         }
                         if cfg.enable_9c2_focal_distal_partition {
-                            if let Some((_, t_f0, _, _, t_r1)) =
-                                best_fr_placement_cached(&cf_f, &cf_fq, &cf_r, &cf_rq, opp_hap, &mut cf_slice_cache)
-                            {
+                            if let Some((_, t_f0, _, _, t_r1)) = best_fr_placement_cached(
+                                &cf_f,
+                                &cf_fq,
+                                &cf_r,
+                                &cf_rq,
+                                opp_hap,
+                                &mut cf_slice_cache,
+                            ) {
                                 let env_cf = compute_general_envelope(opp_hap, src_hap);
                                 let full_opp = stitch_full_window_9c2(
                                     &outer_prefix_9c2,
@@ -3352,7 +3395,12 @@ pub fn evaluate_fragment_on_cluster_with_config(
                             env_sf.env_end_ref,
                             cfg,
                         );
-                        (r_src.score, r_opp.score, r_src.best_w_shift, r_src.delta_focal)
+                        (
+                            r_src.score,
+                            r_opp.score,
+                            r_src.best_w_shift,
+                            r_src.delta_focal,
+                        )
                     } else if cfg.enable_9c2_focal_distal_partition {
                         let rs = score_focal_window_9c2_cached(
                             &red_f,
@@ -3562,9 +3610,14 @@ pub fn evaluate_fragment_on_cluster_with_config(
                                 src_hap,
                                 &outer_suffix_9c2,
                             );
-                            if let Some((_, t_f0, _, _, t_r1)) =
-                                best_fr_placement_cached(&cf_f, &cf_fq, &cf_r, &cf_rq, opp_hap, &mut cf_slice_cache)
-                            {
+                            if let Some((_, t_f0, _, _, t_r1)) = best_fr_placement_cached(
+                                &cf_f,
+                                &cf_fq,
+                                &cf_r,
+                                &cf_rq,
+                                opp_hap,
+                                &mut cf_slice_cache,
+                            ) {
                                 let ect_opp = max_ectopic_in_window_score_9c2_cached(
                                     &cf_fwd_b,
                                     &cf_rev_b,
@@ -3597,9 +3650,14 @@ pub fn evaluate_fragment_on_cluster_with_config(
                                     worst_dec_sc = worst_dec_sc.max(sd_cf_ect);
                                 }
                             }
-                            if let Some((_, r_f0, _, _, r_r1)) =
-                                best_fr_placement_cached(&red_f, &red_fq, &red_r, &red_rq, src_hap, &mut red_slice_cache)
-                            {
+                            if let Some((_, r_f0, _, _, r_r1)) = best_fr_placement_cached(
+                                &red_f,
+                                &red_fq,
+                                &red_r,
+                                &red_rq,
+                                src_hap,
+                                &mut red_slice_cache,
+                            ) {
                                 let ect_src = max_ectopic_in_window_score_9c2_cached(
                                     &red_fwd_b,
                                     &red_rev_b,
@@ -3677,7 +3735,12 @@ pub fn evaluate_fragment_on_cluster_with_config(
                 let c_s = if win_allele_idx == 0 { "REF" } else { "ALT" };
                 (true, all_1a_ok, c_s, "accepted")
             } else {
-                (false, false, "UNRESOLVED", "insufficient_focal_allele_margin")
+                (
+                    false,
+                    false,
+                    "UNRESOLVED",
+                    "insufficient_focal_allele_margin",
+                )
             };
 
         // Optional `--emit-haplotype-inferred` channel (`8E.1`, `<= ln 49` + mandatory direct tie-break + full decoy checks):
@@ -4185,12 +4248,7 @@ pub fn evaluate_combinatorics_remap_batch_py(
                                 insert_qual,
                                 &stage8_cfg,
                             );
-                            (
-                                f.qname.clone(),
-                                cl.cluster_id.clone(),
-                                cl.chrom.clone(),
-                                vs,
-                            )
+                            (f.qname.clone(), cl.cluster_id.clone(), cl.chrom.clone(), vs)
                         })
                         .collect()
                 }))
@@ -4222,15 +4280,9 @@ pub fn evaluate_combinatorics_remap_batch_py(
             vd.set_item("best_cf_decoy_score", v.best_cf_decoy_score)?;
             vd.set_item("distinct_queries", v.distinct_queries)?;
             vd.set_item("active_dag_paths", v.active_dag_paths)?;
-            vd.set_item(
-                "haplotype_inferred_accepted",
-                v.haplotype_inferred_accepted,
-            )?;
+            vd.set_item("haplotype_inferred_accepted", v.haplotype_inferred_accepted)?;
             vd.set_item("haplotype_inferred_call", v.haplotype_inferred_call)?;
-            vd.set_item(
-                "haplotype_inferred_log_odds",
-                v.haplotype_inferred_log_odds,
-            )?;
+            vd.set_item("haplotype_inferred_log_odds", v.haplotype_inferred_log_odds)?;
             v_list.append(vd)?;
         }
         row.set_item("verdicts", v_list)?;
@@ -4245,7 +4297,7 @@ mod tests {
 
     fn synth_acgt(len: usize, seed: u64) -> Vec<u8> {
         let mut x = seed ^ 0x9E37_79B9_7F4A_7C15;
-        let bases = [b'A', b'C', b'G', b'T'];
+        let bases = *b"ACGT";
         (0..len)
             .map(|_| {
                 x ^= x << 13;
@@ -4309,7 +4361,8 @@ mod tests {
                 r2_qual: vec![35; 100],
                 cycle_len: 100,
             };
-            let qs_twin = prepare_fragment_queries(&cluster, &prep, CliIndelConstructor::Twin5p, 20);
+            let qs_twin =
+                prepare_fragment_queries(&cluster, &prep, CliIndelConstructor::Twin5p, 20);
             assert_eq!(qs_twin.len(), 1);
 
             let eval_in = CliFragmentEvalInput {

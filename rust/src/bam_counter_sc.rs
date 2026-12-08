@@ -656,7 +656,8 @@ mod tests {
             read.set_pos(95);
             read.set_flags(0);
             read.push_aux(b"CB", Aux::String("AAACGAAC-1")).unwrap();
-            read.push_aux(b"WI", Aux::String("chr1:101:A:ATGCTAG")).unwrap();
+            read.push_aux(b"WI", Aux::String("chr1:101:A:ATGCTAG"))
+                .unwrap();
             read.push_aux(b"WA", Aux::String("ALT")).unwrap();
             read.push_aux(b"WS", Aux::I32(0)).unwrap();
             writer.write(&read).unwrap();

@@ -1,5 +1,7 @@
 #![forbid(unsafe_code)]
-use crate::scipy_compat::{betabinom_logpmf, betabinom_logpmf_cont, betabinom_logpmf_csv, numpy_sum};
+use crate::scipy_compat::{
+    betabinom_logpmf, betabinom_logpmf_cont, betabinom_logpmf_csv, numpy_sum,
+};
 /// WASP2 Analysis Module - Beta-binomial Allelic Imbalance Detection
 ///
 /// Rust implementation of the Python analysis stage (src/analysis/as_analysis.py)
@@ -1743,7 +1745,7 @@ pub fn analyze_imbalance_with_offset(
         }
     }
 
-    for (v, off) in variants.into_iter().zip(offsets.into_iter()) {
+    for (v, off) in variants.into_iter().zip(offsets) {
         let raw_n = checked_depth(&v)?;
         if raw_n < config.min_count {
             continue;
@@ -1821,7 +1823,8 @@ pub fn analyze_imbalance_with_offset(
                 }
                 let mut sum = 0.0;
                 for &i in &fit_idxs {
-                    let n_adj = (kept_vars[i].ref_count + kept_vars[i].alt_count) as f64 + 2.0 * pc_f;
+                    let n_adj =
+                        (kept_vars[i].ref_count + kept_vars[i].alt_count) as f64 + 2.0 * pc_f;
                     let rho = clamp_rho(expit((d1 + n_adj * d2).clamp(-10.0, 10.0)));
                     let ll = offset_variant_ll_cont(
                         kept_vars[i].ref_count,
@@ -1864,8 +1867,10 @@ pub fn analyze_imbalance_with_offset(
     let raw_results: Result<Vec<OffsetImbalanceResult>> = region_map
         .par_iter()
         .map(|(region, indices)| -> Result<OffsetImbalanceResult> {
-            let total_ref = checked_region_sum(indices.iter().map(|&i| kept_vars[i].ref_count), region)?;
-            let total_alt = checked_region_sum(indices.iter().map(|&i| kept_vars[i].alt_count), region)?;
+            let total_ref =
+                checked_region_sum(indices.iter().map(|&i| kept_vars[i].ref_count), region)?;
+            let total_alt =
+                checked_region_sum(indices.iter().map(|&i| kept_vars[i].alt_count), region)?;
             let total_n = checked_region_sum([total_ref, total_alt].into_iter(), region)?;
 
             let all_gt = indices.iter().all(|&i| kept_vars[i].gt.is_some());
@@ -1933,7 +1938,9 @@ pub fn analyze_imbalance_with_offset(
             };
 
             let plug_region_ll = |th_h0: f64| -> f64 {
-                (0..indices.len()).map(|j| variant_ll_at(j, th_h0, 0.0)).sum()
+                (0..indices.len())
+                    .map(|j| variant_ll_at(j, th_h0, 0.0))
+                    .sum()
             };
 
             let null_ll = plug_region_ll(0.5);
@@ -1989,19 +1996,21 @@ pub fn analyze_imbalance_with_offset(
                         });
                         (2.0 * (a1 - n0)).max(0.0)
                     };
-                    let u_opt = scipy_bounded_minimize(&lrt_1d, -z_bb, z_bb, 1.0e-3, 60).unwrap_or(0.0);
+                    let u_opt =
+                        scipy_bounded_minimize(lrt_1d, -z_bb, z_bb, 1.0e-3, 60).unwrap_or(0.0);
                     lrt.min(lrt_1d(-z_bb)).min(lrt_1d(z_bb)).min(lrt_1d(u_opt))
                 } else {
                     // Separable saddle-point lower bound `max_{th_h0} sum_j min_{z_j in [-z_bb, z_bb]} 2*(ll_j(th_h0, z_j) - ll_j(0.5, z_j))`:
                     let min_var_lrt_contrib = |j: usize, th_h0: f64| -> f64 {
                         if kept_offs[indices[j]].1 <= 1.0e-12 {
-                            return 2.0 * (variant_ll_at(j, th_h0, 0.0) - variant_ll_at(j, 0.5, 0.0));
+                            return 2.0
+                                * (variant_ll_at(j, th_h0, 0.0) - variant_ll_at(j, 0.5, 0.0));
                         }
                         let diff_fn = |z_j: f64| -> f64 {
                             2.0 * (variant_ll_at(j, th_h0, z_j) - variant_ll_at(j, 0.5, z_j))
                         };
                         let v0 = diff_fn(0.0).min(diff_fn(-z_bb)).min(diff_fn(z_bb));
-                        if let Ok(zo) = scipy_bounded_minimize(&diff_fn, -z_bb, z_bb, 1.0e-3, 40) {
+                        if let Ok(zo) = scipy_bounded_minimize(diff_fn, -z_bb, z_bb, 1.0e-3, 40) {
                             v0.min(diff_fn(zo))
                         } else {
                             v0
@@ -2652,14 +2661,20 @@ mod tests {
 
         // 3) Pochhammer `ln_1p` stability at extreme `M = alpha + beta > 10^8` (`rho = 1e-9`):
         let lp_extreme = betabinom_logpmf_cont(45.0, 100.0, 0.45 * 1.0e9, 0.55 * 1.0e9).unwrap();
-        assert!(lp_extreme.is_finite() && lp_extreme > -3.0 && lp_extreme < -2.0, "lp={lp_extreme}");
+        assert!(
+            lp_extreme.is_finite() && lp_extreme > -3.0 && lp_extreme < -2.0,
+            "lp={lp_extreme}"
+        );
 
         // 3b) `[MEDIUM-4]` Regularized Berger-Boos interior `LRT == 0` under large `pseudocount = 5.0`:
         // `(ref=2, alt=18, eta=1.0, se=0.4089)` has `emp_log_odds = ln(9) = 2.197 > hi_d = 2.0`,
         // while regularized `ln(23/7) = 1.190` lies strictly inside `[-2.0, 2.0]` -> `pval_sup` MUST be `1.0`!
         let (_pp_m4, _pm_m4, ps_m4, _) =
             evaluate_offset_betabinom_single(2, 18, 1.0, 0.4089, 1.0e-8, 5.0).unwrap();
-        assert!(ps_m4 > 0.9999, "Expected interior regularized LRT=0 -> pval_sup=1.0, got {ps_m4}");
+        assert!(
+            ps_m4 > 0.9999,
+            "Expected interior regularized LRT=0 -> pval_sup=1.0, got {ps_m4}"
+        );
 
         // 3c) `[CRITICAL-2B]` Multi-variant opposite-sign calibration error (`z_0 = +2.5, z_1 = -2.5`):
         // Insertion (`0|1`, `35:65`) + Deletion (`0|1`, `65:35`) in cis with `se = 0.25` each MUST yield `pval_sup == 1.0`!

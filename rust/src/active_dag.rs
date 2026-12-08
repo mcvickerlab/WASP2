@@ -363,7 +363,10 @@ pub fn build_active_dag_compressed_pairs(
         .map(
             |(
                 idx,
-                ((seq_slot0, seq_slot1), (bio_mult_0, nonbio_mult_0, bio_mult_1, nonbio_mult_1, multiplicity)),
+                (
+                    (seq_slot0, seq_slot1),
+                    (bio_mult_0, nonbio_mult_0, bio_mult_1, nonbio_mult_1, multiplicity),
+                ),
             )| {
                 CompressedBackgroundPair {
                     active_bg_id: idx,

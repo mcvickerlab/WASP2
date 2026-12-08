@@ -18,7 +18,6 @@ use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-
 fn has_standalone_flag_token(line: &str, flag: &str) -> bool {
     for (idx, _) in line.match_indices(flag) {
         let prev_ok = idx == 0
@@ -60,7 +59,6 @@ fn has_region_subset_flag(line_low: &str) -> bool {
     }
     false
 }
-
 
 fn bad(msg: impl Into<String>) -> PyErr {
     PyValueError::new_err(msg.into())
@@ -127,17 +125,23 @@ fn parse_stage1_partition_header(line: &str) -> PyResult<CertifiedPartition> {
         .strip_prefix("##WASP2Stage1Partition=<")
         .and_then(|s| s.strip_suffix('>'))
     else {
-        return Err(bad("outside_qualified_scope:invalid_stage1_partition_header"));
+        return Err(bad(
+            "outside_qualified_scope:invalid_stage1_partition_header",
+        ));
     };
     let mut kv_map: FxHashMap<&str, &str> = FxHashMap::default();
     for item in inner.split(',') {
         let Some((k, v)) = item.split_once('=') else {
-            return Err(bad("outside_qualified_scope:invalid_stage1_partition_header"));
+            return Err(bad(
+                "outside_qualified_scope:invalid_stage1_partition_header",
+            ));
         };
         kv_map.insert(k.trim(), v.trim());
     }
     if kv_map.get("UnfilteredComplete").copied() != Some("true") {
-        return Err(bad("outside_qualified_scope:invalid_stage1_partition_header"));
+        return Err(bad(
+            "outside_qualified_scope:invalid_stage1_partition_header",
+        ));
     }
     let start0 = kv_map
         .get("ClampedStart0")
@@ -148,7 +152,9 @@ fn parse_stage1_partition_header(line: &str) -> PyResult<CertifiedPartition> {
         .and_then(|s| s.parse::<i64>().ok())
         .ok_or_else(|| bad("outside_qualified_scope:invalid_stage1_partition_header"))?;
     if start0 < 0 || end0 <= start0 {
-        return Err(bad("outside_qualified_scope:invalid_stage1_partition_header"));
+        return Err(bad(
+            "outside_qualified_scope:invalid_stage1_partition_header",
+        ));
     }
     Ok(CertifiedPartition {
         start0,
@@ -326,12 +332,16 @@ pub fn fast_prepare_vcf_partitions_py(
                 sample_names = cols[9..].iter().map(|s| (*s).to_owned()).collect();
                 break;
             } else {
-                return Err(bad("Malformed VCF: encountered record before #CHROM header"));
+                return Err(bad(
+                    "Malformed VCF: encountered record before #CHROM header",
+                ));
             }
         }
 
         if certified_partitions.len() > 1 {
-            return Err(bad("outside_qualified_scope:invalid_stage1_partition_header"));
+            return Err(bad(
+                "outside_qualified_scope:invalid_stage1_partition_header",
+            ));
         }
         let certified_part = certified_partitions.first();
         inspect_vcf_headers_for_prefiltering(&raw_hdr_lines, certified_part)?;
@@ -356,8 +366,10 @@ pub fn fast_prepare_vcf_partitions_py(
                 sel.to_owned()
             }
         };
-        let sample_col_idx =
-            9 + sample_names.iter().position(|s| s == &resolved_sample).unwrap();
+        let sample_col_idx = 9 + sample_names
+            .iter()
+            .position(|s| s == &resolved_sample)
+            .unwrap();
 
         let mut slice_paths_by_chrom: FxHashMap<String, PathBuf> = FxHashMap::default();
         let mut chrom_saw_ps_in_fmt: FxHashMap<String, bool> = FxHashMap::default();
@@ -427,7 +439,9 @@ pub fn fast_prepare_vcf_partitions_py(
         }
 
         if certified_part.is_some() && chrom_order.len() > 1 {
-            return Err(bad("outside_qualified_scope:invalid_stage1_partition_header"));
+            return Err(bad(
+                "outside_qualified_scope:invalid_stage1_partition_header",
+            ));
         }
 
         fs::create_dir_all(&part_dir).map_err(io_err)?;
@@ -452,17 +466,17 @@ pub fn fast_prepare_vcf_partitions_py(
                     )));
                 }
             }
-            let (cov_start0, cov_end0, allow_indel_only_fixture) =
-                if let Some(cp) = certified_part {
-                    if cp.chrom.as_deref().is_some_and(|c| c != chrom) || cp.end0 > clen {
-                        return Err(bad(
-                            "outside_qualified_scope:invalid_stage1_partition_header",
-                        ));
-                    }
-                    (cp.start0, cp.end0, cp.allow_indel_only_fixture)
-                } else {
-                    (0i64, clen, false)
-                };
+            let (cov_start0, cov_end0, allow_indel_only_fixture) = if let Some(cp) = certified_part
+            {
+                if cp.chrom.as_deref().is_some_and(|c| c != chrom) || cp.end0 > clen {
+                    return Err(bad(
+                        "outside_qualified_scope:invalid_stage1_partition_header",
+                    ));
+                }
+                (cp.start0, cp.end0, cp.allow_indel_only_fixture)
+            } else {
+                (0i64, clen, false)
+            };
 
             let contig_declares_ps = chrom_saw_ps_in_fmt.get(chrom).copied().unwrap_or(false);
             let safe_chrom = sanitize_chrom(chrom);
@@ -539,9 +553,9 @@ pub fn fast_prepare_vcf_partitions_py(
                 let flt_raw = parts[6];
                 let flt_ok = matches!(flt_raw, "" | "." | "PASS");
                 let info_str = parts[7];
-                let has_ext_end = info_str
-                    .split(';')
-                    .any(|tok| !tok.is_empty() && tok != "." && (tok == "END" || tok.starts_with("END=")));
+                let has_ext_end = info_str.split(';').any(|tok| {
+                    !tok.is_empty() && tok != "." && (tok == "END" || tok.starts_with("END="))
+                });
                 let stop0 = pos0 + (ref_up.len() as i64);
                 if pos0 < cov_start0 || stop0 > cov_end0 {
                     return Err(bad("partition_record_outside_declared_coverage"));
@@ -553,7 +567,11 @@ pub fn fast_prepare_vcf_partitions_py(
                     return Err(bad(format!("Invalid FORMAT/GT fields at {chrom}:{pos1}")));
                 };
                 // Some GIAB phase-transfer records append unnamed missing fields after PS.
-                if fmt_vals.iter().skip(fmt_keys.len()).any(|value| *value != ".") {
+                if fmt_vals
+                    .iter()
+                    .skip(fmt_keys.len())
+                    .any(|value| *value != ".")
+                {
                     return Err(bad(format!("Invalid FORMAT/GT fields at {chrom}:{pos1}")));
                 }
                 let raw_gt = fmt_vals.get(gt_idx).copied().unwrap_or(".");
@@ -627,9 +645,7 @@ pub fn fast_prepare_vcf_partitions_py(
                         };
                         phased_indels.push((pos0, pos0 + (ref_up.len() as i64), d0, d1));
                     }
-                } else if matches!(raw_gt, "0/0" | "0|0" | "1/1" | "1|1")
-                    && flt_ok
-                    && is_valid_pure
+                } else if matches!(raw_gt, "0/0" | "0|0" | "1/1" | "1|1") && flt_ok && is_valid_pure
                 {
                     // Homozygotes have no relative phase. Keep GT consistent with the missing PS.
                     adapted_gt = match raw_gt {
@@ -866,10 +882,11 @@ pub fn fast_discover_bam_associations_py(
             if (r_lo - 20) < ov_hi && (r_hi + 20) > ov_lo {
                 let key = (locus_id.clone(), qn.to_owned());
                 if seen_assoc.insert(key) {
-                    assoc_by_chrom
-                        .entry(ch_name.clone())
-                        .or_default()
-                        .push((qn.to_owned(), pos1, locus_id.clone()));
+                    assoc_by_chrom.entry(ch_name.clone()).or_default().push((
+                        qn.to_owned(),
+                        pos1,
+                        locus_id.clone(),
+                    ));
                 }
             }
         }
@@ -1129,10 +1146,12 @@ pub fn fast_extract_fastq_subset_py(
                         } else {
                             chunk.push(R1BatchItem::Skipped(qname_fingerprint(qn_b)));
                         }
-                        if chunk.len() >= 4096 {
-                            if tx.send(Ok(std::mem::replace(&mut chunk, Vec::with_capacity(4096)))).is_err() {
-                                return;
-                            }
+                        if chunk.len() >= 4096
+                            && tx
+                                .send(Ok(std::mem::replace(&mut chunk, Vec::with_capacity(4096))))
+                                .is_err()
+                        {
+                            return;
                         }
                     }
                     if !chunk.is_empty() {
@@ -1358,7 +1377,16 @@ pub fn fast_subset_bam_by_qnames_py(
     let wanted: FxHashSet<Vec<u8>> = wanted_qnames.into_iter().map(|s| s.into_bytes()).collect();
 
     struct PrimMeta {
-        prims: Vec<(bool, Option<String>, i64, i64, i64, i64, bool, Option<String>)>,
+        prims: Vec<(
+            bool,
+            Option<String>,
+            i64,
+            i64,
+            i64,
+            i64,
+            bool,
+            Option<String>,
+        )>,
         has_prim_mapped_n: bool,
     }
     let mut meta_by_qn: FxHashMap<String, PrimMeta> = FxHashMap::default();
@@ -1533,7 +1561,11 @@ pub fn fast_write_stage_orig_bams_py(
                 staged.set_tid(0);
                 staged.set_mtid(0);
                 let _ = staged.remove_aux(b"RG");
-                let read_ord = if staged.is_first_in_template() { 0u8 } else { 1u8 };
+                let read_ord = if staged.is_first_in_template() {
+                    0u8
+                } else {
+                    1u8
+                };
                 staged_by_chrom.entry(ch.clone()).or_default().push((
                     staged.pos(),
                     read_ord,
@@ -1655,7 +1687,10 @@ pub fn fast_partition_bam_by_groups_py(
 
     let out = PyDict::new(py);
     out.set_item("seen_qnames", seen_set.into_iter().collect::<Vec<_>>())?;
-    out.set_item("spliced_qnames", spliced_set.into_iter().collect::<Vec<_>>())?;
+    out.set_item(
+        "spliced_qnames",
+        spliced_set.into_iter().collect::<Vec<_>>(),
+    )?;
     out.set_item("group_bam_paths", group_paths)?;
     Ok(out.into_any().unbind())
 }

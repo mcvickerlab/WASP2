@@ -65,7 +65,10 @@ fn iupac_emit_lin(query_base: u8, hap_base: u8, pe: &PhredLinEntry) -> f64 {
     if !matches!(qu, b'A' | b'C' | b'G' | b'T') {
         return pe.p_hit_k4;
     }
-    if matches!(hap_base, b'A' | b'C' | b'G' | b'T' | b'a' | b'c' | b'g' | b't') {
+    if matches!(
+        hap_base,
+        b'A' | b'C' | b'G' | b'T' | b'a' | b'c' | b'g' | b't'
+    ) {
         return if qu == hap_base.to_ascii_uppercase() {
             pe.p_hit
         } else {
@@ -165,7 +168,7 @@ pub(crate) fn forward_5p_anchored_2p512_banded(
         let d_lo = j_lo.max(2);
         for j in d_lo..=j_hi {
             let kj = j - min_col + 1;
-            let prev_m = if j - 1 >= prev_lo && j - 1 <= prev_hi {
+            let prev_m = if j > prev_lo && j - 1 <= prev_hi {
                 m_prev[kj - 1]
             } else {
                 0.0
@@ -204,17 +207,17 @@ pub(crate) fn forward_5p_anchored_2p512_banded(
                 row_max = ic;
             }
             if j >= 2 {
-                let pm_diag = if j - 1 >= prev_lo && j - 1 <= prev_hi {
+                let pm_diag = if j > prev_lo && j - 1 <= prev_hi {
                     m_prev[kj - 1]
                 } else {
                     0.0
                 };
-                let pi_diag = if j - 1 >= prev_lo && j - 1 <= prev_hi {
+                let pi_diag = if j > prev_lo && j - 1 <= prev_hi {
                     i_prev[kj - 1]
                 } else {
                     0.0
                 };
-                let pd_diag = if j - 1 >= d_lo { d_row[kj - 1] } else { 0.0 };
+                let pd_diag = if j > d_lo { d_row[kj - 1] } else { 0.0 };
                 let pre_m = pm_diag * t_stay + pi_diag * t_close + pd_diag * t_close;
                 if pre_m > 0.0 {
                     let mc = pre_m * iupac_emit_lin(base, haplotype[j - 1], pe);
@@ -258,8 +261,6 @@ pub(crate) fn forward_5p_anchored_2p512_banded(
         total.ln() + (scale_shifts as f64) * LN_2_TIMES_512
     }
 }
-
-
 
 const MIN_SPAN: usize = 25;
 const MAX_SPAN: usize = 1050;
@@ -325,14 +326,14 @@ impl SymFragKdeTable {
             ell[l] = (log_pmf[l] - max_lp).max(-8.0);
         }
         let mut rmq = Box::new([[f64::NEG_INFINITY; 21]; KDE_MAX_L + 1]);
-        for l in 0..=KDE_MAX_L {
+        for (l, rmq_row) in rmq.iter_mut().enumerate() {
             let mut cur = f64::NEG_INFINITY;
-            for d in 0..=20 {
+            for (d, cell) in rmq_row.iter_mut().enumerate() {
                 let idx = (l + d).min(KDE_MAX_L);
                 if ell[idx] > cur {
                     cur = ell[idx];
                 }
-                rmq[l][d] = cur;
+                *cell = cur;
             }
         }
         Ok(Self {
@@ -373,14 +374,14 @@ pub fn fit_shrunk_empirical_isize_log_pmf(
         // Uninformative uniform fallback over `25..=1050`:
         let u = 1.0 / ((MAX_SPAN - MIN_SPAN + 1) as f64);
         let mut out = [f64::NEG_INFINITY; KDE_MAX_L + 1];
-        for l in MIN_SPAN..=MAX_SPAN {
-            out[l] = u.ln();
+        for slot in out.iter_mut().take(MAX_SPAN + 1).skip(MIN_SPAN) {
+            *slot = u.ln();
         }
         let tail = 1.0e-9_f64;
         let mut sum_p = 0.0;
-        for l in MIN_SPAN..=KDE_MAX_L {
+        for (l, slot) in kde.iter_mut().enumerate().skip(MIN_SPAN) {
             let p = if l <= MAX_SPAN { u } else { tail };
-            kde[l] = p;
+            *slot = p;
             sum_p += p;
         }
         for l in MIN_SPAN..=KDE_MAX_L {
@@ -392,18 +393,17 @@ pub fn fit_shrunk_empirical_isize_log_pmf(
     let rad = (5.0 * sig).ceil() as isize;
     let inv_2s2 = 0.5 / (sig * sig);
     let mut kde_sum = 0.0_f64;
-    for l in MIN_SPAN..=KDE_MAX_L {
+    for (l, kde_slot) in kde.iter_mut().enumerate().skip(MIN_SPAN) {
         let mut acc = 0.0_f64;
         let lo = (l as isize - rad).max(MIN_SPAN as isize) as usize;
         let hi = (l as isize + rad).min(KDE_MAX_L as isize) as usize;
-        for x in lo..=hi {
-            let c = counts[x];
+        for (x, &c) in counts.iter().enumerate().take(hi + 1).skip(lo) {
             if c > 0.0 {
                 let d = (l as f64) - (x as f64);
                 acc += c * (-d * d * inv_2s2).exp();
             }
         }
-        kde[l] = acc;
+        *kde_slot = acc;
         kde_sum += acc;
     }
     if kde_sum <= 0.0 {
@@ -649,7 +649,10 @@ pub fn stage8_mate_upper_bound(qual: &[u8], min_edits: usize, cfg: &Stage8Engine
     let query_edit_sc = zero_sc - (min_edits as f64) * min_step;
     let (del_open, del_ext) = if cfg.enable_8d3_repeat_hmm {
         // Maximum `delta_rep <= 0.015` => `-ln(0.015) = 4.1997`:
-        (-0.015_f64.ln(), -(cfg.repeat_params.eps_ext.clamp(1.0e-6, 0.5)).ln())
+        (
+            -0.015_f64.ln(),
+            -(cfg.repeat_params.eps_ext.clamp(1.0e-6, 0.5)).ln(),
+        )
     } else {
         (9.210_340_371_976_182, 2.302_585_092_994_045_5)
     };
@@ -659,7 +662,12 @@ pub fn stage8_mate_upper_bound(qual: &[u8], min_edits: usize, cfg: &Stage8Engine
 
 /// Collects up to `max_k` Myers semiglobal local-minimum 5' anchor starts `s0 = end_pos.saturating_sub(q.len())`,
 /// ensuring 3'-overhanging (`O`-state) and multi-indel repeat starts are never missed when B3 Viterbi is lower.
-fn augment_with_myers_5p_starts(query: &[u8], target: &[u8], max_k: usize, starts: &mut Vec<usize>) {
+fn augment_with_myers_5p_starts(
+    query: &[u8],
+    target: &[u8],
+    max_k: usize,
+    starts: &mut Vec<usize>,
+) {
     let n = query.len();
     let m = target.len();
     if n == 0 || n > 320 || m == 0 {
@@ -670,9 +678,9 @@ fn augment_with_myers_5p_starts(query: &[u8], target: &[u8], max_k: usize, start
         let qm = crate::fast_kernels::base_iupac_mask(qb) as usize;
         let word = idx >> 6;
         let bit = 1_u64 << (idx & 63);
-        for t_mask in 1..16_usize {
+        for (t_mask, peq_slot) in peq.iter_mut().enumerate().skip(1) {
             if (qm & t_mask) != 0 {
-                peq[t_mask][word] |= bit;
+                peq_slot[word] |= bit;
             }
         }
     }
@@ -932,7 +940,10 @@ fn emit_lin(query_base: u8, hap_base: u8, pe: &LinLutEntry) -> f64 {
     if !matches!(qu, b'A' | b'C' | b'G' | b'T') {
         return pe.p_hit_k4;
     }
-    if matches!(hap_base, b'A' | b'C' | b'G' | b'T' | b'a' | b'c' | b'g' | b't') {
+    if matches!(
+        hap_base,
+        b'A' | b'C' | b'G' | b'T' | b'a' | b'c' | b'g' | b't'
+    ) {
         return if qu == hap_base.to_ascii_uppercase() {
             pe.p_hit
         } else {
@@ -1077,7 +1088,7 @@ pub fn forward_5p_anchored_repeat_ar_banded(
         let d_lo = j_lo.max(2);
         for j in d_lo..=j_hi {
             let kj = j - min_col + 1;
-            let prev_m = if j - 1 >= prev_lo && j - 1 <= prev_hi {
+            let prev_m = if j > prev_lo && j - 1 <= prev_hi {
                 m_prev[kj - 1]
             } else {
                 0.0
@@ -1117,19 +1128,20 @@ pub fn forward_5p_anchored_repeat_ar_banded(
                 row_max = ic;
             }
             if j >= 2 {
-                let pm_jm1 = if j - 1 >= prev_lo && j - 1 <= prev_hi {
+                let pm_jm1 = if j > prev_lo && j - 1 <= prev_hi {
                     m_prev[kj - 1]
                 } else {
                     0.0
                 };
-                let pi_jm1 = if j - 1 >= prev_lo && j - 1 <= prev_hi {
+                let pi_jm1 = if j > prev_lo && j - 1 <= prev_hi {
                     i_prev[kj - 1]
                 } else {
                     0.0
                 };
-                let pd_jm1 = if j - 1 >= d_lo { d_row[kj - 1] } else { 0.0 };
-                let pre_m =
-                    pm_jm1 * t_stay_at(j - 1) + pi_jm1 * t_close_at(j - 1) + pd_jm1 * t_close_at(j - 1);
+                let pd_jm1 = if j > d_lo { d_row[kj - 1] } else { 0.0 };
+                let pre_m = pm_jm1 * t_stay_at(j - 1)
+                    + pi_jm1 * t_close_at(j - 1)
+                    + pd_jm1 * t_close_at(j - 1);
                 if pre_m > 0.0 {
                     let mc = pre_m * emit_lin(base, haplotype[j - 1], pe);
                     m_cur[kj] = mc;
@@ -1296,7 +1308,9 @@ pub fn score_target_haplotype_stage8(
                 forward_5p_anchored_2p512_banded(q_fwd, qual_fwd, hap_cur, s0, FORWARD_BAND)
             };
             let key = &hap_cur[s0..(s0 + nf).min(m)];
-            let entry = classes_f.entry(key).or_insert_with(|| (f64::NEG_INFINITY, Vec::new()));
+            let entry = classes_f
+                .entry(key)
+                .or_insert_with(|| (f64::NEG_INFINITY, Vec::new()));
             if sc > entry.0 {
                 entry.0 = sc;
             }
@@ -1316,11 +1330,19 @@ pub fn score_target_haplotype_stage8(
                     &cfg.repeat_params,
                 )
             } else {
-                forward_5p_anchored_2p512_banded(&q_rev_5p, &qual_rev_5p, &hap_rc, s0_rc, FORWARD_BAND)
+                forward_5p_anchored_2p512_banded(
+                    &q_rev_5p,
+                    &qual_rev_5p,
+                    &hap_rc,
+                    s0_rc,
+                    FORWARD_BAND,
+                )
             };
             let r1 = m - s0_rc;
             let key = &hap_rc[s0_rc..(s0_rc + nr).min(m)];
-            let entry = classes_r.entry(key).or_insert_with(|| (f64::NEG_INFINITY, Vec::new()));
+            let entry = classes_r
+                .entry(key)
+                .or_insert_with(|| (f64::NEG_INFINITY, Vec::new()));
             if sc > entry.0 {
                 entry.0 = sc;
             }
@@ -1331,11 +1353,11 @@ pub fn score_target_haplotype_stage8(
         let mut best_term = f64::NEG_INFINITY;
         let mut best_w = 0_usize;
 
-        for (_kf, (ff, f0_list)) in &classes_f {
+        for (ff, f0_list) in classes_f.values() {
             if !ff.is_finite() {
                 continue;
             }
-            for (_kr, (fr, r1_list)) in &classes_r {
+            for (fr, r1_list) in classes_r.values() {
                 if !fr.is_finite() {
                     continue;
                 }
@@ -1441,8 +1463,7 @@ pub fn score_decoy_unidir_stage8(
     let ed_r = myers_semiglobal_min_edits(q_rev, decoy);
     let ub_r = stage8_mate_upper_bound(qual_rev, ed_r, cfg);
     if cutoff.is_finite()
-        && (ub_r - (q_rev.len() as f64) * ln_025 < ln_100 - 1.0e-9
-            || ub_f + ub_r < cutoff - 1.0e-9)
+        && (ub_r - (q_rev.len() as f64) * ln_025 < ln_100 - 1.0e-9 || ub_f + ub_r < cutoff - 1.0e-9)
     {
         return f64::NEG_INFINITY;
     }
@@ -1466,11 +1487,12 @@ pub fn score_decoy_unidir_stage8(
         }
 
         // Detect matching period-`P` repeat tract inside `decoy` near `starts_f[0]` if `8D.3` is active:
-        let tract_dec = if let (true, Some((p_t, l_eff_t))) = (cfg.enable_8d3_repeat_hmm, shared_l_eff_opt) {
-            find_repeat_tract_in_decoy(decoy, starts_f[0], q_fwd.len() + MAX_SPAN, p_t, l_eff_t)
-        } else {
-            None
-        };
+        let tract_dec =
+            if let (true, Some((p_t, l_eff_t))) = (cfg.enable_8d3_repeat_hmm, shared_l_eff_opt) {
+                find_repeat_tract_in_decoy(decoy, starts_f[0], q_fwd.len() + MAX_SPAN, p_t, l_eff_t)
+            } else {
+                None
+            };
         let tract_dec_rc = tract_dec.map(|t| DetectedRepeatTract {
             period: t.period,
             r_lo: m.saturating_sub(t.r_hi),
@@ -1496,7 +1518,9 @@ pub fn score_decoy_unidir_stage8(
                 forward_5p_anchored_2p512_banded(q_fwd, qual_fwd, decoy, s0, FORWARD_BAND)
             };
             let key = &decoy[s0..(s0 + nf).min(m)];
-            let entry = classes_f.entry(key).or_insert_with(|| (f64::NEG_INFINITY, Vec::new()));
+            let entry = classes_f
+                .entry(key)
+                .or_insert_with(|| (f64::NEG_INFINITY, Vec::new()));
             if sc > entry.0 {
                 entry.0 = sc;
             }
@@ -1516,11 +1540,19 @@ pub fn score_decoy_unidir_stage8(
                     &cfg.repeat_params,
                 )
             } else {
-                forward_5p_anchored_2p512_banded(&q_rev_5p, &qual_rev_5p, &dec_rc, s0_rc, FORWARD_BAND)
+                forward_5p_anchored_2p512_banded(
+                    &q_rev_5p,
+                    &qual_rev_5p,
+                    &dec_rc,
+                    s0_rc,
+                    FORWARD_BAND,
+                )
             };
             let r1 = m - s0_rc;
             let key = &dec_rc[s0_rc..(s0_rc + nr).min(m)];
-            let entry = classes_r.entry(key).or_insert_with(|| (f64::NEG_INFINITY, Vec::new()));
+            let entry = classes_r
+                .entry(key)
+                .or_insert_with(|| (f64::NEG_INFINITY, Vec::new()));
             if sc > entry.0 {
                 entry.0 = sc;
             }
@@ -1529,11 +1561,11 @@ pub fn score_decoy_unidir_stage8(
 
         let mut terms: Vec<f64> = Vec::with_capacity(classes_f.len() * classes_r.len());
         let mut best_term = f64::NEG_INFINITY;
-        for (_kf, (ff, f0_list)) in &classes_f {
+        for (ff, f0_list) in classes_f.values() {
             if !ff.is_finite() {
                 continue;
             }
-            for (_kr, (fr, r1_list)) in &classes_r {
+            for (fr, r1_list) in classes_r.values() {
                 if !fr.is_finite() {
                     continue;
                 }
@@ -1661,9 +1693,7 @@ fn find_repeat_tract_in_decoy(
             .all(|b| matches!(b.to_ascii_uppercase(), b'A' | b'C' | b'G' | b'T'))
         {
             let mut j = i + period;
-            while j < decoy.len()
-                && decoy[j].to_ascii_uppercase() == motif[(j - i) % period].to_ascii_uppercase()
-            {
+            while j < decoy.len() && decoy[j].eq_ignore_ascii_case(&motif[(j - i) % period]) {
                 j += 1;
             }
             if j - i >= (2 * period).max(6) && best.is_none_or(|b| (j - i) > (b.1 - b.0)) {
@@ -1814,10 +1844,7 @@ pub fn best_fr_placement_stage8(
                 let r0_cands: [usize; 2] = [r0_min, r0_max];
                 let n_rc = if r0_min == r0_max { 1 } else { 2 };
                 for &r0 in &r0_cands[..n_rc] {
-                    if r1 <= r0
-                        || f0 > r0
-                        || (r1 - r0).abs_diff(q_rev.len()) > max_read_indel_bp
-                    {
+                    if r1 <= r0 || f0 > r0 || (r1 - r0).abs_diff(q_rev.len()) > max_read_indel_bp {
                         continue;
                     }
                     let span = r1 - f0;
@@ -1825,8 +1852,7 @@ pub fn best_fr_placement_stage8(
                         continue;
                     }
                     let psi = if cfg.enable_8d1_sym_frag {
-                        let (eq_sh, _, d) =
-                            canonical_short_equiv_span(f0, r1, e0, e1_src, e1_opp);
+                        let (eq_sh, _, d) = canonical_short_equiv_span(f0, r1, e0, e1_src, e1_opp);
                         cfg.sym_frag_kde
                             .as_ref()
                             .map_or(0.0, |kde| kde.psi_from_eq_short(eq_sh, d))
@@ -1882,7 +1908,10 @@ mod tests {
         let (eq_alt, _, d_alt) = canonical_short_equiv_span(60, 224, 100, 115, 101);
         assert_eq!(eq_ref, eq_alt);
         assert_eq!(d_ref, d_alt);
-        assert_eq!(kde.psi_from_eq_short(eq_ref, d_ref), kde.psi_from_eq_short(eq_alt, d_alt));
+        assert_eq!(
+            kde.psi_from_eq_short(eq_ref, d_ref),
+            kde.psi_from_eq_short(eq_alt, d_alt)
+        );
     }
 
     #[test]
@@ -1895,7 +1924,7 @@ mod tests {
             shared_l_eff: 16,
         });
         let rp = RepeatHmmParams::default();
-        let bases = [b'A', b'C', b'G', b'T'];
+        let bases = *b"ACGT";
         let quals = [25_u8, 30, 22, 35, 28];
         let mut sum_p = 0.0_f64;
         for mask in 0..(1_usize << 10) {
@@ -1933,8 +1962,12 @@ mod tests {
             enable_8d2_forward_quot: true,
             ..Default::default()
         };
-        let s0 = score_target_haplotype_stage8(&q_fwd, &qual, &q_rev, &qual, &h0, &h1, 32, 92, 112, &cfg);
-        let s1 = score_target_haplotype_stage8(&q_fwd, &qual, &q_rev, &qual, &h1, &h0, 32, 112, 92, &cfg);
+        let s0 = score_target_haplotype_stage8(
+            &q_fwd, &qual, &q_rev, &qual, &h0, &h1, 32, 92, 112, &cfg,
+        );
+        let s1 = score_target_haplotype_stage8(
+            &q_fwd, &qual, &q_rev, &qual, &h1, &h0, 32, 112, 92, &cfg,
+        );
         assert!(
             (s1.score - s0.score).abs() < 0.05,
             "Repeat multiplicity paradox leaked: s1={} vs s0={}",

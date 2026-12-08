@@ -338,8 +338,7 @@ fn ln_pochhammer_cont(x: f64, c: f64) -> f64 {
     if x > 1.0e6 && c <= 1.0e-3 * x {
         let u = c / x;
         // ln(1 + u) - u = -u^2 * (1/2 - u/3 + u^2/4 - u^3/5 + u^4/6) for |u| <= 1e-3 (< 1e-21 err):
-        let ln1p_minus_u = -(u * u)
-            * (0.5 - u * ((1.0 / 3.0) - u * (0.25 - u * (0.2 - u / 6.0))));
+        let ln1p_minus_u = -(u * u) * (0.5 - u * ((1.0 / 3.0) - u * (0.25 - u * (0.2 - u / 6.0))));
         let stir_corr = -c / (12.0 * x * (x + c));
         return c * x.ln() + (c - 0.5) * u.ln_1p() + x * ln1p_minus_u + stir_corr;
     }

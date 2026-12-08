@@ -817,7 +817,8 @@ pub fn swap_alleles_for_chrom_multi_single(
 
     let mut seen_qnames: FxHashSet<Vec<u8>> = FxHashSet::default();
     let mut corrupt_qnames: FxHashSet<Vec<u8>> = FxHashSet::default();
-    let mut staged: FxHashMap<Vec<u8>, Vec<(String, Vec<u8>, Vec<u8>, bool)>> = FxHashMap::default();
+    let mut staged: FxHashMap<Vec<u8>, Vec<(String, Vec<u8>, Vec<u8>, bool)>> =
+        FxHashMap::default();
 
     for result in bam.records() {
         let read = result.context("Failed to read BAM record")?;

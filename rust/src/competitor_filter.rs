@@ -16,7 +16,6 @@ use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-
 fn map_io_err(e: io::Error) -> PyErr {
     if e.kind() == io::ErrorKind::PermissionDenied {
         PyPermissionError::new_err(e.to_string())
@@ -49,7 +48,10 @@ impl SafeIndexedFasta {
         if low.ends_with(".gz") || low.ends_with(".bgz") {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("SafeIndexedFasta requires uncompressed FASTA, got compressed path: {}", p.display()),
+                format!(
+                    "SafeIndexedFasta requires uncompressed FASTA, got compressed path: {}",
+                    p.display()
+                ),
             ));
         }
 
@@ -67,7 +69,10 @@ impl SafeIndexedFasta {
             if magic == [0x1f, 0x8b] {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    format!("SafeIndexedFasta detected gzip/BGZF magic in {}", p.display()),
+                    format!(
+                        "SafeIndexedFasta detected gzip/BGZF magic in {}",
+                        p.display()
+                    ),
                 ));
             }
         }
@@ -92,16 +97,28 @@ impl SafeIndexedFasta {
             }
             let name = cols[0].to_owned();
             let length = cols[1].parse::<usize>().map_err(|e| {
-                io::Error::new(io::ErrorKind::InvalidData, format!("Invalid .fai length: {e}"))
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Invalid .fai length: {e}"),
+                )
             })?;
             let offset = cols[2].parse::<u64>().map_err(|e| {
-                io::Error::new(io::ErrorKind::InvalidData, format!("Invalid .fai offset: {e}"))
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Invalid .fai offset: {e}"),
+                )
             })?;
             let line_bases = cols[3].parse::<usize>().map_err(|e| {
-                io::Error::new(io::ErrorKind::InvalidData, format!("Invalid .fai line_bases: {e}"))
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Invalid .fai line_bases: {e}"),
+                )
             })?;
             let line_width = cols[4].parse::<usize>().map_err(|e| {
-                io::Error::new(io::ErrorKind::InvalidData, format!("Invalid .fai line_width: {e}"))
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("Invalid .fai line_width: {e}"),
+                )
             })?;
             let single_line_eof = length <= line_bases
                 && line_width == line_bases
@@ -262,7 +279,8 @@ struct FastaCacheKey {
 }
 
 fn fasta_cache() -> &'static Mutex<FxHashMap<FastaCacheKey, Arc<SafeIndexedFasta>>> {
-    static CACHE: OnceLock<Mutex<FxHashMap<FastaCacheKey, Arc<SafeIndexedFasta>>>> = OnceLock::new();
+    static CACHE: OnceLock<Mutex<FxHashMap<FastaCacheKey, Arc<SafeIndexedFasta>>>> =
+        OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(FxHashMap::default()))
 }
 
@@ -410,10 +428,7 @@ impl SamtoolsCoordKey {
     }
 }
 
-fn build_stamped_bam_header(
-    template: &bam::HeaderView,
-    prov_comment: Option<&str>,
-) -> bam::Header {
+fn build_stamped_bam_header(template: &bam::HeaderView, prov_comment: Option<&str>) -> bam::Header {
     let raw_text = String::from_utf8_lossy(template.as_bytes());
     let mut hdr = if raw_text.contains("SO:unsorted") || raw_text.contains("SO:queryname") {
         let fixed = raw_text
@@ -438,7 +453,11 @@ fn build_stamped_bam_header(
     hdr
 }
 
-fn build_bai_or_csi_index(bam_path: &Path, template: &bam::HeaderView, threads: usize) -> io::Result<()> {
+fn build_bai_or_csi_index(
+    bam_path: &Path,
+    template: &bam::HeaderView,
+    threads: usize,
+) -> io::Result<()> {
     let mut max_contig_len: u64 = 0;
     for tid in 0..template.target_count() {
         if let Some(len) = template.target_len(tid) {
@@ -450,8 +469,12 @@ fn build_bai_or_csi_index(bam_path: &Path, template: &bam::HeaderView, threads: 
     } else {
         bam::index::Type::Bai
     };
-    bam::index::build(bam_path, None, idx_type, threads.max(1) as u32)
-        .map_err(|e| io::Error::other(format!("Failed to build BAM index on {}: {e}", bam_path.display())))
+    bam::index::build(bam_path, None, idx_type, threads.max(1) as u32).map_err(|e| {
+        io::Error::other(format!(
+            "Failed to build BAM index on {}: {e}",
+            bam_path.display()
+        ))
+    })
 }
 
 /// Streaming coordinate BAM merger + `@CO` provenance stamper + BAI/CSI indexer (`Stage 9R.0b O3`).
@@ -474,7 +497,10 @@ pub fn merge_sorted_bams_and_index_py(
     threads: usize,
 ) -> PyResult<()> {
     let n_threads = threads.max(1);
-    let acc_set: FxHashSet<Vec<u8>> = accepted_qnames.into_iter().map(String::into_bytes).collect();
+    let acc_set: FxHashSet<Vec<u8>> = accepted_qnames
+        .into_iter()
+        .map(String::into_bytes)
+        .collect();
 
     // Load & sort all small extra streams (`supp_fallback` unaccepted + `indel_kept` + `snv_kept`):
     let mut extra_recs: Vec<(SamtoolsCoordKey, usize, bam::Record)> = Vec::new();
@@ -513,7 +539,7 @@ pub fn merge_sorted_bams_and_index_py(
             }
         }
     }
-    extra_recs.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    extra_recs.sort_by_key(|a| (a.0, a.1));
 
     let mut keep_reader = bam::Reader::from_path(keep_bam_path)
         .map_err(|e| PyIOError::new_err(format!("Failed to open {keep_bam_path}: {e}")))?;
@@ -557,7 +583,7 @@ pub fn merge_sorted_bams_and_index_py(
                     all_recs.push((ek, ord2, erc));
                     ord2 += 1;
                 }
-                all_recs.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+                all_recs.sort_by_key(|a| (a.0, a.1));
                 keep_unsorted_fallback = Some(all_recs);
                 break;
             }
@@ -636,7 +662,7 @@ pub fn sort_and_merge_small_bams_py(
             ord += 1;
         }
     }
-    recs.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    recs.sort_by_key(|a| (a.0, a.1));
 
     let hdr = build_stamped_bam_header(&tpl_view, None);
     let out_p = Path::new(out_bam_path);
@@ -708,7 +734,19 @@ pub fn fast_single_pass_patch_v2_and_candidates_py(
 ) -> PyResult<(
     usize,
     f64,
-    Vec<(String, usize, String, i64, i64, i64, i64, bool, i64, usize, usize)>,
+    Vec<(
+        String,
+        usize,
+        String,
+        i64,
+        i64,
+        i64,
+        i64,
+        bool,
+        i64,
+        usize,
+        usize,
+    )>,
     Vec<String>,
 )> {
     let s0_set: FxHashSet<Vec<u8>> = s0_wanted_qnames
@@ -790,8 +828,12 @@ pub fn fast_single_pass_patch_v2_and_candidates_py(
     let queried_uncap_count = uncap_inputs.len();
     let py = csr_contigs.py();
     let uncap_py_list = pyo3::types::PyList::new(py, uncap_inputs)?;
-    let csr_dict =
-        crate::patch_matcher::match_focal_patch_v2_csr_batch_py(py, csr_contigs, &uncap_py_list, threads)?;
+    let csr_dict = crate::patch_matcher::match_focal_patch_v2_csr_batch_py(
+        py,
+        csr_contigs,
+        &uncap_py_list,
+        threads,
+    )?;
     let match_wall_s: f64 = csr_dict
         .get_item("match_wall_s")?
         .map(|v| v.extract::<f64>())
@@ -851,7 +893,12 @@ pub fn fast_single_pass_patch_v2_and_candidates_py(
     }
     writer.flush().map_err(map_io_err)?;
 
-    Ok((queried_uncap_count, match_wall_s, rescued_tuples, missing_qnames))
+    Ok((
+        queried_uncap_count,
+        match_wall_s,
+        rescued_tuples,
+        missing_qnames,
+    ))
 }
 
 #[cfg(test)]
@@ -873,7 +920,10 @@ mod tests {
         fs::write(&fai_p, fai).unwrap();
 
         let reader = SafeIndexedFasta::open(&fa_p).unwrap();
-        assert_eq!(reader.fetch_upper("chr1", 0, 14).unwrap(), b"ACGTACGTNNACGT");
+        assert_eq!(
+            reader.fetch_upper("chr1", 0, 14).unwrap(),
+            b"ACGTACGTNNACGT"
+        );
         assert_eq!(reader.fetch_upper("chr1", 3, 11).unwrap(), b"TACGTNNA");
         assert_eq!(reader.fetch_upper("chr2", 0, 8).unwrap(), b"TTGGCCAA");
         assert_eq!(reader.fetch_upper("chr2", 5, 100).unwrap(), b"CAA");

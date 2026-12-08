@@ -205,7 +205,9 @@ impl CsrSyncmerPatchIndex {
     }
 
     pub fn memory_bytes(&self) -> usize {
-        self.keys.len() * 4 + self.offsets.len() * 4 + self.postings.len() * 8
+        self.keys.len() * 4
+            + self.offsets.len() * 4
+            + self.postings.len() * 8
             + self.contigs.iter().map(|c| c.seq.len() + 64).sum::<usize>()
     }
 
@@ -269,9 +271,9 @@ fn myers_iupac_semiglobal_top4(
         let qm = base_iupac_mask(qb) as usize;
         let word = idx >> 6;
         let bit = 1_u64 << (idx & 63);
-        for t_mask in 1..16_usize {
+        for (t_mask, peq_slot) in peq.iter_mut().enumerate().skip(1) {
             if (qm & t_mask) != 0 {
-                peq[t_mask][word] |= bit;
+                peq_slot[word] |= bit;
             }
         }
     }
@@ -368,7 +370,11 @@ fn myers_iupac_semiglobal_top4(
 }
 
 #[inline]
-fn myers_iupac_semiglobal_best(query: &[u8], target: &[u8], max_edits: u32) -> Option<(u32, usize)> {
+fn myers_iupac_semiglobal_best(
+    query: &[u8],
+    target: &[u8],
+    max_edits: u32,
+) -> Option<(u32, usize)> {
     let mut buf = [(0_u32, 0_usize); 4];
     let n = myers_iupac_semiglobal_top4(query, target, max_edits, &mut buf);
     if n > 0 {
@@ -489,8 +495,8 @@ pub fn match_uncaptured_pairs_csr(
                 if u_gate > 0.0 {
                     return (None, false);
                 }
-                let max_pair_edits = (((-u_gate) / LN_6).floor().max(0.0) as u32)
-                    .min(((tot_len / 6).max(8)) as u32);
+                let max_pair_edits =
+                    (((-u_gate) / LN_6).floor().max(0.0) as u32).min(((tot_len / 6).max(8)) as u32);
                 let max_mate_edits = max_pair_edits.min(18);
 
                 let r1_rc = revcomp_bytes(r1);
@@ -590,10 +596,9 @@ pub fn match_uncaptured_pairs_csr(
                                 if !(25..=1080).contains(&span) {
                                     continue;
                                 }
-                                let overlaps_cap =
-                                    (start_f < c.cap_hi_rel && end_f > c.cap_lo_rel)
-                                        || (start_r < c.cap_hi_rel && end_r > c.cap_lo_rel)
-                                        || (start_f < c.cap_hi_rel && end_r > c.cap_lo_rel);
+                                let overlaps_cap = (start_f < c.cap_hi_rel && end_f > c.cap_lo_rel)
+                                    || (start_r < c.cap_hi_rel && end_r > c.cap_lo_rel)
+                                    || (start_f < c.cap_hi_rel && end_r > c.cap_lo_rel);
                                 if !overlaps_cap {
                                     continue;
                                 }
@@ -619,10 +624,7 @@ pub fn match_uncaptured_pairs_csr(
                                     ref_len: c.ref_len,
                                     alt_len: c.alt_len,
                                 };
-                                if best_cl
-                                    .as_ref()
-                                    .is_none_or(|b| (tot_e, span) < (b.0, b.1))
-                                {
+                                if best_cl.as_ref().is_none_or(|b| (tot_e, span) < (b.0, b.1)) {
                                     best_cl = Some((tot_e, span, cand));
                                 }
                             }
@@ -771,7 +773,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_csr_syncmer_iupac_myers_rescues_short_54bp_16bp_ins_with_het_snps_and_gates_alu_noise() {
+    fn test_csr_syncmer_iupac_myers_rescues_short_54bp_16bp_ins_with_het_snps_and_gates_alu_noise()
+    {
         // Build a synthetic 400-bp contig with 2 IUPAC het SNPs (`R` = A|G, `Y` = C|T) + 16-bp insertion:
         let mut base = b"TGCA".repeat(100);
         for (i, b) in base.iter_mut().enumerate() {

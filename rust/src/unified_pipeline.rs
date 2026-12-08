@@ -310,7 +310,12 @@ fn expected_start_upstream_only(
 fn build_querents_by_tid<'a>(
     header: &bam::HeaderView,
     trees: &'a FxHashMap<String, coitrees::COITree<u32, u32>>,
-) -> Vec<Option<(&'a coitrees::COITree<u32, u32>, COITreeSortedQuerent<'a, u32, u32>)>> {
+) -> Vec<
+    Option<(
+        &'a coitrees::COITree<u32, u32>,
+        COITreeSortedQuerent<'a, u32, u32>,
+    )>,
+> {
     (0..header.target_count())
         .map(|tid| {
             let name = std::str::from_utf8(header.tid2name(tid)).unwrap_or("unknown");

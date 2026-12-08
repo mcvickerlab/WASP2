@@ -1735,10 +1735,7 @@ pub fn process_all_chromosomes_sequential(
 
 #[inline]
 fn is_valid_single_primary(read: &bam::Record) -> bool {
-    !read.is_unmapped()
-        && !read.is_paired()
-        && !read.is_secondary()
-        && !read.is_supplementary()
+    !read.is_unmapped() && !read.is_paired() && !read.is_secondary() && !read.is_supplementary()
 }
 
 pub fn swap_alleles_for_chrom_single(
@@ -1897,8 +1894,7 @@ pub fn process_all_chromosomes_sequential_single(
     let mut all_haplotypes: Vec<HaplotypeRead> = Vec::new();
     let mut combined_stats = RemapStats::default();
     for (chrom, chrom_variants) in variants_by_chrom.iter() {
-        let (haps, stats) =
-            swap_alleles_for_chrom_single(bam_path, chrom_variants, chrom, config)?;
+        let (haps, stats) = swap_alleles_for_chrom_single(bam_path, chrom_variants, chrom, config)?;
         all_haplotypes.extend(haps);
         combined_stats.pairs_processed += stats.pairs_processed;
         combined_stats.pairs_with_variants += stats.pairs_with_variants;

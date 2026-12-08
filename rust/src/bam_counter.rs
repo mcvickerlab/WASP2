@@ -687,7 +687,8 @@ pub fn harvest_combinatorics_bam_tags_py(
                 }
             }
 
-            if is_joint && !record_ws_is_zero(&record) && record.tid() >= 0 && record.seq_len() > 0 {
+            if is_joint && !record_ws_is_zero(&record) && record.tid() >= 0 && record.seq_len() > 0
+            {
                 if let Some(tid_map) = snvs_by_tid.get(&record.tid()) {
                     let seq = record.seq();
                     let mut qpos: usize = 0;
@@ -699,12 +700,15 @@ pub fn harvest_combinatorics_bam_tags_py(
                                     let pos1 = rpos0 + step + 1;
                                     if let Some((lid, rb, ab)) = tid_map.get(&pos1) {
                                         let key = (lid.clone(), qn_str.to_string());
-                                        if !pure_snv_calls.contains_key(&key) {
-                                            let base = seq[qpos + step as usize].to_ascii_uppercase();
+                                        if let std::collections::hash_map::Entry::Vacant(slot) =
+                                            pure_snv_calls.entry(key)
+                                        {
+                                            let base =
+                                                seq[qpos + step as usize].to_ascii_uppercase();
                                             if base == *rb {
-                                                pure_snv_calls.insert(key, false);
+                                                slot.insert(false);
                                             } else if base == *ab {
-                                                pure_snv_calls.insert(key, true);
+                                                slot.insert(true);
                                             }
                                         }
                                     }
@@ -731,7 +735,11 @@ pub fn harvest_combinatorics_bam_tags_py(
                 (
                     lid,
                     qn,
-                    if is_alt { "ALT".to_string() } else { "REF".to_string() },
+                    if is_alt {
+                        "ALT".to_string()
+                    } else {
+                        "REF".to_string()
+                    },
                     is_1a,
                 )
             })
@@ -744,7 +752,11 @@ pub fn harvest_combinatorics_bam_tags_py(
                 (
                     lid,
                     qn,
-                    if is_alt { "ALT".to_string() } else { "REF".to_string() },
+                    if is_alt {
+                        "ALT".to_string()
+                    } else {
+                        "REF".to_string()
+                    },
                 )
             })
             .collect();
@@ -771,7 +783,9 @@ mod tests {
                 .push_tag(b"SN", "chr1")
                 .push_tag(b"LN", 1000),
         );
-        header.push_comment(b"wasp2_combinatorics_provenance:{\"schema\":\"wasp2.combinatorics.bundle.v1\"}");
+        header.push_comment(
+            b"wasp2_combinatorics_provenance:{\"schema\":\"wasp2.combinatorics.bundle.v1\"}",
+        );
         {
             let mut writer = bam::Writer::from_path(&path, &header, bam::Format::Bam).unwrap();
             // Record 1: Indel-certified ALT read (`WI=chr1:101:A:ACGTACGT`, `WA=ALT`, `WS=0`) overlapping an uncertified SNP at 105:
