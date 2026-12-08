@@ -5,6 +5,7 @@ import typer
 
 from wasp2.cli import create_version_callback, verbosity_callback
 
+from .experimental_context_bb import EXPERIMENTAL_BANNER
 from .run_analysis import run_ai_analysis
 
 
@@ -26,6 +27,18 @@ class AnalysisModelChoice(str, Enum):
 class DispersionScopeChoice(str, Enum):
     per_donor = "per-donor"
     global_ = "global"
+
+
+class ContextCalibrationModeChoice(str, Enum):
+    matched_control = "matched-control"
+    loco_in_assay = "loco-in-assay"
+
+
+class CaptureOffsetModeChoice(str, Enum):
+    none = "none"
+    sidecar = "sidecar"
+    fixed_eta = "fixed-eta"
+    fixed_log_eta = "fixed-log-eta"
 
 
 def _get_analysis_deps() -> dict[str, str]:
@@ -206,7 +219,129 @@ def find_imbalance(
             help="Require a locked bundle manifest with this SHA-256 digest.",
         ),
     ] = None,
+    capture_offset_mode: Annotated[
+        CaptureOffsetModeChoice,
+        typer.Option(
+            "--capture-offset-mode",
+            help=(
+                "Experimental opt-in capture-offset mode (default 'none' leaves default significance "
+                "tests 100% unchanged): 'none', 'sidecar' (loads per-indel eta_capture_offset/se_log_eta), "
+                "'fixed-eta', or 'fixed-log-eta'."
+            ),
+        ),
+    ] = CaptureOffsetModeChoice.none,
+    capture_offset_file: Annotated[
+        str | None,
+        typer.Option(
+            "--capture-offset-file",
+            help="Sidecar TSV/JSON supplying per-indel eta_capture_offset (and optional se_log_eta) for --capture-offset-mode sidecar.",
+        ),
+    ] = None,
+    capture_offset_value: Annotated[
+        float | None,
+        typer.Option(
+            "--capture-offset-value",
+            help="Numeric eta (> 0) for --capture-offset-mode fixed-eta or log(eta) for fixed-log-eta.",
+        ),
+    ] = None,
+    experimental_context_calibration: Annotated[
+        bool,
+        typer.Option(
+            "--experimental-context-calibration",
+            help=(
+                f"[{EXPERIMENTAL_BANNER}] Enable experimental context-aware Beta-Binomial "
+                "null centering and predictive dispersion calibration for 1-20 bp indels "
+                "and canonical 1:1 SNPs."
+            ),
+        ),
+    ] = False,
+    reference: Annotated[
+        str | None,
+        typer.Option(
+            "--reference",
+            help="Indexed reference FASTA (.fai required) for --experimental-context-calibration.",
+        ),
+    ] = None,
+    calibration_mode: Annotated[
+        ContextCalibrationModeChoice | None,
+        typer.Option(
+            "--calibration-mode",
+            help=(
+                "Context calibration mode for --experimental-context-calibration: "
+                "'matched-control' (requires --matched-control-counts) or 'loco-in-assay'."
+            ),
+        ),
+    ] = None,
+    matched_control_counts: Annotated[
+        str | None,
+        typer.Option(
+            "--matched-control-counts",
+            help=(
+                "Matched gDNA or ChIP Input count TSV for "
+                "--calibration-mode matched-control."
+            ),
+        ),
+    ] = None,
+    anchor_dispersion_counts: Annotated[
+        str | None,
+        typer.Option(
+            "--anchor-dispersion-counts",
+            help=(
+                "Optional canonical 1:1 SNP count TSV used to anchor target-assay "
+                "Beta-Binomial dispersion under --experimental-context-calibration."
+            ),
+        ),
+    ] = None,
+    fixed_family_fdr: Annotated[
+        bool,
+        typer.Option(
+            "--fixed-family-fdr",
+            help=(
+                "Retain < min_count hypotheses in the Benjamini-Hochberg multiplicity "
+                "family with pval=1.0 under --experimental-context-calibration."
+            ),
+        ),
+    ] = False,
 ) -> None:
+    has_exp_opts = (
+        experimental_context_calibration
+        or reference is not None
+        or calibration_mode is not None
+        or matched_control_counts is not None
+        or anchor_dispersion_counts is not None
+        or fixed_family_fdr
+    )
+    if has_exp_opts:
+        try:
+            run_ai_analysis(
+                count_file=counts,
+                min_count=min,
+                model=model.value if model is not None else None,
+                pseudocount=pseudocount,
+                phased=phased,
+                out_file=out_file,
+                region_col=region_col,
+                groupby=groupby,
+                per_variant=per_variant,
+                scope=scope.value if scope is not None else None,
+                unit=unit.value if unit is not None else None,
+                dispersion_scope=dispersion_scope.value,
+                min_donor_observations=min_donor_observations,
+                expected_manifest_sha256=expected_manifest_sha256,
+                capture_offset_mode=capture_offset_mode.value,
+                capture_offset_file=capture_offset_file,
+                capture_offset_value=capture_offset_value,
+                experimental_context_calibration=experimental_context_calibration,
+                reference=reference,
+                calibration_mode=calibration_mode.value if calibration_mode is not None else None,
+                matched_control_counts=matched_control_counts,
+                anchor_dispersion_counts=anchor_dispersion_counts,
+                fixed_family_fdr=fixed_family_fdr,
+            )
+        except (ValueError, FileNotFoundError) as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        return
+
     run_ai_analysis(
         count_file=counts,
         min_count=min,
@@ -222,6 +357,9 @@ def find_imbalance(
         dispersion_scope=dispersion_scope.value,
         min_donor_observations=min_donor_observations,
         expected_manifest_sha256=expected_manifest_sha256,
+        capture_offset_mode=capture_offset_mode.value,
+        capture_offset_file=capture_offset_file,
+        capture_offset_value=capture_offset_value,
     )
 
 

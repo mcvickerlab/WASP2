@@ -231,6 +231,69 @@ Single-cell outputs contain ``region``, ``num_snps``, ``mu``, ``null_ll``,
 include aggregated count columns. Differential outputs replace ``mu`` with
 ``combined_mu``, ``mu1``, and ``mu2``.
 
+Experimental Context-Aware Beta-Binomial Calibration (``--experimental-context-calibration``)
+---------------------------------------------------------------------------------------------
+
+.. warning::
+
+   **EXPERIMENTAL — opt-in empirical calibration workflow; standard Beta-Binomial remains the default**
+
+   ``--experimental-context-calibration`` is an opt-in experimental workflow for
+   calibrating repeat-tract shorter-allele preference on scoped ``1–20 bp``
+   indels (and canonical ``1:1`` SNPs). Default ``wasp2-analyze`` commands
+   remain 100% unchanged when this flag is omitted.
+
+When testing high-depth chromatin or DNA assays containing repeat-tract indels,
+``wasp2-analyze find-imbalance --experimental-context-calibration`` annotates
+each site's sequence repeat architecture from ``--reference <genome.fa>`` and
+evaluates a context-centered, predictive-dispersion Beta-Binomial likelihood
+ratio test (preserving WASP2's ``mu = mu_REF`` polarity and conventional
+Benjamini-Hochberg ``fdr_pval``):
+
+* **Mode A — Independent Matched-Control Calibration**
+  (``--calibration-mode matched-control --matched-control-counts <gdna_or_input.tsv>``):
+  Fits hierarchical Empirical-Bayes shrunk stratum null means
+  :math:`\hat{\mu}_{0,\mathrm{REF}}(c)` across
+  ``(direction x copy_repeat x tract_bin_5 x motif_group)``, ``deff``-adjusted
+  control effective sample sizes :math:`N_{\mathrm{eff,ctrl}}`, and Tarone
+  Fisher-weighted locus-bootstrap ``UCB95`` control baseline overdispersion
+  :math:`\hat{\rho}_{\mathrm{ctrl,UCB95},c}`. Target dispersion
+  :math:`\hat{\rho}_{\mathrm{target}}` can be anchored on external canonical
+  SNPs via ``--anchor-dispersion-counts <snv_counts.tsv>`` or fitted via
+  stratum-centered Beta-Binomial MLE on the target observations.
+* **Mode B — In-Assay Leave-One-Chromosome-Out Calibration**
+  (``--calibration-mode loco-in-assay``):
+  For single-sample assays lacking matched genomic DNA or ChIP Input controls,
+  estimates stratum baseline shifts and centered dispersion on chromosome
+  :math:`k` strictly from the other chromosomes :math:`\neq k` using symmetric
+  trimmed + Huber Empirical-Bayes estimation, with a zero-in-contig-leakage
+  fallback guard when fewer than two out-of-contig chromosomes or insufficient
+  stratum counts are available.
+
+.. code-block:: bash
+
+   # Mode A: Calibrate against matched genomic DNA or ChIP Input counts
+   wasp2-analyze find-imbalance \
+     indel_counts.tsv \
+     --experimental-context-calibration \
+     --reference genome.fa \
+     --calibration-mode matched-control \
+     --matched-control-counts gdna_indel_counts.tsv \
+     --out_file ai_calibrated.tsv
+
+   # Mode B: Cross-fitted Leave-One-Chromosome-Out (LOCO) in-assay calibration
+   wasp2-analyze find-imbalance \
+     indel_counts.tsv \
+     --experimental-context-calibration \
+     --reference genome.fa \
+     --calibration-mode loco-in-assay \
+     --out_file ai_loco.tsv
+
+Every run writes ``<out_prefix>.context_calibration_audit.json`` containing the
+experimental banner, fitted stratum parameters, dispersion provenance, and
+summary discovery counts. ``--scope per-donor`` and single-cell commands are
+rejected fail-closed with ``--experimental-context-calibration``.
+
 Next Steps
 ----------
 

@@ -387,17 +387,19 @@ def _load_counts(
         raise ValueError("SNV positions must be one-based")
     invalid_alleles = (
         frame["ref"].eq(frame["alt"])
-        | frame["ref"].str.len().ne(1)
-        | frame["alt"].str.len().ne(1)
+        | ~frame["ref"].str.fullmatch(r"[ACGTacgt]+")
+        | ~frame["alt"].str.fullmatch(r"[ACGTacgt]+")
         | frame["alt"].str.contains(",", regex=False)
     )
     if invalid_alleles.any():
-        raise ValueError("Donor-local analysis requires biallelic SNV observations")
+        raise ValueError("Donor-local analysis requires biallelic ACGT variant observations")
 
-    site_identity = ["donor_id", "chrom", "pos"]
+    frame["_is_indel"] = (frame["ref"].str.len() != 1) | (frame["alt"].str.len() != 1)
+    site_identity = ["donor_id", "chrom", "pos", "_is_indel"]
     allele_conflict = _first_conflicting_group(frame, site_identity, ["ref", "alt"])
+    frame = frame.drop(columns=["_is_indel"])
     if allele_conflict is not None:
-        donor_id, chrom, pos = allele_conflict
+        donor_id, chrom, pos, _is_ind = allele_conflict
         raise ValueError(f"Conflicting alleles for donor/SNV {donor_id} {chrom}:{pos}")
 
     if has_snv_id:
@@ -866,7 +868,12 @@ def _format_donor_results(
             expected_alt_count=("alt_count", "sum"),
             expected_snp_count=("pos", "size"),
         )
-        annotations["region"] = annotations["chrom"] + "_" + annotations["pos"].astype(str)
+        base_reg = annotations["chrom"] + "_" + annotations["pos"].astype(str)
+        dup_pos = annotations.duplicated(subset=["chrom", "pos"], keep=False)
+        annotations["region"] = base_reg.where(
+            ~dup_pos,
+            base_reg + "_" + annotations["ref"].astype(str) + "_" + annotations["alt"].astype(str),
+        )
         results = annotations.merge(results, on="region", how="inner", validate="one_to_one")
         if len(results) != len(annotations):
             raise RuntimeError(f"Rust omitted eligible SNV results for donor {donor_id}")
