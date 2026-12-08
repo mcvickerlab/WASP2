@@ -232,8 +232,12 @@ def test_joint_and_indel_cli_end_to_end(tmp_path: Path, constructor: str, bg_pol
     snv_hap_alt = chr1_ref[:snv_pos0] + snv_alt + chr1_ref[snv_pos0 + 1 :]
     for i in range(3):
         st = 360 + i * 3
-        fastq_pairs.append((f"snv_ref_{i}", chr1_ref[st : st + 90], rc_seq(chr1_ref[st + 70 : st + 160])))
-        fastq_pairs.append((f"snv_alt_{i}", snv_hap_alt[st : st + 90], rc_seq(snv_hap_alt[st + 70 : st + 160])))
+        fastq_pairs.append(
+            (f"snv_ref_{i}", chr1_ref[st : st + 90], rc_seq(chr1_ref[st + 70 : st + 160]))
+        )
+        fastq_pairs.append(
+            (f"snv_alt_{i}", snv_hap_alt[st : st + 90], rc_seq(snv_hap_alt[st + 70 : st + 160]))
+        )
 
     # 3) Indel pairs at `ins_pos0 = 1500` (offset in `hap0_ins`/`hap1_ref`: `ins` is at index `200`):
     #    - 4 enclosing REF pairs (`1A` + `1B`)
@@ -358,7 +362,16 @@ def test_joint_and_indel_cli_end_to_end(tmp_path: Path, constructor: str, bg_pol
     assert res_cnt.exit_code == 0, res_cnt.output
 
     df_primary = pl.read_csv(counts_tsv, separator="\t")
-    assert df_primary.columns == ["chrom", "pos", "ref", "alt", "GT", "ref_count", "alt_count", "other_count"]
+    assert df_primary.columns == [
+        "chrom",
+        "pos",
+        "ref",
+        "alt",
+        "GT",
+        "ref_count",
+        "alt_count",
+        "other_count",
+    ]
 
     # Check SNV row (`pos = 401`): 3 REF, 3 ALT
     snv_row = df_primary.filter(pl.col("pos") == snv_pos0 + 1).row(0, named=True)
@@ -406,7 +419,9 @@ def test_joint_and_indel_cli_end_to_end(tmp_path: Path, constructor: str, bg_pol
     assert ai_df.height >= 2
 
 
-def test_bam_unclipped_fallback_accepts_unclipped_and_fails_closed_on_hardclip(tmp_path: Path) -> None:
+def test_bam_unclipped_fallback_accepts_unclipped_and_fails_closed_on_hardclip(
+    tmp_path: Path,
+) -> None:
     """Verify `--bam-unclipped-fallback` works without FASTQs and rejects hard-clipped templates."""
     chr1_ref = _make_deterministic_seq(1200, seed=303)
     del_pos0 = 500
@@ -573,18 +588,30 @@ def test_real_bwa_mem_joint_with_bed_regions_and_1a_1b_modes(tmp_path: Path) -> 
     pairs: list[tuple[str, str, str]] = []
     for i in range(3):
         s0 = snv_pos0 - 40 + i * 3
-        pairs.append((f"bwa_snv_r_{i}", chr1_ref[s0 : s0 + 100], rc_seq(chr1_ref[s0 + 80 : s0 + 180])))
-        pairs.append((f"bwa_snv_a_{i}", snv_hap_alt[s0 : s0 + 100], rc_seq(snv_hap_alt[s0 + 80 : s0 + 180])))
+        pairs.append(
+            (f"bwa_snv_r_{i}", chr1_ref[s0 : s0 + 100], rc_seq(chr1_ref[s0 + 80 : s0 + 180]))
+        )
+        pairs.append(
+            (f"bwa_snv_a_{i}", snv_hap_alt[s0 : s0 + 100], rc_seq(snv_hap_alt[s0 + 80 : s0 + 180]))
+        )
 
     for i in range(4):
         i0 = ins_pos0 - 45 + i * 4
-        pairs.append((f"bwa_ind_r_{i}", chr1_ref[i0 : i0 + 100], rc_seq(chr1_ref[i0 + 95 : i0 + 195])))
-        pairs.append((f"bwa_ind_a_{i}", ins_hap_alt[i0 : i0 + 100], rc_seq(ins_hap_alt[i0 + 95 : i0 + 195])))
+        pairs.append(
+            (f"bwa_ind_r_{i}", chr1_ref[i0 : i0 + 100], rc_seq(chr1_ref[i0 + 95 : i0 + 195]))
+        )
+        pairs.append(
+            (f"bwa_ind_a_{i}", ins_hap_alt[i0 : i0 + 100], rc_seq(ins_hap_alt[i0 + 95 : i0 + 195]))
+        )
     # Plus 2 interior ALT reads starting inside the 13 bp insertion (`1B-only`):
     for i in range(2):
         i_int = ins_pos0 + 3 + i
         pairs.append(
-            (f"bwa_ind_a_int_{i}", ins_hap_alt[i_int : i_int + 100], rc_seq(ins_hap_alt[i_int + 70 : i_int + 170]))
+            (
+                f"bwa_ind_a_int_{i}",
+                ins_hap_alt[i_int : i_int + 100],
+                rc_seq(ins_hap_alt[i_int + 70 : i_int + 170]),
+            )
         )
 
     fq1 = tmp_path / "R1.fq"
@@ -692,7 +719,9 @@ def test_real_bwa_mem_joint_with_bed_regions_and_1a_1b_modes(tmp_path: Path) -> 
     assert (ind_1a["ref_count"], ind_1a["alt_count"]) == (4, 4)
 
 
-def test_incomplete_search_missing_queries_and_unenumerated_mapq0_fail_closed(tmp_path: Path) -> None:
+def test_incomplete_search_missing_queries_and_unenumerated_mapq0_fail_closed(
+    tmp_path: Path,
+) -> None:
     """Verify missing counterfactual records and unenumerated `MAPQ == 0` alignments fail closed."""
     chr1_ref = _make_deterministic_seq(1600, seed=404)
     ins_pos0 = 700
@@ -755,10 +784,14 @@ def test_incomplete_search_missing_queries_and_unenumerated_mapq0_fail_closed(tm
         ["filter-remapped", str(empty_rem), "--json", str(bundle_json), "-o", str(filt_trunc)],
     )
     assert res_tr.exit_code == 0, res_tr.output
-    tr_audit = json.loads((out_dir / "trunc_filt.indel_filter_audit.json").read_text(encoding="utf-8"))
+    tr_audit = json.loads(
+        (out_dir / "trunc_filt.indel_filter_audit.json").read_text(encoding="utf-8")
+    )
     assert tr_audit["accepted_indel_fragments"] == 0
     assert (
-        tr_audit["dispositions"]["not_accepted:mapper_search_incomplete:missing_remapped_query_mates"]
+        tr_audit["dispositions"][
+            "not_accepted:mapper_search_incomplete:missing_remapped_query_mates"
+        ]
         == 1
     )
 
@@ -790,10 +823,14 @@ def test_incomplete_search_missing_queries_and_unenumerated_mapq0_fail_closed(tm
         ],
     )
     assert res_mq0.exit_code == 0, res_mq0.output
-    mq0_audit = json.loads((out_dir / "mq0_filt.indel_filter_audit.json").read_text(encoding="utf-8"))
+    mq0_audit = json.loads(
+        (out_dir / "mq0_filt.indel_filter_audit.json").read_text(encoding="utf-8")
+    )
     assert mq0_audit["accepted_indel_fragments"] == 0
     assert (
-        mq0_audit["dispositions"]["not_accepted:mapper_search_incomplete:unenumerated_mapq0_multimapper"]
+        mq0_audit["dispositions"][
+            "not_accepted:mapper_search_incomplete:unenumerated_mapq0_multimapper"
+        ]
         == 1
     )
 
@@ -1006,13 +1043,14 @@ def test_adjacent_990bp_focal_indels_disjoint_cluster_ownership(tmp_path: Path) 
     clusters = parsed["clusters"]
     assert len(clusters) == 2
     assert clusters[0]["capture_hi0"] < clusters[1]["capture_lo0"]
-    assert clusters[0]["focal_locus_ids"] == [f"chr1:{p1 + 1}:{chr1_ref[p1]}:{chr1_ref[p1]}ACGTACGT"]
-    assert clusters[1]["focal_locus_ids"] == [f"chr1:{p2 + 1}:{chr1_ref[p2]}:{chr1_ref[p2]}TGCATGCA"]
+    assert clusters[0]["focal_locus_ids"] == [
+        f"chr1:{p1 + 1}:{chr1_ref[p1]}:{chr1_ref[p1]}ACGTACGT"
+    ]
+    assert clusters[1]["focal_locus_ids"] == [
+        f"chr1:{p2 + 1}:{chr1_ref[p2]}:{chr1_ref[p2]}TGCATGCA"
+    ]
     # Each cluster still includes the neighbor inside `[window_start0, window_end0)` as non-focal background (`s[5] == False`):
     c0_by_pos = {int(s[0]): bool(s[5]) for s in clusters[0]["sites"]}
     c1_by_pos = {int(s[0]): bool(s[5]) for s in clusters[1]["sites"]}
     assert c0_by_pos == {p1: True, p2: False}
     assert c1_by_pos == {p1: False, p2: True}
-
-
-

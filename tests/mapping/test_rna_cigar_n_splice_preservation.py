@@ -16,7 +16,6 @@ import pytest
 from mapping.run_mapping import run_make_remap_reads, run_make_remap_reads_unified, run_wasp_filt
 
 
-
 def _tool_env() -> dict[str, str]:
     env = os.environ.copy()
     return env
@@ -139,7 +138,7 @@ def test_cigar_n_intronic_snvs_stay_in_keep_bam_and_mixed_pairs_swap_exonic_snvs
     """
     monkeypatch.setenv("PATH", _tool_env()["PATH"])
     clen = 25000
-    chroms = [(f"chr_err{i+1}", clen) for i in range(len(ERR1050079_SPECS))] + [
+    chroms = [(f"chr_err{i + 1}", clen) for i in range(len(ERR1050079_SPECS))] + [
         ("chr_mixed_and_order", clen)
     ]
     seqs = {c: _det_seq(ln, seed=8300 + i) for i, (c, ln) in enumerate(chroms)}
@@ -150,7 +149,7 @@ def test_cigar_n_intronic_snvs_stay_in_keep_bam_and_mixed_pairs_swap_exonic_snvs
     pair_specs = []
 
     for idx, (qn, f1, s1, c1, f2, s2, c2, snvs0) in enumerate(ERR1050079_SPECS):
-        cname = f"chr_err{idx+1}"
+        cname = f"chr_err{idx + 1}"
         for p0 in snvs0:
             rb = seqs[cname][p0]
             ab = {"A": "G", "G": "A", "C": "T", "T": "C"}[rb]

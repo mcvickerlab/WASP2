@@ -123,4 +123,6 @@ def test_default_find_imbalance_zero_ulp_invariance(tmp_path: Path) -> None:
             if col in df_def.columns:
                 a = df_def[col].to_numpy()
                 b = df_base[col].to_numpy()
-                assert np.array_equal(a.view(np.uint64), b.view(np.uint64)), f"CLI ULP drift in {col}"
+                assert np.array_equal(a.view(np.uint64), b.view(np.uint64)), (
+                    f"CLI ULP drift in {col}"
+                )

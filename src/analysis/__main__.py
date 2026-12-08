@@ -276,10 +276,7 @@ def find_imbalance(
         str | None,
         typer.Option(
             "--matched-control-counts",
-            help=(
-                "Matched gDNA or ChIP Input count TSV for "
-                "--calibration-mode matched-control."
-            ),
+            help=("Matched gDNA or ChIP Input count TSV for --calibration-mode matched-control."),
         ),
     ] = None,
     anchor_dispersion_counts: Annotated[

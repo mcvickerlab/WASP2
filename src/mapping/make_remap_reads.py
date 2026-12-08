@@ -263,7 +263,9 @@ def _write_remap_bam_rust_multi_single(
             for fq_path in fq_files:
                 with open(fq_path, "rb") as infile:
                     shutil.copyfileobj(infile, outfile)
-        success(f"Rust multi-sample single-end remapper: {total_reads:,} reads → {total_haps:,} haplotypes")
+        success(
+            f"Rust multi-sample single-end remapper: {total_reads:,} reads → {total_haps:,} haplotypes"
+        )
         print_file_path("FASTQ output", fq_out)
 
 

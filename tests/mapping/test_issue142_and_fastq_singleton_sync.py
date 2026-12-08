@@ -16,7 +16,6 @@ from counting.run_counting import run_count_variants
 from mapping.run_mapping import run_make_remap_reads, run_make_remap_reads_unified, run_wasp_filt
 
 
-
 def _tool_env() -> dict[str, str]:
     env = os.environ.copy()
     return env
@@ -39,7 +38,12 @@ def _det_seq(length: int, seed: int) -> str:
     return "".join(out)
 
 
-def _write_vcf_gz(vcf_gz: Path, contigs: list[tuple[str, int]], rows: list[tuple], samples: list[str] | None = None) -> None:
+def _write_vcf_gz(
+    vcf_gz: Path,
+    contigs: list[tuple[str, int]],
+    rows: list[tuple],
+    samples: list[str] | None = None,
+) -> None:
     if samples is None:
         samples = ["S1"]
     vcf_txt = vcf_gz.with_suffix("")
@@ -62,7 +66,7 @@ def _fastq_records(fq_path: Path) -> list[tuple[str, str, str]]:
     if not fq_path.exists() or fq_path.stat().st_size == 0:
         return []
     recs = []
-    with open(fq_path, "r", encoding="utf-8") as fh:
+    with open(fq_path, encoding="utf-8") as fh:
         while True:
             h = fh.readline()
             if not h:
@@ -333,7 +337,9 @@ def test_singletons_duplicate_same_mates_and_secondary_alignments_never_corrupt_
     # 1. Single-sample multi-pass
     m1 = tmp_path / "m1"
     m1.mkdir()
-    run_make_remap_reads(bam_file=str(bam_in), variant_file=str(vcf_1s), samples=["S1"], out_dir=str(m1))
+    run_make_remap_reads(
+        bam_file=str(bam_in), variant_file=str(vcf_1s), samples=["S1"], out_dir=str(m1)
+    )
     r1_1 = _fastq_records(m1 / "edge_swapped_alleles_r1.fq")
     r2_1 = _fastq_records(m1 / "edge_swapped_alleles_r2.fq")
     assert [h[:-2] for h, _, _ in r1_1] == [h[:-2] for h, _, _ in r2_1]

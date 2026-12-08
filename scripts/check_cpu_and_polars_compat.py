@@ -41,7 +41,9 @@ def inspect_cpu_and_rustflags(
     has_fma: bool | None = None
 
     if system == "Linux" and machine in {"x86_64", "amd64"} and cpuinfo_path.is_file():
-        flags = parse_linux_cpuinfo_flags(cpuinfo_path.read_text(encoding="utf-8", errors="replace"))
+        flags = parse_linux_cpuinfo_flags(
+            cpuinfo_path.read_text(encoding="utf-8", errors="replace")
+        )
         has_avx2 = "avx2" in flags
         has_bmi2 = "bmi2" in flags
         has_fma = "fma" in flags

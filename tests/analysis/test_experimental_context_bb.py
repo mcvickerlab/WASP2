@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import numpy as np
@@ -295,7 +296,9 @@ def test_mode_a_matched_control_eliminates_high_depth_null_false_discoveries(
             # Insertion repeat (mu0_ref = 0.60)
             uid += 1
             rc_ctrl2 = int(rng.binomial(120, 0.60))
-            ctrl_lines.append(f"{chrom}\t2501\tG\tGT\t{rc_ctrl2}\t{120 - rc_ctrl2}\tins_rep_{uid}\n")
+            ctrl_lines.append(
+                f"{chrom}\t2501\tG\tGT\t{rc_ctrl2}\t{120 - rc_ctrl2}\tins_rep_{uid}\n"
+            )
             rc_tgt2 = int(rng.binomial(320, 0.60))
             tgt_lines.append(f"{chrom}\t2501\tG\tGT\t{rc_tgt2}\t{320 - rc_tgt2}\tins_rep_{uid}\n")
 
@@ -637,7 +640,10 @@ def test_fixed_family_fdr_mode_retains_low_count_hypotheses_with_pval_one(tmp_pa
     assert float(df_ff.loc["low_1", "pval"]) == 1.0
     assert float(df_ff.loc["low_2", "pval"]) == 1.0
     # Top discovery's BH q-value scales by 4 / 2 = 2.0x in fixed-family mode!
-    assert abs(float(df_ff.loc["high_1", "fdr_pval"]) - 2.0 * float(df_std.loc["high_1", "fdr_pval"])) < 1e-12
+    assert (
+        abs(float(df_ff.loc["high_1", "fdr_pval"]) - 2.0 * float(df_std.loc["high_1", "fdr_pval"]))
+        < 1e-12
+    )
 
 
 def test_cli_fail_closed_scope_guards(tmp_path: Path) -> None:
@@ -651,7 +657,8 @@ def test_cli_fail_closed_scope_guards(tmp_path: Path) -> None:
 
     r_help = runner.invoke(analysis_cli.app, ["find-imbalance", "--help"])
     assert r_help.exit_code == 0
-    flat_help = " ".join(r_help.output.replace("│", " ").split())
+    clean_help = re.sub(r"\x1b\[[0-9;]*m", "", r_help.output)
+    flat_help = " ".join(clean_help.replace("│", " ").split())
     assert "--experimental-context-calibration" in flat_help
     assert EXPERIMENTAL_BANNER in flat_help
 

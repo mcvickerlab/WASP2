@@ -44,7 +44,9 @@ def _write_indexed_fasta(path: Path, contigs: dict[str, str]) -> Path:
     return path
 
 
-def _write_phased_vcf(path: Path, chrom: str, pos1: int, ref: str, alt: str, sample: str = "S1") -> Path:
+def _write_phased_vcf(
+    path: Path, chrom: str, pos1: int, ref: str, alt: str, sample: str = "S1"
+) -> Path:
     text = (
         "##fileformat=VCFv4.2\n"
         f"##contig=<ID={chrom},length=20000>\n"
@@ -115,7 +117,12 @@ def test_single_end_indel_make_filter_count_e2e(
 
     raw_sam = tmp_path / f"{label}_orig.sam"
     with raw_sam.open("wb") as os_h:
-        subprocess.run([bwa_exe, "mem", "-M", str(ref_fa), str(fq1)], stdout=os_h, stderr=subprocess.DEVNULL, check=True)
+        subprocess.run(
+            [bwa_exe, "mem", "-M", str(ref_fa), str(fq1)],
+            stdout=os_h,
+            stderr=subprocess.DEVNULL,
+            check=True,
+        )
     orig_bam = tmp_path / f"{label}_orig.bam"
     pysam.sort("-o", str(orig_bam), str(raw_sam))
     pysam.index(str(orig_bam))
@@ -141,7 +148,17 @@ def test_single_end_indel_make_filter_count_e2e(
     rem_sam = tmp_path / f"{label}_remap.sam"
     with rem_sam.open("wb") as os_h:
         subprocess.run(
-            [bwa_exe, "mem", "-M", "-h", "64,64", "-L", "5,5", str(ref_fa), str(bundle["remap_fq1"])],
+            [
+                bwa_exe,
+                "mem",
+                "-M",
+                "-h",
+                "64,64",
+                "-L",
+                "5,5",
+                str(ref_fa),
+                str(bundle["remap_fq1"]),
+            ],
             stdout=os_h,
             stderr=subprocess.DEVNULL,
             check=True,
@@ -192,7 +209,11 @@ def test_single_end_paralog_decoy_is_rejected(tmp_path: Path) -> None:
     ref_seq = base_seq[:pos0] + ref_al + base_seq[pos0 + len(ref_al) :]
     alt_hap = base_seq[:pos0] + alt_al + base_seq[pos0 + len(ref_al) :]
     # Exact paralog decoy on chr2 matching the ALT allele haplotype window
-    decoy_seq = _make_nonrepetitive_seq(1000, seed=99) + alt_hap[pos0 - 250 : pos0 + 250] + _make_nonrepetitive_seq(1000, seed=199)
+    decoy_seq = (
+        _make_nonrepetitive_seq(1000, seed=99)
+        + alt_hap[pos0 - 250 : pos0 + 250]
+        + _make_nonrepetitive_seq(1000, seed=199)
+    )
 
     ref_fa = _write_indexed_fasta(tmp_path / "paralog.fa", {"chr1": ref_seq, "chr2": decoy_seq})
     subprocess.run([bwa_exe, "index", str(ref_fa)], check=True, capture_output=True)
@@ -204,7 +225,12 @@ def test_single_end_paralog_decoy_is_rejected(tmp_path: Path) -> None:
 
     raw_sam = tmp_path / "paralog_orig.sam"
     with raw_sam.open("wb") as os_h:
-        subprocess.run([bwa_exe, "mem", "-M", str(ref_fa), str(fq1)], stdout=os_h, stderr=subprocess.DEVNULL, check=True)
+        subprocess.run(
+            [bwa_exe, "mem", "-M", str(ref_fa), str(fq1)],
+            stdout=os_h,
+            stderr=subprocess.DEVNULL,
+            check=True,
+        )
     orig_bam = tmp_path / "paralog_orig.bam"
     pysam.sort("-o", str(orig_bam), str(raw_sam))
     pysam.index(str(orig_bam))
@@ -224,7 +250,17 @@ def test_single_end_paralog_decoy_is_rejected(tmp_path: Path) -> None:
     rem_sam = tmp_path / "paralog_remap.sam"
     with rem_sam.open("wb") as os_h:
         subprocess.run(
-            [bwa_exe, "mem", "-M", "-h", "64,64", "-L", "5,5", str(ref_fa), str(bundle["remap_fq1"])],
+            [
+                bwa_exe,
+                "mem",
+                "-M",
+                "-h",
+                "64,64",
+                "-L",
+                "5,5",
+                str(ref_fa),
+                str(bundle["remap_fq1"]),
+            ],
             stdout=os_h,
             stderr=subprocess.DEVNULL,
             check=True,

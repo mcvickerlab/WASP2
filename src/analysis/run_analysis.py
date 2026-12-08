@@ -9,7 +9,7 @@ from __future__ import annotations
 import logging
 from csv import reader
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 import pandas as pd
 
@@ -188,9 +188,7 @@ def _load_capture_offset_rows(
         with sidecar_p.open("r", encoding="utf-8") as sf:
             rdr = csv.DictReader(sf, delimiter="\t")
             if rdr.fieldnames is None or "eta_capture_offset" not in rdr.fieldnames:
-                raise ValueError(
-                    f"Sidecar {sidecar_p} lacks required 'eta_capture_offset' column"
-                )
+                raise ValueError(f"Sidecar {sidecar_p} lacks required 'eta_capture_offset' column")
             for row in rdr:
                 eta_raw = (row.get("eta_capture_offset") or "").strip()
                 if not eta_raw or eta_raw.lower() in ("na", "none", "null"):
@@ -199,7 +197,11 @@ def _load_capture_offset_rows(
                 if not math.isfinite(eta_f) or eta_f <= 0.0:
                     raise ValueError(f"Invalid eta_capture_offset {eta_raw!r} in {sidecar_p}")
                 se_raw = (row.get("se_log_eta") or "").strip()
-                se_f = float(se_raw) if se_raw and se_raw.lower() not in ("na", "none", "null") else 0.0
+                se_f = (
+                    float(se_raw)
+                    if se_raw and se_raw.lower() not in ("na", "none", "null")
+                    else 0.0
+                )
                 rows_out.append(
                     (
                         str(row["chrom"]),
@@ -233,9 +235,7 @@ def _load_capture_offset_rows(
             if len(r_s) != len(a_s):
                 # `[MEDIUM-5]` Fix: Orient longer-over-shorter physical `eta` by `sign(|alt| - |ref|)`:
                 eta_oriented = eta_fixed if len(a_s) > len(r_s) else (1.0 / eta_fixed)
-                rows_fixed.append(
-                    (str(row["chrom"]), int(row["pos"]), r_s, a_s, eta_oriented, 0.0)
-                )
+                rows_fixed.append((str(row["chrom"]), int(row["pos"]), r_s, a_s, eta_oriented, 0.0))
     return rows_fixed
 
 

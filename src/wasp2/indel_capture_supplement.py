@@ -119,10 +119,7 @@ def _compute_homologous_envelope_bounds(
     while pre < mlen and ref_slice[pre] == alt_slice[pre]:
         pre += 1
     suf = 0
-    while (
-        suf < mlen
-        and ref_slice[len(ref_slice) - 1 - suf] == alt_slice[len(alt_slice) - 1 - suf]
-    ):
+    while suf < mlen and ref_slice[len(ref_slice) - 1 - suf] == alt_slice[len(alt_slice) - 1 - suf]:
         suf += 1
     del_len = max(0, len(ref_al) - len(alt_al))
     env_lo0 = lo + min(pre, len(ref_slice) - del_len - suf)
@@ -456,7 +453,19 @@ def supplement_uncaptured_fastq_pairs(
                 as_sc = int(tok[5:])
                 break
         hits_by_qn_contig[(qn, cname)].append(
-            (is_m1, is_rev, pos0, pos0 + ref_span, l_clip, r_clip, seq_len, as_sc, mate_unm, rnext, pnext0)
+            (
+                is_m1,
+                is_rev,
+                pos0,
+                pos0 + ref_span,
+                l_clip,
+                r_clip,
+                seq_len,
+                as_sc,
+                mate_unm,
+                rnext,
+                pnext0,
+            )
         )
     rc = proc.wait()
     bwa_s = time.monotonic() - tb0
@@ -713,21 +722,24 @@ def build_focal_patch_v2_fasta_and_csr_specs(
 
                 def _assemble_patch_seq_and_segments(
                     events_in: list[tuple[int, int, str]],
+                    _lo: int = lo,
+                    _fp0: int = fp0,
+                    _raw_slice: str = raw_slice,
                 ) -> tuple[str, tuple[tuple[int, int, bool], ...], int]:
                     parts_out: list[str] = []
                     segs_out: list[tuple[int, int, bool]] = []
-                    cur_p_loc = lo
+                    cur_p_loc = _lo
                     patch_cur = 0
-                    focal_patch_rel = max(0, fp0 - lo)
+                    focal_patch_rel = max(0, _fp0 - _lo)
                     for ep0, erlen, erep in events_in:
                         if ep0 < cur_p_loc:
                             continue
-                        flank_s = raw_slice[cur_p_loc - lo : ep0 - lo]
+                        flank_s = _raw_slice[cur_p_loc - _lo : ep0 - _lo]
                         if flank_s:
                             segs_out.append((patch_cur, cur_p_loc, False))
                             parts_out.append(flank_s)
                             patch_cur += len(flank_s)
-                        if ep0 == fp0:
+                        if ep0 == _fp0:
                             focal_patch_rel = patch_cur
                         if erep:
                             if len(erep) > erlen:
@@ -740,7 +752,7 @@ def build_focal_patch_v2_fasta_and_csr_specs(
                             parts_out.append(erep)
                             patch_cur += len(erep)
                         cur_p_loc = ep0 + erlen
-                    tail_s = raw_slice[cur_p_loc - lo :]
+                    tail_s = _raw_slice[cur_p_loc - _lo :]
                     if tail_s:
                         segs_out.append((patch_cur, cur_p_loc, False))
                         parts_out.append(tail_s)
@@ -779,7 +791,11 @@ def build_focal_patch_v2_fasta_and_csr_specs(
 
                 # 1) Build IUPAC micro-DAG (`<= 4` proximal het non-focal indels within `<= 150 bp` -> `<= 16` paths; all het SNPs IUPAC-masked!):
                 het_indel_idxs = sorted(
-                    [idx for idx, s in enumerate(non_focal_sites) if len(s[2]) > 1 and s[3] and abs(s[0] - fp0) <= 150],
+                    [
+                        idx
+                        for idx, s in enumerate(non_focal_sites)
+                        if len(s[2]) > 1 and s[3] and abs(s[0] - fp0) <= 150
+                    ],
                     key=lambda idx: (abs(non_focal_sites[idx][0] - fp0), non_focal_sites[idx][0]),
                 )[:4]
                 for al_lbl, foc_seq, is_alt_flag in (("REF", ref_al, False), ("ALT", alt_al, True)):
@@ -829,7 +845,11 @@ def build_focal_patch_v2_fasta_and_csr_specs(
 
                 # 2) Build canonical ACGT micro-DAG for streamed BWA (`1/1` fixed + up to `<= 4` proximal het sites -> `<= 16` paths):
                 prox_het_idxs = sorted(
-                    [idx for idx, s in enumerate(non_focal_sites) if len(s[2]) > 1 and abs(s[0] - fp0) <= 150],
+                    [
+                        idx
+                        for idx, s in enumerate(non_focal_sites)
+                        if len(s[2]) > 1 and abs(s[0] - fp0) <= 150
+                    ],
                     key=lambda idx: (abs(non_focal_sites[idx][0] - fp0), non_focal_sites[idx][0]),
                 )[:4]
                 for al_lbl, foc_seq in (("REF", ref_al), ("ALT", alt_al)):
@@ -848,7 +868,9 @@ def build_focal_patch_v2_fasta_and_csr_specs(
                             elif idx_s in choice_map:
                                 events_b.append((p0_s, len(r_s), choice_map[idx_s]))
                         events_b.sort(key=lambda x: x[0])
-                        seq_b_built, segs_b_built, foc_rel_b = _assemble_patch_seq_and_segments(events_b)
+                        seq_b_built, segs_b_built, foc_rel_b = _assemble_patch_seq_and_segments(
+                            events_b
+                        )
                         bwa_seqs_map.setdefault(seq_b_built, (segs_b_built, foc_rel_b))
 
                     env_l_pad = fp0 - min(fp0, env_lo0)

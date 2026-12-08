@@ -31,7 +31,6 @@ import inspect
 import json
 import math
 import os
-import pickle
 import shutil
 import subprocess
 import tempfile
@@ -133,6 +132,7 @@ def _is_primary_mate_unenumerated_9c1c(rec: pysam.AlignedSegment, sec_cnt: int) 
         return False
     return mapq == 0
 
+
 RC_TABLE = str.maketrans("ACGTNacgtn", "TGCANtgcan")
 
 
@@ -154,11 +154,20 @@ def sha256_file(path: str | Path) -> str:
     p = Path(path)
     st = os.stat(p)
     if st.st_size >= _LARGE_SHA256_THRESHOLD_BYTES:
-        key = (int(st.st_dev), int(st.st_ino), int(st.st_size), int(st.st_mtime_ns), int(st.st_ctime_ns))
+        key = (
+            int(st.st_dev),
+            int(st.st_ino),
+            int(st.st_size),
+            int(st.st_mtime_ns),
+            int(st.st_ctime_ns),
+        )
         hit = _LARGE_FILE_SHA256_CACHE.get(key)
         if hit is not None:
             return hit
-        sidecar = Path(tempfile.gettempdir()) / f"wasp2_ref_sha256_{st.st_dev}_{st.st_ino}_{st.st_size}_{st.st_mtime_ns}_{st.st_ctime_ns}.hex"
+        sidecar = (
+            Path(tempfile.gettempdir())
+            / f"wasp2_ref_sha256_{st.st_dev}_{st.st_ino}_{st.st_size}_{st.st_mtime_ns}_{st.st_ctime_ns}.hex"
+        )
         if sidecar.is_file():
             cached_hex = sidecar.read_text(encoding="ascii").strip()
             if len(cached_hex) == 64:
@@ -268,10 +277,10 @@ def _extract_uncaptured_fastq_for_supplement(
             if not h1 or not h2:
                 break
             s1 = f1.readline()
-            p1 = f1.readline()
+            f1.readline()
             q1 = f1.readline()
             s2 = f2.readline()
-            p2 = f2.readline()
+            f2.readline()
             q2 = f2.readline()
             toks = (h1[1:] if h1.startswith("@") else h1).split()
             if not toks:
@@ -299,7 +308,9 @@ def validate_max_indel_len(max_indel_len: int | None) -> int:
 
 def validate_reference_fasta(reference: str | None) -> tuple[Path, dict[str, int]]:
     if reference is None or not str(reference).strip():
-        raise ValueError("--reference <indexed.fa> is required when --variants is 'indel' or 'joint'")
+        raise ValueError(
+            "--reference <indexed.fa> is required when --variants is 'indel' or 'joint'"
+        )
     ref_path = Path(reference).resolve()
     if not ref_path.is_file():
         raise FileNotFoundError(f"Reference FASTA not found: {ref_path}")
@@ -319,7 +330,9 @@ def validate_reference_fasta(reference: str | None) -> tuple[Path, dict[str, int
     return ref_path, contig_lengths
 
 
-def load_masked_snv_positions(mask_snvs_bed: str | Path | None) -> tuple[Path | None, set[tuple[str, int]]]:
+def load_masked_snv_positions(
+    mask_snvs_bed: str | Path | None,
+) -> tuple[Path | None, set[tuple[str, int]]]:
     """Load optional 0-based BED of held-out truth-validating SNPs to IUPAC-mask symmetrically."""
     if mask_snvs_bed is None:
         return None, set()
@@ -694,16 +707,17 @@ def parse_vcf_for_combinatorics(
                 if int(s["pos0"]) >= win_lo0
                 and int(s["pos0"]) + len(str(s["alleles"][0])) <= win_hi0
             ]
-            def _is_owned_by_span(site_obj: dict[str, Any]) -> bool:
+
+            def _is_owned_by_span(
+                site_obj: dict[str, Any], _sp_lo: int = sp_lo, _sp_hi: int = sp_hi
+            ) -> bool:
                 return (
                     bool(site_obj["is_focal_indel"])
-                    and int(site_obj["pos0"]) >= sp_lo
-                    and int(site_obj["pos0"]) + len(str(site_obj["alleles"][0])) <= sp_hi
+                    and int(site_obj["pos0"]) >= _sp_lo
+                    and int(site_obj["pos0"]) + len(str(site_obj["alleles"][0])) <= _sp_hi
                 )
 
-            unphased_owned = [
-                s for s in in_win if _is_owned_by_span(s) and s["ps_opt"] is None
-            ]
+            unphased_owned = [s for s in in_win if _is_owned_by_span(s) and s["ps_opt"] is None]
             max_unphased_bg = max(0, 8 - max(0, len(unphased_owned) - 1))
             het_bg = [s for s in in_win if not _is_owned_by_span(s) and s["gt0"] != s["gt1"]]
             unphased_bg = [s for s in het_bg if s["ps_opt"] is None and not s["is_masked_marker"]]
@@ -782,9 +796,15 @@ def parse_vcf_for_combinatorics(
                 for s in owned_focal_indels
                 if len(s["alleles"]) >= 2
             ]
-            f_lo = min(b[0] for b in env_bounds) if env_bounds else min(int(s["pos0"]) for s in owned_focal_indels)
-            f_hi = max(b[1] for b in env_bounds) if env_bounds else max(
-                int(s["pos0"]) + len(str(s["alleles"][0])) for s in owned_focal_indels
+            f_lo = (
+                min(b[0] for b in env_bounds)
+                if env_bounds
+                else min(int(s["pos0"]) for s in owned_focal_indels)
+            )
+            f_hi = (
+                max(b[1] for b in env_bounds)
+                if env_bounds
+                else max(int(s["pos0"]) + len(str(s["alleles"][0])) for s in owned_focal_indels)
             )
             clusters.append(
                 {
@@ -803,10 +823,14 @@ def parse_vcf_for_combinatorics(
     if clusters:
         try:
             import wasp2_rust as _wr_fa
+
             if hasattr(_wr_fa, "fetch_fasta_windows_batch_py"):
                 win_seqs = _wr_fa.fetch_fasta_windows_batch_py(
                     str(ref_path),
-                    [(str(cl["chrom"]), int(cl["window_start0"]), int(cl["window_end0"])) for cl in clusters],
+                    [
+                        (str(cl["chrom"]), int(cl["window_start0"]), int(cl["window_end0"]))
+                        for cl in clusters
+                    ],
                 )
                 for cl, ws in zip(clusters, win_seqs):
                     cl["full_reference"] = ws
@@ -863,13 +887,21 @@ def _extract_bam_decoy_intervals(
     cl_ch = str(cl["chrom"]) if cl is not None else ""
     win_lo0 = int(cl["window_start0"]) if cl is not None else -1
     win_hi0 = int(cl["window_end0"]) if cl is not None else -1
-    guard_lo0 = max(0, int(cl["capture_lo0"]) - TARGET_SELF_DECOY_GUARD_BP) if cl is not None else -1
+    guard_lo0 = (
+        max(0, int(cl["capture_lo0"]) - TARGET_SELF_DECOY_GUARD_BP) if cl is not None else -1
+    )
     guard_hi0 = int(cl["capture_hi0"]) + TARGET_SELF_DECOY_GUARD_BP if cl is not None else -1
 
     en_9c1b = bool(_stage9_flags()["en_9c1b"])
 
     def _emit_if_offtarget(
-        ch: str, raw_lo: int, raw_hi: int, span_lo: int, span_hi: int, *, is_paired_span: bool = False
+        ch: str,
+        raw_lo: int,
+        raw_hi: int,
+        span_lo: int,
+        span_hi: int,
+        *,
+        is_paired_span: bool = False,
     ) -> None:
         if cl is not None and ch == cl_ch:
             if en_9c1b:
@@ -977,13 +1009,19 @@ def _record_has_unenumerated_multimapping(rec: pysam.AlignedSegment) -> bool:
     return False
 
 
-def _aligned_exon_blocks_with_clips(rec: pysam.AlignedSegment) -> tuple[list[tuple[int, int]], bool]:
+def _aligned_exon_blocks_with_clips(
+    rec: pysam.AlignedSegment,
+) -> tuple[list[tuple[int, int]], bool]:
     """Return aligned reference exon blocks (excluding CIGAR N introns) and whether CIGAR N is present."""
     cigar = rec.cigartuples or []
     r0 = int(rec.reference_start)
     has_cigar_n = any(op == 3 for op, _ in cigar)
     if not cigar:
-        r1 = int(rec.reference_end) if rec.reference_end is not None else (r0 + max(1, rec.query_length))
+        r1 = (
+            int(rec.reference_end)
+            if rec.reference_end is not None
+            else (r0 + max(1, rec.query_length))
+        )
         return ([(r0, r1)], False)
 
     blocks: list[tuple[int, int]] = []
@@ -1002,7 +1040,11 @@ def _aligned_exon_blocks_with_clips(rec: pysam.AlignedSegment) -> tuple[list[tup
     if blk_start is not None and cur_pos > blk_start:
         blocks.append((blk_start, cur_pos))
     if not blocks:
-        r1 = int(rec.reference_end) if rec.reference_end is not None else (r0 + max(1, rec.query_length))
+        r1 = (
+            int(rec.reference_end)
+            if rec.reference_end is not None
+            else (r0 + max(1, rec.query_length))
+        )
         blocks = [(r0, r1)]
 
     left_clip = int(cigar[0][1]) if cigar[0][0] == 4 else 0
@@ -1035,7 +1077,10 @@ def _extract_single_end_fastq_subset(
     wanted_set = set(wanted_qnames)
     extracted: dict[str, tuple[str, list[int], str, list[int]]] = {}
     opener = gzip.open if str(fq1_path).endswith(".gz") else open
-    with opener(fq1_path, "rt", encoding="ascii") as r1, out_tsv.open("w", encoding="ascii") as w_tsv:
+    with (
+        opener(fq1_path, "rt", encoding="ascii") as r1,
+        out_tsv.open("w", encoding="ascii") as w_tsv,
+    ):
         while True:
             hdr = r1.readline()
             if not hdr:
@@ -1051,9 +1096,7 @@ def _extract_single_end_fastq_subset(
                 w_tsv.write(f"{qn}\t{seq}\t{qual}\t\t\n")
     missing = sorted(wanted_set - set(extracted.keys()))
     if missing:
-        raise ValueError(
-            f"Missing {len(missing)} BAM QNAMEs in --fastq-r1 (e.g. {missing[0]!r})"
-        )
+        raise ValueError(f"Missing {len(missing)} BAM QNAMEs in --fastq-r1 (e.g. {missing[0]!r})")
     return extracted
 
 
@@ -1131,7 +1174,9 @@ def run_combinatorics_make_reads(
                 "--bam-unclipped-fallback to reconstruct unclipped paired templates from BAM."
             )
         if (fastq_r1 is None) != (fastq_r2 is None):
-            raise ValueError("Must provide BOTH --fastq-r1 and --fastq-r2 together for paired-end mode.")
+            raise ValueError(
+                "Must provide BOTH --fastq-r1 and --fastq-r2 together for paired-end mode."
+            )
     else:
         if fastq_r2 is not None:
             raise ValueError("Single-end --variants {indel, joint} does not accept --fastq-r2.")
@@ -1211,7 +1256,9 @@ def run_combinatorics_make_reads(
     en_9c3 = bool(s9_flags["en_9c3"])
 
     snv_ivs_by_chrom: dict[str, list[tuple[int, int, int]]] = collections.defaultdict(list)
-    non_cluster_snv_ivs_by_chrom: dict[str, list[tuple[int, int, int]]] = collections.defaultdict(list)
+    non_cluster_snv_ivs_by_chrom: dict[str, list[tuple[int, int, int]]] = collections.defaultdict(
+        list
+    )
     cluster_snv_ivs_by_chrom: dict[str, list[tuple[int, int, int]]] = collections.defaultdict(list)
     if v_mode == "joint":
         for s_idx, snv in enumerate(phased_het_snvs):
@@ -1235,11 +1282,17 @@ def run_combinatorics_make_reads(
     qname_snv_hit: set[str] = set()
     qname_non_cluster_snv_hit: set[str] = set()
     qname_cluster_snv_hit: set[str] = set()
-    orig_offtarget_hits_by_qn_cl: dict[tuple[str, int], list[tuple[str, int, int]]] = collections.defaultdict(list)
+    orig_offtarget_hits_by_qn_cl: dict[tuple[str, int], list[tuple[str, int, int]]] = (
+        collections.defaultdict(list)
+    )
     orig_unenumerated_multimapper: set[str] = set()
-    s0_prim_mates: dict[str, list[tuple[bool, bool, int, bool, bool, int]]] = collections.defaultdict(list)
+    s0_prim_mates: dict[str, list[tuple[bool, bool, int, bool, bool, int]]] = (
+        collections.defaultdict(list)
+    )
     # Track mapped primary R1/R2 `(chrom, pos0, end0, is_rev, as_score, mate_no)` for `S0`-competitive CSR gating (`[HIGH-3a]`):
-    s0_prim_as_geom: dict[str, list[tuple[str, int, int, bool, int, int]]] = collections.defaultdict(list)
+    s0_prim_as_geom: dict[str, list[tuple[str, int, int, bool, int, int]]] = (
+        collections.defaultdict(list)
+    )
 
     with pysam.AlignmentFile(str(bam_path), "rb") as in_bam:
         for rec in in_bam.fetch(until_eof=True):
@@ -1269,15 +1322,28 @@ def run_combinatorics_make_reads(
                     and rec.has_tag("AS")
                 ):
                     r0_p = int(rec.reference_start)
-                    r1_p = int(rec.reference_end) if rec.reference_end is not None else (r0_p + max(1, rec.query_length))
+                    r1_p = (
+                        int(rec.reference_end)
+                        if rec.reference_end is not None
+                        else (r0_p + max(1, rec.query_length))
+                    )
                     s0_prim_as_geom[qn].append(
-                        (str(rec.reference_name), r0_p, r1_p, bool(rec.is_reverse), int(rec.get_tag("AS")), mate_no)
+                        (
+                            str(rec.reference_name),
+                            r0_p,
+                            r1_p,
+                            bool(rec.is_reverse),
+                            int(rec.get_tag("AS")),
+                            mate_no,
+                        )
                     )
             if rec.is_unmapped or rec.reference_name is None:
                 continue
             ch = str(rec.reference_name)
             r0 = int(rec.reference_start)
-            r1 = int(rec.reference_end) if rec.reference_end is not None else (r0 + rec.query_length)
+            r1 = (
+                int(rec.reference_end) if rec.reference_end is not None else (r0 + rec.query_length)
+            )
             cigar = rec.cigartuples or []
             exon_blocks, has_cigar_n = _aligned_exon_blocks_with_clips(rec)
             if has_cigar_n:
@@ -1294,9 +1360,13 @@ def run_combinatorics_make_reads(
                 for blk_lo, blk_hi in exon_blocks:
                     if _interval_overlaps_sorted(gt_max_ivs_by_chrom.get(ch, []), blk_lo, blk_hi):
                         qname_gt_max.add(qn)
-                    if _interval_overlaps_sorted(focal_indel_ivs_by_chrom.get(ch, []), blk_lo, blk_hi):
+                    if _interval_overlaps_sorted(
+                        focal_indel_ivs_by_chrom.get(ch, []), blk_lo, blk_hi
+                    ):
                         c_hits.extend(
-                            _interval_overlaps_sorted(cluster_ivs_by_chrom.get(ch, []), blk_lo, blk_hi)
+                            _interval_overlaps_sorted(
+                                cluster_ivs_by_chrom.get(ch, []), blk_lo, blk_hi
+                            )
                         )
                 for c_idx in set(c_hits):
                     qname_clusters[qn].add(c_idx)
@@ -1396,16 +1466,20 @@ def run_combinatorics_make_reads(
     supplement_anchors: dict[str, tuple[str, int, int, bool]] = {}
     supplement_bijective_anchors: dict[str, dict[str, Any]] = {}
     used_single_pass_patch_v2 = False
-    if supp_mode in ("focal-patch", "focal-patch-v2") and clusters and fastq_r1 is not None and fastq_r2 is not None:
+    if (
+        supp_mode in ("focal-patch", "focal-patch-v2")
+        and clusters
+        and fastq_r1 is not None
+        and fastq_r2 is not None
+    ):
         clean_offtarget_skip = {
             qn
             for qn, pm in s0_prim_mates.items()
             if qn not in qname_clusters and is_lossless_clean_offtarget_proper_pair(pm)
         }
         skip_for_patch = set(qname_clusters.keys()) | qname_gt_max | clean_offtarget_skip
-        if (
-            supp_mode == "focal-patch-v2"
-            and hasattr(wasp2_rust, "fast_single_pass_patch_v2_and_candidates_py")
+        if supp_mode == "focal-patch-v2" and hasattr(
+            wasp2_rust, "fast_single_pass_patch_v2_and_candidates_py"
         ):
             from wasp2.indel_capture_supplement import (
                 PatchSupplementResult,
@@ -1459,7 +1533,7 @@ def run_combinatorics_make_reads(
             resc_cl = {}
             resc_an = {}
             resc_bij = {}
-            for (qn_r, ci_r, ch_r, m1_p, m1_d, m2_p, m2_d, r1_rv, fp0, rlen, alen) in resc_tuples:
+            for qn_r, ci_r, ch_r, m1_p, m1_d, m2_p, m2_d, r1_rv, fp0, rlen, alen in resc_tuples:
                 resc_cl[qn_r] = int(ci_r)
                 resc_an[qn_r] = (str(ch_r), int(m1_p), int(m2_p), bool(r1_rv))
                 resc_bij[qn_r] = {
@@ -1503,7 +1577,9 @@ def run_combinatorics_make_reads(
                     patch_in_r1,
                     patch_in_r2,
                 )
-            if supp_mode == "focal-patch-v2" and hasattr(wasp2_rust, "match_focal_patch_v2_csr_batch_py"):
+            if supp_mode == "focal-patch-v2" and hasattr(
+                wasp2_rust, "match_focal_patch_v2_csr_batch_py"
+            ):
                 from wasp2.indel_capture_supplement import (
                     PatchSupplementResult,
                     build_focal_patch_v2_fasta_and_csr_specs,
@@ -1512,6 +1588,7 @@ def run_combinatorics_make_reads(
                 v2_spec = build_focal_patch_v2_fasta_and_csr_specs(
                     clusters, ref_path, state_dir / "focal_patch_v2", build_bwa_index=False
                 )
+
                 def _s0_proper_pair_as(qn_lookup: str) -> int | None:
                     recs_g = s0_prim_as_geom.get(qn_lookup)
                     if not recs_g or len(recs_g) < 2:
@@ -1527,7 +1604,10 @@ def run_combinatorics_make_reads(
                     return None
 
                 pairs_csr = []
-                with patch_in_r1.open("r", encoding="ascii") as r1f, patch_in_r2.open("r", encoding="ascii") as r2f:
+                with (
+                    patch_in_r1.open("r", encoding="ascii") as r1f,
+                    patch_in_r2.open("r", encoding="ascii") as r2f,
+                ):
                     while True:
                         h1 = r1f.readline()
                         if not h1:
@@ -1595,7 +1675,7 @@ def run_combinatorics_make_reads(
                 )
             patch_in_r1.unlink(missing_ok=True)
             patch_in_r2.unlink(missing_ok=True)
-        for qn_amb in sup_res.ambiguous_multi_cluster_qnames:
+        for _qn_amb in sup_res.ambiguous_multi_cluster_qnames:
             dispositions["excluded:supplement_spans_multiple_clusters"] += 1
         for qn_sup, c_idx_sup in sorted(sup_res.rescued_qname_to_cluster.items()):
             if qn_sup in qname_clusters or qn_sup in qname_gt_max:
@@ -1604,7 +1684,9 @@ def run_combinatorics_make_reads(
             supplement_rescued_qnames.add(qn_sup)
             supplement_anchors[qn_sup] = sup_res.rescued_qname_anchor[qn_sup]
             if qn_sup in sup_res.rescued_qname_bijective_anchor:
-                supplement_bijective_anchors[qn_sup] = sup_res.rescued_qname_bijective_anchor[qn_sup]
+                supplement_bijective_anchors[qn_sup] = sup_res.rescued_qname_bijective_anchor[
+                    qn_sup
+                ]
             dispositions["supplement_rescued_candidates"] += 1
 
     bam_prefix = bam_path.name.rsplit(".bam", 1)[0]
@@ -1613,7 +1695,9 @@ def run_combinatorics_make_reads(
     snv_to_remap_bam_path = state_dir / f"{bam_prefix}_snv_to_remap.bam"
     supplement_fallback_bam_path = state_dir / f"{bam_prefix}_supplement_s0_fallback.bam"
 
-    bam_reconstructed_pairs: dict[str, dict[int, tuple[str, list[int]]]] = collections.defaultdict(dict)
+    bam_reconstructed_pairs: dict[str, dict[int, tuple[str, list[int]]]] = collections.defaultdict(
+        dict
+    )
     bam_hardclipped_qnames: set[str] = set()
     bam_spliced_qnames: set[str] = set()
     orig_sec_counts: dict[tuple[str, int], int] = collections.Counter()
@@ -1663,7 +1747,12 @@ def run_combinatorics_make_reads(
                 w_indel.write(rec)
                 if qn in bridging_non_cluster_snv_qnames:
                     w_snv.write(rec)
-                if en_9c1c and not rec.is_secondary and not rec.is_supplementary and not rec.is_unmapped:
+                if (
+                    en_9c1c
+                    and not rec.is_secondary
+                    and not rec.is_supplementary
+                    and not rec.is_unmapped
+                ):
                     orig_prim_recs_for_9c1c[(qn, mate_no_r)] = rec
                 cigar = rec.cigartuples or []
                 if any(op == 3 for op, _ in cigar):
@@ -1723,7 +1812,7 @@ def run_combinatorics_make_reads(
     wanted_indel_qnames = sorted(
         qn for qn in indel_qname_to_clusters if qn not in bam_spliced_qnames
     )
-    for qn in bam_spliced_qnames:
+    for _qn in bam_spliced_qnames:
         dispositions["excluded:spliced_n_cigar_at_indel"] += 1
 
     if not effective_is_paired:
@@ -1998,13 +2087,16 @@ def run_combinatorics_make_reads(
     audit_path = resolved_out_dir / f"{bam_prefix}.combinatorics_make_reads_audit.json"
 
     state_bin_path = state_dir / f"{bam_prefix}_wasp_state.bin"
-    state_bin_bytes = pickle.dumps(
-        {
-            "clusters": clusters,
-            "bound_indel_fragments": bound_indel_fragments,
-            "raw_pairs_by_qname": raw_pairs_by_qname,
-        },
-        protocol=pickle.HIGHEST_PROTOCOL,
+    state_bin_bytes = gzip.compress(
+        json.dumps(
+            {
+                "clusters": clusters,
+                "bound_indel_fragments": bound_indel_fragments,
+                "raw_pairs_by_qname": raw_pairs_by_qname,
+            },
+            separators=(",", ":"),
+        ).encode("utf-8"),
+        compresslevel=1,
     )
     state_bin_path.write_bytes(state_bin_bytes)
     state_bin_sha256 = hashlib.sha256(state_bin_bytes).hexdigest()
@@ -2024,7 +2116,9 @@ def run_combinatorics_make_reads(
             else (SUPPLEMENT_VERSION if supp_mode == "focal-patch" else "none")
         ),
         "recommended_remap_bwa_flags": ["-M", "-h", "64,64", "-L", "5,5"],
-        "supplement_fallback_bam": str(supplement_fallback_bam_path) if supp_mode != "none" else None,
+        "supplement_fallback_bam": str(supplement_fallback_bam_path)
+        if supp_mode != "none"
+        else None,
         "max_indel_len": eff_max_indel_len,
         "insert_qual": int(insert_qual),
         "bam_unclipped_fallback": bool(bam_unclipped_fallback and fastq_r1 is None),
@@ -2075,7 +2169,9 @@ def run_combinatorics_make_reads(
             else (SUPPLEMENT_VERSION if supp_mode == "focal-patch" else "none")
         ),
         "recommended_remap_bwa_flags": ["-M", "-h", "64,64", "-L", "5,5"],
-        "supplement_fallback_bam": str(supplement_fallback_bam_path) if supp_mode != "none" else None,
+        "supplement_fallback_bam": str(supplement_fallback_bam_path)
+        if supp_mode != "none"
+        else None,
         "max_indel_len": eff_max_indel_len,
         "sample": donor_sample,
         "eligible_focal_indels": len(focal_indels),
@@ -2180,17 +2276,18 @@ def run_combinatorics_filter_remapped(
         ):
             raw_sb = sbp.read_bytes()
             if hashlib.sha256(raw_sb).hexdigest() == str(state_bin_sha_s):
-                sb_obj = pickle.loads(raw_sb)
+                sb_obj = json.loads(gzip.decompress(raw_sb).decode("utf-8"))
                 clusters = [
                     {**cl, "sites": [tuple(s) for s in cl["sites"]]} for cl in sb_obj["clusters"]
                 ]
                 bound_frags = list(sb_obj["bound_indel_fragments"])
-                raw_pairs = dict(sb_obj["raw_pairs_by_qname"])
+                raw_pairs = {
+                    str(k): (str(v[0]), list(v[1]), str(v[2]), list(v[3]))
+                    for k, v in sb_obj["raw_pairs_by_qname"].items()
+                }
                 loaded_from_state_bin = True
     if not loaded_from_state_bin:
-        clusters = [
-            {**cl, "sites": [tuple(s) for s in cl["sites"]]} for cl in bundle["clusters"]
-        ]
+        clusters = [{**cl, "sites": [tuple(s) for s in cl["sites"]]} for cl in bundle["clusters"]]
         bound_frags = list(bundle["bound_indel_fragments"])
         with cand_fq_tsv.open("rb") as h:
             for raw_line in h:
@@ -2217,7 +2314,9 @@ def run_combinatorics_filter_remapped(
         en_9c1c = bool(s9_flags["en_9c1c"])
         en_9c2 = bool(s9_flags["en_9c2"])
         en_9c3 = bool(s9_flags["en_9c3"])
-        eff_max_decoy_windows = MAX_DECOY_WINDOWS_UNCAPPED_9C1B if en_9c1b else MAX_DECOY_WINDOWS_PER_FRAGMENT
+        eff_max_decoy_windows = (
+            MAX_DECOY_WINDOWS_UNCAPPED_9C1B if en_9c1b else MAX_DECOY_WINDOWS_PER_FRAGMENT
+        )
 
         offtarget_by_frag_idx: dict[int, list[tuple[str, int, int]]] = collections.defaultdict(list)
         seen_query_mates: dict[str, set[int]] = collections.defaultdict(set)
@@ -2274,7 +2373,9 @@ def run_combinatorics_filter_remapped(
                                         "mate": 1 if rec.is_read1 else 2,
                                         "unmapped": bool(rec.is_unmapped),
                                         "chrom": rec.reference_name,
-                                        "pos1": int(rec.reference_start) + 1 if not rec.is_unmapped else None,
+                                        "pos1": int(rec.reference_start) + 1
+                                        if not rec.is_unmapped
+                                        else None,
                                         "cigar": rec.cigarstring,
                                         "mapq": int(rec.mapping_quality),
                                         "AS": int(rec.get_tag("AS")) if rec.has_tag("AS") else None,
@@ -2289,7 +2390,9 @@ def run_combinatorics_filter_remapped(
 
         if en_9c1c:
             for (rn_u, f_idx_u, m_u), rec_p in remap_prim_recs_for_9c1c.items():
-                if _is_primary_mate_unenumerated_9c1c(rec_p, remap_sec_counts.get((rn_u, f_idx_u, m_u), 0)):
+                if _is_primary_mate_unenumerated_9c1c(
+                    rec_p, remap_sec_counts.get((rn_u, f_idx_u, m_u), 0)
+                ):
                     remap_unenumerated_by_frag_idx.add(f_idx_u)
             for (_rn_u, f_idx_u, _m_u), cnt_u in remap_sec_counts.items():
                 if cnt_u > 64:
@@ -2312,11 +2415,7 @@ def run_combinatorics_filter_remapped(
 
         has_fast_decoy_fetcher = hasattr(wasp2_rust, "merge_and_fetch_decoy_windows_py")
         fasta = None if has_fast_decoy_fetcher else pysam.FastaFile(str(ref_path))
-        contig_lens = (
-            {}
-            if fasta is None
-            else {ch: ln for ch, ln in zip(fasta.references, fasta.lengths)}
-        )
+        contig_lens = {} if fasta is None else dict(zip(fasta.references, fasta.lengths))
         eval_inputs: list[dict[str, Any]] = []
         decoy_coords_by_frag_idx: dict[int, list[str]] = {}
         incomplete_reason_by_frag_idx: dict[int, str] = {}
@@ -2348,11 +2447,13 @@ def run_combinatorics_filter_remapped(
             )
             if has_fast_decoy_fetcher:
                 if raw_hits:
-                    saturated, decoy_seqs, decoy_labels = wasp2_rust.merge_and_fetch_decoy_windows_py(
-                        str(ref_path),
-                        [(str(h_ch), int(h_lo), int(h_hi)) for h_ch, h_lo, h_hi in raw_hits],
-                        DECOY_PAD_BP,
-                        eff_max_decoy_windows,
+                    saturated, decoy_seqs, decoy_labels = (
+                        wasp2_rust.merge_and_fetch_decoy_windows_py(
+                            str(ref_path),
+                            [(str(h_ch), int(h_lo), int(h_hi)) for h_ch, h_lo, h_hi in raw_hits],
+                            DECOY_PAD_BP,
+                            eff_max_decoy_windows,
+                        )
                     )
                 else:
                     saturated, decoy_seqs, decoy_labels = False, [], []
@@ -2423,7 +2524,9 @@ def run_combinatorics_filter_remapped(
                 "decoy_windows_are_unidirectional": use_unidir_decoys,
                 "mapper_search_incomplete": is_incomplete,
             }
-            if bool(entry.get("orig_has_split_or_discordant", False)) or (f_idx in remap_obs_split_by_frag_idx):
+            if bool(entry.get("orig_has_split_or_discordant", False)) or (
+                f_idx in remap_obs_split_by_frag_idx
+            ):
                 ev_item["has_split_or_discordant_evidence"] = True
             eval_inputs.append(ev_item)
         if fasta is not None:
@@ -2491,21 +2594,32 @@ def run_combinatorics_filter_remapped(
             ]
             if res_locs:
                 bwa_exe = shutil.which("bwa") or "bwa"
-                idx_prefix = str(Path(bwa_index).resolve()) if bwa_index is not None else str(ref_path)
-                if not Path(f"{idx_prefix}.bwt").is_file() and not Path(f"{idx_prefix}.0123").is_file():
+                idx_prefix = (
+                    str(Path(bwa_index).resolve()) if bwa_index is not None else str(ref_path)
+                )
+                if (
+                    not Path(f"{idx_prefix}.bwt").is_file()
+                    and not Path(f"{idx_prefix}.0123").is_file()
+                ):
                     for sub_d in ("bwa-index", "bwa_index", "bwa"):
                         alt_bwa = ref_path.parent / sub_d / ref_path.name
                         if Path(f"{alt_bwa}.bwt").is_file() or Path(f"{alt_bwa}.0123").is_file():
                             idx_prefix = str(alt_bwa)
                             break
-                if not Path(f"{idx_prefix}.bwt").is_file() and not Path(f"{idx_prefix}.0123").is_file():
+                if (
+                    not Path(f"{idx_prefix}.bwt").is_file()
+                    and not Path(f"{idx_prefix}.0123").is_file()
+                ):
                     raise FileNotFoundError(
                         f"BWA index not found at {idx_prefix!r}; pass --bwa-index <prefix> with --complete-repeat-searches."
                     )
                 v7b_fq1 = tmp_dir / "v7b_repeat_r1.fq"
                 v7b_fq2 = tmp_dir / "v7b_repeat_r2.fq"
                 v7b_sam = tmp_dir / "v7b_repeat.sam"
-                with v7b_fq1.open("w", encoding="ascii") as w1_b, v7b_fq2.open("w", encoding="ascii") as w2_b:
+                with (
+                    v7b_fq1.open("w", encoding="ascii") as w1_b,
+                    v7b_fq2.open("w", encoding="ascii") as w2_b,
+                ):
                     for idx_e in res_locs:
                         ent_b = bound_frags[idx_e]
                         ev_b = eval_inputs[idx_e]
@@ -2544,7 +2658,9 @@ def run_combinatorics_filter_remapped(
                         check=True,
                     )
                 v7b_counts: dict[tuple[str, int], int] = collections.Counter()
-                v7b_hits_by_loc: dict[int, list[tuple[str, int, int]]] = collections.defaultdict(list)
+                v7b_hits_by_loc: dict[int, list[tuple[str, int, int]]] = collections.defaultdict(
+                    list
+                )
                 with pysam.AlignmentFile(str(v7b_sam), "r") as sf_b:
                     for rec_b in sf_b.fetch(until_eof=True):
                         rn_b = rec_b.query_name or ""
@@ -2565,7 +2681,8 @@ def run_combinatorics_filter_remapped(
                     rns_check = [f"v7bo|{idx_e}|0"] + [f"v7bi|{idx_e}|{qi}" for qi in range(n_cf)]
                     # `[LOW-3]` Fix: Fail closed if ANY query mate has 0 mapped alignments OR >= 4500 hits:
                     sat_or_unmapped = any(
-                        v7b_counts.get((rn_c, m_c), 0) == 0 or v7b_counts.get((rn_c, m_c), 0) >= 4500
+                        v7b_counts.get((rn_c, m_c), 0) == 0
+                        or v7b_counts.get((rn_c, m_c), 0) >= 4500
                         for rn_c in rns_check
                         for m_c in (1, 2)
                     )
@@ -2584,11 +2701,16 @@ def run_combinatorics_filter_remapped(
                     elif combined_hits:
                         with pysam.FastaFile(str(ref_path)) as fa_fb:
                             clens_fb = dict(zip(fa_fb.references, fa_fb.lengths))
-                            by_c_fb: dict[str, list[tuple[int, int]]] = collections.defaultdict(list)
+                            by_c_fb: dict[str, list[tuple[int, int]]] = collections.defaultdict(
+                                list
+                            )
                             for c_s, lo_s, hi_s in combined_hits:
                                 if c_s in clens_fb:
                                     by_c_fb[str(c_s)].append(
-                                        (max(0, int(lo_s) - DECOY_PAD_BP), min(clens_fb[c_s], int(hi_s) + DECOY_PAD_BP))
+                                        (
+                                            max(0, int(lo_s) - DECOY_PAD_BP),
+                                            min(clens_fb[c_s], int(hi_s) + DECOY_PAD_BP),
+                                        )
                                     )
                             dec_s2 = []
                             dec_l2 = []
@@ -2752,7 +2874,10 @@ def run_combinatorics_filter_remapped(
                 "threads": max(1, int(threads)),
                 "same_locus_slop": 0,
             }
-            if not bundle_is_paired and "is_paired" in inspect.signature(filt_remapped_reads).parameters:
+            if (
+                not bundle_is_paired
+                and "is_paired" in inspect.signature(filt_remapped_reads).parameters
+            ):
                 frr_kwargs["is_paired"] = False
             filt_remapped_reads(
                 str(bundle["snv_to_remap_bam"]),
@@ -2768,9 +2893,7 @@ def run_combinatorics_filter_remapped(
 
         combinatorics_evaluated_qnames = {str(e["qname"]) for e in bound_frags}
         bridging_snv_qnames_set = {
-            str(e["qname"])
-            for e in bound_frags
-            if bool(e.get("bridging_non_cluster_snv", False))
+            str(e["qname"]) for e in bound_frags if bool(e.get("bridging_non_cluster_snv", False))
         }
 
         # Build BAM header with embedded `@CO\twasp2_combinatorics_provenance:<json>`:
@@ -2806,13 +2929,19 @@ def run_combinatorics_filter_remapped(
             hdr_dict = in_ind.header.to_dict()
             hdr_dict.setdefault("CO", []).append(prov_comment)
             stamped_header = pysam.AlignmentHeader.from_dict(hdr_dict)
-            with pysam.AlignmentFile(str(indel_kept_bam), "wb", header=stamped_header) as w_ind_kept:
+            with pysam.AlignmentFile(
+                str(indel_kept_bam), "wb", header=stamped_header
+            ) as w_ind_kept:
                 for rec in in_ind.fetch(until_eof=True):
                     qn = rec.query_name or ""
                     # `[MEDIUM-1]`: Keep `<wasp_filt.bam>` & `remap_keep_file` 100% invariant to `--emit-haplotype-inferred`
                     # (zero unaccepted reads injected into primary BAM; zero `--variants joint` duplicate records;
                     # non-reserved `WH:Z` / `WT:Z` user tags instead of standard SAM `HI:i`!):
-                    if qn in accepted_tags_by_qname and not rec.is_secondary and not rec.is_supplementary:
+                    if (
+                        qn in accepted_tags_by_qname
+                        and not rec.is_secondary
+                        and not rec.is_supplementary
+                    ):
                         wi_s, wa_s, wc_s = accepted_tags_by_qname[qn]
                         rec.set_tag("WI", wi_s, value_type="Z")
                         rec.set_tag("WA", wa_s, value_type="Z")
@@ -2826,7 +2955,9 @@ def run_combinatorics_filter_remapped(
                         # (unless `en_9c3` verified a non-cluster bridging SNV via `snv_passed_qnames`):
                         ws_flag = (
                             1
-                            if (en_9c3 and qn in bridging_snv_qnames_set and qn in snv_passed_qnames)
+                            if (
+                                en_9c3 and qn in bridging_snv_qnames_set and qn in snv_passed_qnames
+                            )
                             else 0
                         )
                         rec.set_tag("WS", ws_flag, value_type="i")
@@ -2860,14 +2991,58 @@ def run_combinatorics_filter_remapped(
 
                     t_contig_len = int(stamped_header.get_reference_length(ch_a))
                     m1_clamped, m1_cigar = build_rescued_grch38_cigar(
-                        int(p1_a), m1_dins, len(m1_seq), t_contig_len, f_pos0_b, r_len_b, a_len_b, is_alt_win
+                        int(p1_a),
+                        m1_dins,
+                        len(m1_seq),
+                        t_contig_len,
+                        f_pos0_b,
+                        r_len_b,
+                        a_len_b,
+                        is_alt_win,
                     )
                     m2_clamped, m2_cigar = build_rescued_grch38_cigar(
-                        int(p2_a), m2_dins, len(m2_seq), t_contig_len, f_pos0_b, r_len_b, a_len_b, is_alt_win
+                        int(p2_a),
+                        m2_dins,
+                        len(m2_seq),
+                        t_contig_len,
+                        f_pos0_b,
+                        r_len_b,
+                        a_len_b,
+                        is_alt_win,
                     )
-                    for is_r1, m_seq, m_qual, m_pos_clamped, o_pos_clamped, cigar_s, m_dins, is_rv, o_rv in (
-                        (True, m1_seq, m1_qual, m1_clamped, m2_clamped, m1_cigar, m1_dins, bool(r1_rev_a), m2_rev),
-                        (False, m2_seq, m2_qual, m2_clamped, m1_clamped, m2_cigar, m2_dins, m2_rev, bool(r1_rev_a)),
+                    for (
+                        is_r1,
+                        m_seq,
+                        m_qual,
+                        m_pos_clamped,
+                        o_pos_clamped,
+                        cigar_s,
+                        m_dins,
+                        is_rv,
+                        o_rv,
+                    ) in (
+                        (
+                            True,
+                            m1_seq,
+                            m1_qual,
+                            m1_clamped,
+                            m2_clamped,
+                            m1_cigar,
+                            m1_dins,
+                            bool(r1_rev_a),
+                            m2_rev,
+                        ),
+                        (
+                            False,
+                            m2_seq,
+                            m2_qual,
+                            m2_clamped,
+                            m1_clamped,
+                            m2_cigar,
+                            m2_dins,
+                            m2_rev,
+                            bool(r1_rev_a),
+                        ),
                     ):
                         seg = pysam.AlignedSegment(stamped_header)
                         seg.query_name = qn_sup
@@ -2899,7 +3074,11 @@ def run_combinatorics_filter_remapped(
                             seg.set_tag("WH", wh_s, value_type="Z")
                             seg.set_tag("WT", wt_s, value_type="Z")
                         seg.set_tag("WP", prov_tag, value_type="Z")
-                        seg.set_tag("WR", str(bundle.get("indel_capture_supplement", "local-indel-patch-v1")), value_type="Z")
+                        seg.set_tag(
+                            "WR",
+                            str(bundle.get("indel_capture_supplement", "local-indel-patch-v1")),
+                            value_type="Z",
+                        )
                         seg.set_tag("WE", int(m_dins), value_type="i")
                         seg.set_tag("WS", 0, value_type="i")
                         w_ind_kept.write(seg)
@@ -2919,13 +3098,19 @@ def run_combinatorics_filter_remapped(
                 ):
                     for rec in r_sk.fetch(until_eof=True):
                         qn_sk = rec.query_name or ""
-                        if qn_sk not in accepted_tags_by_qname and qn_sk not in combinatorics_evaluated_qnames:
+                        if (
+                            qn_sk not in accepted_tags_by_qname
+                            and qn_sk not in combinatorics_evaluated_qnames
+                        ):
                             w_sk.write(rec)
             else:
                 snv_kept_raw.replace(snv_kept_bam)
             extra_bams_list.append(snv_kept_bam)
             for qn_k in snv_passed_qnames:
-                if qn_k not in accepted_tags_by_qname and qn_k not in combinatorics_evaluated_qnames:
+                if (
+                    qn_k not in accepted_tags_by_qname
+                    and qn_k not in combinatorics_evaluated_qnames
+                ):
                     kept_qnames_all.add(qn_k)
 
         if remap_keep_file is not None:
@@ -2944,9 +3129,15 @@ def run_combinatorics_filter_remapped(
             else:
                 unsorted_rk = tmp_dir / "remap_keep_unsorted.bam"
                 pysam.merge(
-                    "-f", "-@", str(max(1, int(threads))), str(unsorted_rk), *[str(p) for p in extra_bams_list]
+                    "-f",
+                    "-@",
+                    str(max(1, int(threads))),
+                    str(unsorted_rk),
+                    *[str(p) for p in extra_bams_list],
                 )
-                pysam.sort("-@", str(max(1, int(threads))), "-o", str(remap_keep_bam), str(unsorted_rk))
+                pysam.sort(
+                    "-@", str(max(1, int(threads))), "-o", str(remap_keep_bam), str(unsorted_rk)
+                )
 
         if hasattr(wasp2_rust, "merge_sorted_bams_and_index_py"):
             wasp2_rust.merge_sorted_bams_and_index_py(
@@ -2978,13 +3169,22 @@ def run_combinatorics_filter_remapped(
             bams_to_merge: list[Path] = [stamped_keep_bam, *extra_bams_list]
             unsorted_merged = tmp_dir / "merged_unsorted.bam"
             pysam.merge(
-                "-f", "-@", str(max(1, int(threads))), str(unsorted_merged), *[str(p) for p in bams_to_merge]
+                "-f",
+                "-@",
+                str(max(1, int(threads))),
+                str(unsorted_merged),
+                *[str(p) for p in bams_to_merge],
             )
-            pysam.sort("-@", str(max(1, int(threads))), "-o", str(resolved_out_bam), str(unsorted_merged))
+            pysam.sort(
+                "-@", str(max(1, int(threads))), "-o", str(resolved_out_bam), str(unsorted_merged)
+            )
             pysam.index(str(resolved_out_bam))
         if emit_haplotype_inferred:
             Path(f"{resolved_out_bam}.haplotype_inferred.json").write_text(
-                json.dumps({"inferred_tags_by_qname": inferred_tags_by_qname}, indent=2, sort_keys=True) + "\n",
+                json.dumps(
+                    {"inferred_tags_by_qname": inferred_tags_by_qname}, indent=2, sort_keys=True
+                )
+                + "\n",
                 encoding="utf-8",
             )
 
@@ -3042,8 +3242,14 @@ def _apply_offset_adjustment(
         return None, None, None
     p_obs = alt_c / tot
     th = invert_observed_alt_fraction(p_obs, eta)
-    lo = min(invert_observed_alt_fraction(p_obs, eta * 1.10), invert_observed_alt_fraction(p_obs, eta * 0.90))
-    hi = max(invert_observed_alt_fraction(p_obs, eta * 1.10), invert_observed_alt_fraction(p_obs, eta * 0.90))
+    lo = min(
+        invert_observed_alt_fraction(p_obs, eta * 1.10),
+        invert_observed_alt_fraction(p_obs, eta * 0.90),
+    )
+    hi = max(
+        invert_observed_alt_fraction(p_obs, eta * 1.10),
+        invert_observed_alt_fraction(p_obs, eta * 0.90),
+    )
     return round(th, 6), round(lo, 6), round(hi, 6)
 
 
@@ -3077,7 +3283,11 @@ def _resolve_eta_for_indel(
         block = data.get("r100", data)
         if arm_key in block and direction in block[arm_key]:
             entry = block[arm_key][direction]
-            se_v = float(entry["se_log_eta"]) if "se_log_eta" in entry and entry["se_log_eta"] is not None else None
+            se_v = (
+                float(entry["se_log_eta"])
+                if "se_log_eta" in entry and entry["se_log_eta"] is not None
+                else None
+            )
             return float(entry["eta_dev_frozen"]), se_v
     raise ValueError(
         f"Could not resolve --emit-capture-offset {offset_spec!r}; pass 'none', a positive float, "
@@ -3202,7 +3412,11 @@ def run_combinatorics_count_variants(
     v_mode = normalize_variant_mode(variants_mode)
     adm_mode = normalize_admission_mode(admission_mode)
     d_scope = normalize_dedup_scope(dedup_scope)
-    eff_dedup = ("per-region" if region_file is not None else "per-target") if d_scope == "auto" else d_scope
+    eff_dedup = (
+        ("per-region" if region_file is not None else "per-target")
+        if d_scope == "auto"
+        else d_scope
+    )
 
     bam_path = Path(bam_file).resolve()
     if not bam_path.is_file():
@@ -3221,14 +3435,20 @@ def run_combinatorics_count_variants(
     selected_sample = None
     if norm_samples is not None:
         if len(norm_samples) != 1:
-            raise ValueError(f"Single donor sample required for {v_mode} counting (got {norm_samples})")
+            raise ValueError(
+                f"Single donor sample required for {v_mode} counting (got {norm_samples})"
+            )
         selected_sample = norm_samples[0]
 
     # Peek sample from VCF first so provenance check verifies exact donor sample identity:
     vf_peek = pysam.VariantFile(str(variant_path))
     vcf_samps = list(vf_peek.header.samples)
     vf_peek.close()
-    resolved_sample = selected_sample if selected_sample is not None else (vcf_samps[0] if len(vcf_samps) == 1 else "")
+    resolved_sample = (
+        selected_sample
+        if selected_sample is not None
+        else (vcf_samps[0] if len(vcf_samps) == 1 else "")
+    )
 
     bam_prov = _extract_and_validate_bam_provenance(
         bam_path=bam_path,
@@ -3246,7 +3466,10 @@ def run_combinatorics_count_variants(
         )
     eff_emit_capture_offset = (
         None
-        if (emit_capture_offset is not None and emit_capture_offset.strip().lower() in ("", "none", "null", "false"))
+        if (
+            emit_capture_offset is not None
+            and emit_capture_offset.strip().lower() in ("", "none", "null", "false")
+        )
         else emit_capture_offset
     )
     eff_max_indel_len = (
@@ -3369,7 +3592,12 @@ def run_combinatorics_count_variants(
 
                 # Pure-SNV pileup on records NOT barred by `WS == 0`:
                 ws_val = int(rec.get_tag("WS")) if rec.has_tag("WS") else 1
-                if v_mode == "joint" and ws_val != 0 and rec.reference_name is not None and rec.query_sequence:
+                if (
+                    v_mode == "joint"
+                    and ws_val != 0
+                    and rec.reference_name is not None
+                    and rec.query_sequence
+                ):
                     ch = str(rec.reference_name)
                     seq_s = str(rec.query_sequence).upper()
                     for qpos, rpos in rec.get_aligned_pairs(matches_only=True):

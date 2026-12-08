@@ -7,9 +7,8 @@ import subprocess
 from pathlib import Path
 
 import pysam
-import pytest
-import wasp2_rust
 
+import wasp2_rust
 from wasp2.combinatorics_indels import rc_seq
 from wasp2.indel_capture_supplement import (
     build_symmetric_focal_patch_fasta,
@@ -67,18 +66,72 @@ def test_patch_fasta_symmetry_and_phase_state_invariance(tmp_path: Path) -> None
     clusters_variants = [
         # 1) Phased 0|1 cis:
         [
-            (snp_p0, [snp_ref, snp_alt], 0, 1, 1, False, False, f"chr1:{snp_p0+1}:{snp_ref}:{snp_alt}"),
-            (focal_p0, [focal_ref, focal_alt], 0, 1, 1, True, False, f"chr1:{focal_p0+1}:{focal_ref}:{focal_alt}"),
+            (
+                snp_p0,
+                [snp_ref, snp_alt],
+                0,
+                1,
+                1,
+                False,
+                False,
+                f"chr1:{snp_p0 + 1}:{snp_ref}:{snp_alt}",
+            ),
+            (
+                focal_p0,
+                [focal_ref, focal_alt],
+                0,
+                1,
+                1,
+                True,
+                False,
+                f"chr1:{focal_p0 + 1}:{focal_ref}:{focal_alt}",
+            ),
         ],
         # 2) Flipped 1|0 focal & switched SNP:
         [
-            (snp_p0, [snp_ref, snp_alt], 0, 1, 1, False, False, f"chr1:{snp_p0+1}:{snp_ref}:{snp_alt}"),
-            (focal_p0, [focal_ref, focal_alt], 1, 0, 1, True, False, f"chr1:{focal_p0+1}:{focal_ref}:{focal_alt}"),
+            (
+                snp_p0,
+                [snp_ref, snp_alt],
+                0,
+                1,
+                1,
+                False,
+                False,
+                f"chr1:{snp_p0 + 1}:{snp_ref}:{snp_alt}",
+            ),
+            (
+                focal_p0,
+                [focal_ref, focal_alt],
+                1,
+                0,
+                1,
+                True,
+                False,
+                f"chr1:{focal_p0 + 1}:{focal_ref}:{focal_alt}",
+            ),
         ],
         # 3) Unphased 0/1 (`ps_opt = None`):
         [
-            (snp_p0, [snp_ref, snp_alt], 0, 1, None, False, False, f"chr1:{snp_p0+1}:{snp_ref}:{snp_alt}"),
-            (focal_p0, [focal_ref, focal_alt], 0, 1, None, True, False, f"chr1:{focal_p0+1}:{focal_ref}:{focal_alt}"),
+            (
+                snp_p0,
+                [snp_ref, snp_alt],
+                0,
+                1,
+                None,
+                False,
+                False,
+                f"chr1:{snp_p0 + 1}:{snp_ref}:{snp_alt}",
+            ),
+            (
+                focal_p0,
+                [focal_ref, focal_alt],
+                0,
+                1,
+                None,
+                True,
+                False,
+                f"chr1:{focal_p0 + 1}:{focal_ref}:{focal_alt}",
+            ),
         ],
     ]
 
@@ -92,7 +145,9 @@ def test_patch_fasta_symmetry_and_phase_state_invariance(tmp_path: Path) -> None
             "sites": sites,
         }
         out_fa = tmp_path / f"patch_{idx}.fa"
-        spec = build_symmetric_focal_patch_fasta([cl], ref_fa, out_fa, flank_bp=300, build_index=False)
+        spec = build_symmetric_focal_patch_fasta(
+            [cl], ref_fa, out_fa, flank_bp=300, build_index=False
+        )
         assert spec.contig_count == 2
         fasta_texts.append(out_fa.read_text(encoding="ascii"))
 
@@ -104,7 +159,9 @@ def test_patch_fasta_symmetry_and_phase_state_invariance(tmp_path: Path) -> None
         assert len(a_seq) - len(r_seq) == 16
 
 
-def test_short_54bp_16bp_insertion_rescue_and_paralog_fail_closed_with_real_bwa(tmp_path: Path) -> None:
+def test_short_54bp_16bp_insertion_rescue_and_paralog_fail_closed_with_real_bwa(
+    tmp_path: Path,
+) -> None:
     """Real `bwa mem` test:
     1) A `54 bp` `16 bp`-insertion ALT pair with `k_max = 18 < 19 bp` is completely unmapped (`0x4`)
        in default linear `bwa mem`, rescued by `local-indel-patch-v1`, and accepted as `ALT` (`0` errors)
@@ -147,7 +204,9 @@ def test_short_54bp_16bp_insertion_rescue_and_paralog_fail_closed_with_real_bwa(
     # Pair 1 (`alt_short_54`): 54 bp physical template on `chr1` ALT:
     # 18 bp left of insertion (`chr1[focal_p0 - 17 : focal_p0 + 1]`) + 16 bp `ins_16` + 20 bp right (`chr1[focal_p0 + 1 : focal_p0 + 21]`),
     # with 1 sequencing error at right-flank offset 10 -> max exact `GRCh38` match is 18 bp (`< 19 bp` BWA `-k 19` seed)!
-    hap_alt_54 = list(chr1[focal_p0 - 17 : focal_p0 + 1] + ins_16 + chr1[focal_p0 + 1 : focal_p0 + 21])
+    hap_alt_54 = list(
+        chr1[focal_p0 - 17 : focal_p0 + 1] + ins_16 + chr1[focal_p0 + 1 : focal_p0 + 21]
+    )
     assert len(hap_alt_54) == 54
     # Introduce 1 base error 10 bp into the 20 bp right flank so right flank splits into 9 bp + 10 bp (< 19 bp) on `chr1`,
     # while on `patch_ALT` it still has a `18 + 16 + 9 = 43 bp` contiguous exact seed!
@@ -169,7 +228,13 @@ def test_short_54bp_16bp_insertion_rescue_and_paralog_fail_closed_with_real_bwa(
     s0_r2 = tmp_path / "s0_R2.fq"
     test_pairs = [
         ("alt_short_54", alt_54_r1, [30] * len(alt_54_r1), alt_54_r2, [30] * len(alt_54_r2)),
-        ("ref_captured_100", ref_100_r1, [30] * len(ref_100_r1), ref_100_r2, [30] * len(ref_100_r2)),
+        (
+            "ref_captured_100",
+            ref_100_r1,
+            [30] * len(ref_100_r1),
+            ref_100_r2,
+            [30] * len(ref_100_r2),
+        ),
         ("paralog_decoy_90", par_r1, [30] * len(par_r1), par_r2, [30] * len(par_r2)),
     ]
     with s0_r1.open("w", encoding="ascii") as f1, s0_r2.open("w", encoding="ascii") as f2:
@@ -178,7 +243,17 @@ def test_short_54bp_16bp_insertion_rescue_and_paralog_fail_closed_with_real_bwa(
             f2.write(f"@{qn}\n{s2}\n+\n{''.join(chr(q + 33) for q in q2)}\n")
 
     s0_sam = subprocess.check_output(
-        [str(bwa_exe), "mem", "-a", "-M", "-I", "75,20,130,30", str(ref_fa), str(s0_r1), str(s0_r2)],
+        [
+            str(bwa_exe),
+            "mem",
+            "-a",
+            "-M",
+            "-I",
+            "75,20,130,30",
+            str(ref_fa),
+            str(s0_r1),
+            str(s0_r2),
+        ],
         stderr=subprocess.DEVNULL,
         text=True,
     )
@@ -246,11 +321,23 @@ def test_short_54bp_16bp_insertion_rescue_and_paralog_fail_closed_with_real_bwa(
                     w1.write(f"@{qn}__{qi}\n{r1s}\n+\n{''.join(chr(q + 33) for q in r1q)}\n")
                     w2.write(f"@{qn}__{qi}\n{r2s}\n+\n{''.join(chr(q + 33) for q in r2q)}\n")
         cf_sam = subprocess.check_output(
-            [str(bwa_exe), "mem", "-a", "-M", "-I", "75,20,130,30", str(ref_fa), str(cf_r1), str(cf_r2)],
+            [
+                str(bwa_exe),
+                "mem",
+                "-a",
+                "-M",
+                "-I",
+                "75,20,130,30",
+                str(ref_fa),
+                str(cf_r1),
+                str(cf_r2),
+            ],
             stderr=subprocess.DEVNULL,
             text=True,
         )
-        cf_decoys: dict[str, list[str]] = {qn: list(s0_offtarget_decoys[qn]) for qn in candidate_ids}
+        cf_decoys: dict[str, list[str]] = {
+            qn: list(s0_offtarget_decoys[qn]) for qn in candidate_ids
+        }
         for ln in cf_sam.splitlines():
             if not ln or ln[0] == "@":
                 continue
@@ -276,7 +363,12 @@ def test_short_54bp_16bp_insertion_rescue_and_paralog_fail_closed_with_real_bwa(
         ev_rows = {
             r["qname"]: r["verdicts"][0]
             for r in wasp2_rust.evaluate_combinatorics_remap_batch_py(
-                [cluster], eval_in, constructor=ctor, background_policy="marginalized", insert_qual=20, num_threads=2
+                [cluster],
+                eval_in,
+                constructor=ctor,
+                background_policy="marginalized",
+                insert_qual=20,
+                num_threads=2,
             )
         }
         # 1) `alt_short_54` is rescued and accepted as `"ALT"`:
@@ -293,7 +385,9 @@ def test_short_54bp_16bp_insertion_rescue_and_paralog_fail_closed_with_real_bwa(
             insert_qual=20,
             num_threads=1,
         )[0]["verdicts"][0]
-        assert ev_rows["ref_captured_100"]["log_odds_alt_vs_ref"] == base_only["log_odds_alt_vs_ref"]
+        assert (
+            ev_rows["ref_captured_100"]["log_odds_alt_vs_ref"] == base_only["log_odds_alt_vs_ref"]
+        )
         # 3) `paralog_decoy_90` MUST fail closed (`accepted_1b == False`, `observed_decoy_competition`):
         if "paralog_decoy_90" in ev_rows:
             assert ev_rows["paralog_decoy_90"]["accepted_1b"] is False
@@ -316,9 +410,22 @@ def test_long_320bp_fragment_geometry_and_lossless_skip_helper(tmp_path: Path) -
         "chrom": "chr1",
         "window_start0": 800,
         "full_reference": chr1[800:3200],
-        "sites": [(focal_p0, [focal_ref, focal_alt], 0, 1, 1, True, False, f"chr1:{focal_p0+1}:{focal_ref}:{focal_alt}")],
+        "sites": [
+            (
+                focal_p0,
+                [focal_ref, focal_alt],
+                0,
+                1,
+                1,
+                True,
+                False,
+                f"chr1:{focal_p0 + 1}:{focal_ref}:{focal_alt}",
+            )
+        ],
     }
-    patch_spec = build_symmetric_focal_patch_fasta([cluster], ref_fa, tmp_path / "patch_long.fa", bwa_bin=bwa_exe)
+    patch_spec = build_symmetric_focal_patch_fasta(
+        [cluster], ref_fa, tmp_path / "patch_long.fa", bwa_bin=bwa_exe
+    )
 
     # 320 bp physical ALT fragment: Mate 1 (50 bp) spans 18 bp insertion (`16 + 18 + 16 = 50 bp`, `k_max = 16 < 19`),
     # Mate 2 (50 bp) sits 270..320 bp downstream:
@@ -326,19 +433,31 @@ def test_long_320bp_fragment_geometry_and_lossless_skip_helper(tmp_path: Path) -
     m1 = alt_hap[:50]
     m2 = rc_seq(alt_hap[270:320])
     sup = supplement_uncaptured_memory_pairs(
-        patch_spec, [("long_frag_320", m1, [30] * 50, m2, [30] * 50)], bwa_I="320,25,400,200", bwa_bin=bwa_exe
+        patch_spec,
+        [("long_frag_320", m1, [30] * 50, m2, [30] * 50)],
+        bwa_I="320,25,400,200",
+        bwa_bin=bwa_exe,
     )
     assert sup.rescued_qname_to_cluster == {"long_frag_320": 0}
 
-    assert is_lossless_clean_offtarget_proper_pair(
-        [(False, True, 60, False, True, 1), (False, True, 60, False, True, 2)]
-    ) is True
-    assert is_lossless_clean_offtarget_proper_pair(
-        [(False, True, 0, False, True, 1), (False, True, 60, False, True, 2)]
-    ) is False
-    assert is_lossless_clean_offtarget_proper_pair(
-        [(False, True, 60, True, False, 1), (False, True, 60, False, True, 2)]
-    ) is False
+    assert (
+        is_lossless_clean_offtarget_proper_pair(
+            [(False, True, 60, False, True, 1), (False, True, 60, False, True, 2)]
+        )
+        is True
+    )
+    assert (
+        is_lossless_clean_offtarget_proper_pair(
+            [(False, True, 0, False, True, 1), (False, True, 60, False, True, 2)]
+        )
+        is False
+    )
+    assert (
+        is_lossless_clean_offtarget_proper_pair(
+            [(False, True, 60, True, False, 1), (False, True, 60, False, True, 2)]
+        )
+        is False
+    )
 
 
 def test_exact_segmental_duplication_zero_divergence_fails_closed(tmp_path: Path) -> None:
@@ -370,9 +489,14 @@ def test_exact_segmental_duplication_zero_divergence_fails_closed(tmp_path: Path
     hap_54 = chr1[focal_p0 - 17 : focal_p0 + 1] + ins_16 + chr1[focal_p0 + 1 : focal_p0 + 21]
     r1_s, r2_s = hap_54, rc_seq(hap_54)
 
-    patch_spec = build_symmetric_focal_patch_fasta([cluster], ref_fa, tmp_path / "p_dup.fa", bwa_bin=bwa_exe)
+    patch_spec = build_symmetric_focal_patch_fasta(
+        [cluster], ref_fa, tmp_path / "p_dup.fa", bwa_bin=bwa_exe
+    )
     sup = supplement_uncaptured_memory_pairs(
-        patch_spec, [("dup_54", r1_s, [30] * 54, r2_s, [30] * 54)], bwa_I="54,10,80,30", bwa_bin=bwa_exe
+        patch_spec,
+        [("dup_54", r1_s, [30] * 54, r2_s, [30] * 54)],
+        bwa_I="54,10,80,30",
+        bwa_bin=bwa_exe,
     )
     assert sup.rescued_qname_to_cluster == {"dup_54": 0}
 
@@ -741,7 +865,9 @@ def test_cli_long_insert_620bp_offtarget_paralog_fails_closed(tmp_path: Path) ->
     ins_14 = "TACGTACGTACGTA"
     focal_alt = focal_ref + ins_14
     # Build the 620 bp ALT template on chr1 `[focal_p0 - 30 .. focal_p0 + 576)` (+14 bp ins = 620 bp):
-    alt_template_620 = chr1[focal_p0 - 30 : focal_p0 + 1] + ins_14 + chr1[focal_p0 + 1 : focal_p0 + 576]
+    alt_template_620 = (
+        chr1[focal_p0 - 30 : focal_p0 + 1] + ins_14 + chr1[focal_p0 + 1 : focal_p0 + 576]
+    )
     assert len(alt_template_620) == 620
 
     # Plant this exact 620 bp paralog on `chr2_long`:
@@ -882,7 +1008,9 @@ def test_cli_same_chrom_950bp_tandem_paralog_annulus_fails_closed(tmp_path: Path
     focal_ref = chr1_base[focal_p0]
     ins_14 = "CGTACGTACGTACG"
     focal_alt = focal_ref + ins_14
-    alt_seg_84 = chr1_base[focal_p0 - 34 : focal_p0 + 1] + ins_14 + chr1_base[focal_p0 + 1 : focal_p0 + 36]
+    alt_seg_84 = (
+        chr1_base[focal_p0 - 34 : focal_p0 + 1] + ins_14 + chr1_base[focal_p0 + 1 : focal_p0 + 36]
+    )
     # Plant tandem paralog on `chr1` at `focal_p0 + 950 = 2450` (outside window_end0 = 2301, < 1200 bp!):
     tandem_p0 = focal_p0 + 950
     chr1 = chr1_base[:tandem_p0] + alt_seg_84 + chr1_base[tandem_p0 + len(alt_seg_84) :]
@@ -953,7 +1081,17 @@ def test_cli_same_chrom_950bp_tandem_paralog_annulus_fails_closed(tmp_path: Path
     rem_bam = odir / "rem.bam"
     with rem_sam.open("wb") as wr_s:
         subprocess.run(
-            [str(bwa_exe), "mem", "-a", "-M", "-I", "84,15,140,30", str(ref_fa), b_doc["remap_fq1"], b_doc["remap_fq2"]],
+            [
+                str(bwa_exe),
+                "mem",
+                "-a",
+                "-M",
+                "-I",
+                "84,15,140,30",
+                str(ref_fa),
+                b_doc["remap_fq1"],
+                b_doc["remap_fq2"],
+            ],
             stdout=wr_s,
             stderr=subprocess.DEVNULL,
             check=True,
@@ -962,7 +1100,9 @@ def test_cli_same_chrom_950bp_tandem_paralog_annulus_fails_closed(tmp_path: Path
     pysam.index(str(rem_bam))
 
     filt_bam = odir / "filt.bam"
-    r_fl = runner.invoke(map_app, ["filter-remapped", str(rem_bam), "--json", str(b_json), "-o", str(filt_bam)])
+    r_fl = runner.invoke(
+        map_app, ["filter-remapped", str(rem_bam), "--json", str(b_json), "-o", str(filt_bam)]
+    )
     assert r_fl.exit_code == 0, r_fl.output
 
     cnt_tsv = odir / "cnt.tsv"
@@ -1074,7 +1214,17 @@ def test_cli_contig_end_boundary_supplement_valid_bam(tmp_path: Path) -> None:
     rem_bam = odir / "rem.bam"
     with rem_sam.open("wb") as wr_s:
         subprocess.run(
-            [str(bwa_exe), "mem", "-a", "-M", "-I", "175,20,250,100", str(ref_fa), b_doc["remap_fq1"], b_doc["remap_fq2"]],
+            [
+                str(bwa_exe),
+                "mem",
+                "-a",
+                "-M",
+                "-I",
+                "175,20,250,100",
+                str(ref_fa),
+                b_doc["remap_fq1"],
+                b_doc["remap_fq2"],
+            ],
             stdout=wr_s,
             stderr=subprocess.DEVNULL,
             check=True,
@@ -1083,7 +1233,9 @@ def test_cli_contig_end_boundary_supplement_valid_bam(tmp_path: Path) -> None:
     pysam.index(str(rem_bam))
 
     filt_bam = odir / "filt.bam"
-    r_fl = runner.invoke(map_app, ["filter-remapped", str(rem_bam), "--json", str(b_json), "-o", str(filt_bam)])
+    r_fl = runner.invoke(
+        map_app, ["filter-remapped", str(rem_bam), "--json", str(b_json), "-o", str(filt_bam)]
+    )
     assert r_fl.exit_code == 0, r_fl.output
 
     with pysam.AlignmentFile(str(filt_bam), "rb") as bf:
@@ -1222,7 +1374,18 @@ def test_cli_focal_patch_v2_csr_and_emit_haplotype_inferred_opt_in(tmp_path: Pat
     rem_bam = odir_v2 / "rem.bam"
     with rem_sam.open("wb") as wr_s:
         subprocess.run(
-            [str(bwa_exe), "mem", "-M", "-h", "64,64", "-L", "5,5", str(ref_fa), b_v2["remap_fq1"], b_v2["remap_fq2"]],
+            [
+                str(bwa_exe),
+                "mem",
+                "-M",
+                "-h",
+                "64,64",
+                "-L",
+                "5,5",
+                str(ref_fa),
+                b_v2["remap_fq1"],
+                b_v2["remap_fq2"],
+            ],
             stdout=wr_s,
             stderr=subprocess.DEVNULL,
             check=True,
@@ -1233,7 +1396,15 @@ def test_cli_focal_patch_v2_csr_and_emit_haplotype_inferred_opt_in(tmp_path: Pat
     filt_bam = odir_v2 / "filt.bam"
     r_fl = runner.invoke(
         map_app,
-        ["filter-remapped", str(rem_bam), "--json", str(b_v2_path), "--emit-haplotype-inferred", "-o", str(filt_bam)],
+        [
+            "filter-remapped",
+            str(rem_bam),
+            "--json",
+            str(b_v2_path),
+            "--emit-haplotype-inferred",
+            "-o",
+            str(filt_bam),
+        ],
     )
     assert r_fl.exit_code == 0, r_fl.output
 
@@ -1266,21 +1437,28 @@ def test_cli_focal_patch_v2_csr_and_emit_haplotype_inferred_opt_in(tmp_path: Pat
     # Verify SAM tag hygiene (`[MEDIUM-1]`): non-reserved `WH`/`WT` used, ZERO reserved standard `HI:Z` tags,
     # and `[HIGH-3b]` rescued ALT record carries a gapped `I` CIGAR:
     with pysam.AlignmentFile(str(filt_bam), "rb") as chk_bam:
-        recs_out = [r for r in chk_bam.fetch(until_eof=True) if not r.is_secondary and not r.is_supplementary]
+        recs_out = [
+            r
+            for r in chk_bam.fetch(until_eof=True)
+            if not r.is_secondary and not r.is_supplementary
+        ]
         assert all(not r.has_tag("HI") and not r.has_tag("HA") for r in recs_out)
         assert any(r.has_tag("WH") and r.has_tag("WT") for r in recs_out)
         assert any("I" in (r.cigarstring or "") for r in recs_out if r.query_name == "v2_alt_54")
 
 
-def test_cli_joint_mode_patch_v2_upstream_snv_and_hom_del_no_duplicate_bam_records(tmp_path: Path) -> None:
+def test_cli_joint_mode_patch_v2_upstream_snv_and_hom_del_no_duplicate_bam_records(
+    tmp_path: Path,
+) -> None:
     r"""Regression test for `[HIGH-3a]`, `[HIGH-3b]`, `[HIGH-3c]`, and `[MEDIUM-1]`:
     In `--variants joint` with an upstream `1/1` deletion (`\Delta_pre = -4`) AND an upstream phased `0|1` SNV
     inside the same cluster, `focal-patch-v2` + `--emit-haplotype-inferred` must:
     1. Emit exact gapped `I` CIGARs anchored to the true focal indel (not the upstream SNV!),
     2. Project coordinates accurately across `\Delta_pre = -4`,
     3. Emit ZERO duplicate primary `(qname, is_read1)` BAM records and ZERO reserved `HI` tags."""
-    import polars as pl
     import random
+
+    import polars as pl
     from typer.testing import CliRunner
 
     from counting.__main__ import app as count_app
@@ -1292,7 +1470,12 @@ def test_cli_joint_mode_patch_v2_upstream_snv_and_hom_del_no_duplicate_bam_recor
     ref_fa = tmp_path / "ref_joint.fa"
     ref_fa.write_text(f">chr1\n{ref_s}\n", encoding="ascii")
     pysam.faidx(str(ref_fa))
-    subprocess.run([str(bwa_exe), "index", str(ref_fa)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+    subprocess.run(
+        [str(bwa_exe), "index", str(ref_fa)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=True,
+    )
 
     # Upstream `1/1` 4-bp deletion at pos0=500 (`pos1=501`, ref=`ref_s[500:505]`, alt=`ref_s[500]`),
     # upstream `0|1` SNV at pos0=706 (`pos1=707`), focal `0|1` 16-bp insertion at pos0=720 (`pos1=721`):
@@ -1317,7 +1500,15 @@ def test_cli_joint_mode_patch_v2_upstream_snv_and_hom_del_no_duplicate_bam_recor
     )
 
     # Build true donor ALT chromosome (`1/1` del + `1` SNP + `1` focal 16-bp insertion):
-    donor_alt = ref_s[:500] + hom_del_alt + ref_s[505:706] + snp_alt + ref_s[707:720] + foc_alt + ref_s[721:]
+    donor_alt = (
+        ref_s[:500]
+        + hom_del_alt
+        + ref_s[505:706]
+        + snp_alt
+        + ref_s[707:720]
+        + foc_alt
+        + ref_s[721:]
+    )
     # Focal insertion starts at `720 - 4 = 716` on `donor_alt` (`17` bases `716..733`).
     # Use 50-bp overlapping pair `[700..750)` (`17 bp` left + `16 bp` ins + `17 bp` right -> `< 19 bp` BWA SMEM on both flanks, so S0 is 100% unmapped!):
     r1_s = donor_alt[700:750]
@@ -1374,7 +1565,18 @@ def test_cli_joint_mode_patch_v2_upstream_snv_and_hom_del_no_duplicate_bam_recor
     rem_bam = odir / "rem_j.bam"
     with rem_sam.open("wb") as wr_s:
         subprocess.run(
-            [str(bwa_exe), "mem", "-M", "-h", "64,64", "-L", "5,5", str(ref_fa), bdl["remap_fq1"], bdl["remap_fq2"]],
+            [
+                str(bwa_exe),
+                "mem",
+                "-M",
+                "-h",
+                "64,64",
+                "-L",
+                "5,5",
+                str(ref_fa),
+                bdl["remap_fq1"],
+                bdl["remap_fq2"],
+            ],
             stdout=wr_s,
             stderr=subprocess.DEVNULL,
             check=True,
@@ -1385,18 +1587,30 @@ def test_cli_joint_mode_patch_v2_upstream_snv_and_hom_del_no_duplicate_bam_recor
     filt_bam = odir / "filt_j.bam"
     r_fl = runner.invoke(
         map_app,
-        ["filter-remapped", str(rem_bam), "--json", str(bdl_p), "--emit-haplotype-inferred", "-o", str(filt_bam)],
+        [
+            "filter-remapped",
+            str(rem_bam),
+            "--json",
+            str(bdl_p),
+            "--emit-haplotype-inferred",
+            "-o",
+            str(filt_bam),
+        ],
     )
     assert r_fl.exit_code == 0, r_fl.output
 
     with pysam.AlignmentFile(str(filt_bam), "rb") as fb:
-        prim = [r for r in fb.fetch(until_eof=True) if not r.is_secondary and not r.is_supplementary]
+        prim = [
+            r for r in fb.fetch(until_eof=True) if not r.is_secondary and not r.is_supplementary
+        ]
         keys = [(r.query_name, r.is_read1) for r in prim]
         assert len(keys) == len(set(keys)), f"Duplicate primary BAM records found: {keys}"
         assert all(not r.has_tag("HI") and not r.has_tag("HA") for r in prim)
         ins_recs = [r for r in prim if r.query_name == "j_ins_pair"]
         assert len(ins_recs) == 2
-        assert any("16I" in (r.cigarstring or "") for r in ins_recs), [r.cigarstring for r in ins_recs]
+        assert any("16I" in (r.cigarstring or "") for r in ins_recs), [
+            r.cigarstring for r in ins_recs
+        ]
 
     cnt_tsv = odir / "counts_j.tsv"
     r_cn = runner.invoke(
@@ -1420,9 +1634,3 @@ def test_cli_joint_mode_patch_v2_upstream_snv_and_hom_del_no_duplicate_bam_recor
     df_j = pl.read_csv(cnt_tsv, separator="\t")
     indel_row = df_j.filter(pl.col("pos") == 721)
     assert (int(indel_row["ref_count"][0]), int(indel_row["alt_count"][0])) == (0, 1)
-
-
-
-
-
-

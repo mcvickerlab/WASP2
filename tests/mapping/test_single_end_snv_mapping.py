@@ -23,7 +23,6 @@ from counting.run_counting import run_count_variants
 from mapping.run_mapping import run_make_remap_reads, run_wasp_filt
 
 
-
 def _tool_env() -> dict[str, str]:
     env = os.environ.copy()
     return env
@@ -220,7 +219,9 @@ def test_single_end_snv_make_reads_bwa_filter_and_count_end_to_end(
         samples=["S1"],
         out_file=str(counts_tsv),
     )
-    rows = [ln.split("\t") for ln in counts_tsv.read_text(encoding="utf-8").strip().splitlines()[1:]]
+    rows = [
+        ln.split("\t") for ln in counts_tsv.read_text(encoding="utf-8").strip().splitlines()[1:]
+    ]
     by_pos = {int(r[2]): (int(r[-3]), int(r[-2])) for r in rows}
     assert by_pos[pos0 + 1] == (1, 1)
     assert by_pos[bias_pos0 + 1] == (0, 0)

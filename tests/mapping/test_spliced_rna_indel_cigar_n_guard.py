@@ -170,7 +170,10 @@ def test_spliced_rna_cigar_n_indel_guard_all_three_regimes(tmp_path: Path) -> No
         threads=2,
     )
 
-    assert bundle["spliced_rna_indel_scope"] == "exonic_unspliced_supported_spliced_junction_fail_closed_guard"
+    assert (
+        bundle["spliced_rna_indel_scope"]
+        == "exonic_unspliced_supported_spliced_junction_fail_closed_guard"
+    )
 
     # Case 1: intron_skip_pair MUST be untouched in keep.bam!
     with pysam.AlignmentFile(bundle["keep_bam"], "rb") as kp:
@@ -188,4 +191,7 @@ def test_spliced_rna_cigar_n_indel_guard_all_three_regimes(tmp_path: Path) -> No
 
     audit_path = out_dir / f"{sorted_bam.stem}.combinatorics_make_reads_audit.json"
     audit = json.loads(audit_path.read_text(encoding="utf-8"))
-    assert audit["spliced_rna_indel_scope"] == "exonic_unspliced_supported_spliced_junction_fail_closed_guard"
+    assert (
+        audit["spliced_rna_indel_scope"]
+        == "exonic_unspliced_supported_spliced_junction_fail_closed_guard"
+    )

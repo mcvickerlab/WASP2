@@ -13,14 +13,15 @@ import zipfile
 from pathlib import Path
 from urllib.request import urlopen
 
-
 VERSION = "2.5.5"
 CHECKSUMS = {
     "x86_64": "38472e806f56ed23d32cbe7a7fe1b7260680f892647aa78c2f6882f8f272a026",
     "aarch64": "d6fd63a46b92308aca32ddcc562f3e7897303ab48656693972a2543bffa07fcc",
 }
 WRAPPERS = ("bowtie2", "bowtie2-build", "bowtie2-inspect")
-TOOLS = WRAPPERS + tuple(f"bowtie2-{role}-{size}" for role in ("align", "build", "inspect") for size in ("s", "l"))
+TOOLS = WRAPPERS + tuple(
+    f"bowtie2-{role}-{size}" for role in ("align", "build", "inspect") for size in ("s", "l")
+)
 
 
 def release_url(arch):
@@ -87,10 +88,16 @@ def main():
             for candidate in prepared.rglob("*"):
                 if candidate.is_file():
                     existing = prefix / candidate.relative_to(prepared)
-                    if existing.is_symlink() or not existing.is_file() or digest(existing) != digest(candidate):
-                        raise ValueError(f"Existing installation differs at {existing}")
+                    if (
+                        existing.is_symlink()
+                        or not existing.is_file()
+                        or digest(existing) != digest(candidate)
+                    ):
+                        raise ValueError(f"Existing installation differs at {existing}") from error
                     if os.access(candidate, os.X_OK) and not os.access(existing, os.X_OK):
-                        raise ValueError(f"Existing command is not executable: {existing}")
+                        raise ValueError(
+                            f"Existing command is not executable: {existing}"
+                        ) from error
 
 
 if __name__ == "__main__":

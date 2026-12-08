@@ -1,4 +1,5 @@
 """Regression tests for indexed FASTA safety, repeat completion, unphased VCFs, and capture-offset analysis."""
+
 from __future__ import annotations
 
 import csv
@@ -29,11 +30,13 @@ def test_safe_indexed_fasta_eof_uppercase_and_gzip_rejection(tmp_path: Path) -> 
         wasp2_rust.fetch_fasta_windows_batch_py(str(gz_fa), [("chr1", 0, 2)])
 
 
-def test_v7a_repeat_certificate_certifies_unique_mate_and_rejects_dual_repeat(tmp_path: Path) -> None:
+def test_v7a_repeat_certificate_certifies_unique_mate_and_rejects_dual_repeat(
+    tmp_path: Path,
+) -> None:
     import wasp2_rust
 
     # Construct 3 kb reference with a 300 bp high-copy repeat (copied 70 times!) + unique flank:
-    rep_unit = ("ACGT" * 75)  # 300 bp
+    rep_unit = "ACGT" * 75  # 300 bp
     # Build unique deterministic 600 bp sequence:
     x = 0x1234_5678_9ABC_DEF0
     bases = "ACGT"
@@ -124,7 +127,9 @@ def test_colocalized_snv_and_indel_dedupe_and_offset_modes(tmp_path: Path) -> No
     run_ai_analysis(counts, phased=True, out_file=str(out_none), capture_offset_mode="none")
     assert out_def.read_bytes() == out_none.read_bytes()
 
-    rows_def = {r["region"]: r for r in csv.DictReader(out_def.open("r", encoding="utf-8"), delimiter="\t")}
+    rows_def = {
+        r["region"]: r for r in csv.DictReader(out_def.open("r", encoding="utf-8"), delimiter="\t")
+    }
     assert int(rows_def["peakA"]["snp_count"]) == 2
 
     # Check WaspAnalysisData ignores new haplotype_inferred / se_log_eta metadata columns:
@@ -152,11 +157,15 @@ def test_colocalized_snv_and_indel_dedupe_and_offset_modes(tmp_path: Path) -> No
     )
     out_pv_glob = tmp_path / "out_pv_glob.tsv"
     run_ai_analysis(pv_counts, per_variant=True, phased=True, out_file=str(out_pv_glob))
-    glob_regs = {r["region"] for r in csv.DictReader(out_pv_glob.open("r", encoding="utf-8"), delimiter="\t")}
+    glob_regs = {
+        r["region"] for r in csv.DictReader(out_pv_glob.open("r", encoding="utf-8"), delimiter="\t")
+    }
     assert "chr1_500_A_G" in glob_regs and "chr1_500_A_ACGTACGT" in glob_regs
 
     out_pd_snv = tmp_path / "out_pd_snv.tsv"
-    run_ai_analysis(pv_counts, scope="per-donor", unit="snv", min_donor_observations=5, out_file=str(out_pd_snv))
+    run_ai_analysis(
+        pv_counts, scope="per-donor", unit="snv", min_donor_observations=5, out_file=str(out_pd_snv)
+    )
     pd_rows = list(csv.DictReader(out_pd_snv.open("r", encoding="utf-8"), delimiter="\t"))
     assert sum(1 for r in pd_rows if int(r["pos"]) == 500) == 2
 
@@ -176,6 +185,7 @@ def test_v7a_boundary_straddling_paralog_emits_intact_decoy_window(tmp_path: Pat
     """Regression: A tandem paralog straddling `window_start0 = 1000` (`[850, 1150)`)
     must be emitted 100% intact in `extra_decs` rather than truncated at `1000`!"""
     import pysam
+
     import wasp2_rust
     from wasp2.combinatorics_indels import rc_seq
 
@@ -206,7 +216,9 @@ def test_v7a_boundary_straddling_paralog_emits_intact_decoy_window(tmp_path: Pat
         "capture_lo0": 1980,
         "capture_hi0": 2025,
         "full_reference": chr1[1000:3000],
-        "sites": [(2000, [chr1[2000], chr1[2000] + "ACGTACGTAC"], 0, 1, 1, True, False, "chr1:2001:N:INS")],
+        "sites": [
+            (2000, [chr1[2000], chr1[2000] + "ACGTACGTAC"], 0, 1, 1, True, False, "chr1:2001:N:INS")
+        ],
         "focal_locus_ids": ["chr1:2001:N:INS"],
     }
     # R1 spans `[1960..2060)` (copied at `[860..960)`!), R2 spans `[2120..2220)` (copied at `[1020..1120)` across `win_lo0=1000`!):
@@ -228,9 +240,13 @@ def test_v7a_boundary_straddling_paralog_emits_intact_decoy_window(tmp_path: Pat
     cert_ok, extra_decs = certs[0]
     assert cert_ok is True
     # Verify `[850..1150)` (`focal_slice`) is 100% present intact inside `extra_decs` AND causes evaluator rejection!
-    assert any(focal_slice in w for w in extra_decs), "Boundary-straddling paralog [850..1150) was truncated!"
+    assert any(focal_slice in w for w in extra_decs), (
+        "Boundary-straddling paralog [850..1150) was truncated!"
+    )
     ev_after = {**ev, "mapper_search_incomplete": False, "decoy_windows": extra_decs}
-    res = wasp2_rust.evaluate_combinatorics_remap_batch_py([cl], [ev_after], "twin5p", "marginalized", 20, 1)
+    res = wasp2_rust.evaluate_combinatorics_remap_batch_py(
+        [cl], [ev_after], "twin5p", "marginalized", 20, 1
+    )
     assert res[0]["verdicts"][0]["accepted_1b"] is False
     assert res[0]["verdicts"][0]["reason"] == "observed_decoy_competition"
 
@@ -257,6 +273,7 @@ def test_unphased_vcf_dense_neighbor_snvs_iupac_masking(tmp_path: Path) -> None:
     neighbor SNVs inside the `600 bp` flank) must retain the `0/1` focal indel as a first-class
     target AND IUPAC-mask excess unphased SNVs beyond the `8`-axis DAG cap (`0` REF bias)."""
     import pysam
+
     from wasp2.combinatorics_indels import parse_vcf_for_combinatorics
 
     x = 0x9F01_2026_ABCD_EF01
@@ -314,4 +331,3 @@ def test_unphased_vcf_dense_neighbor_snvs_iupac_masking(tmp_path: Path) -> None:
     assert len(focal_sites) == 1
     assert len(unmasked_unphased_bg) == 8
     assert len(masked_excess_bg) == 3
-

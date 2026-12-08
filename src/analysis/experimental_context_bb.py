@@ -52,9 +52,7 @@ from .as_analysis import RHO_EPSILON, beta_binomial_logpmf, clamp_rho, prepare_i
 UTC = timezone.utc
 
 SCHEMA_CONTEXT_CALIBRATION_AUDIT_V1 = "wasp2.experimental-context-calibration.audit.v1"
-EXPERIMENTAL_BANNER = (
-    "EXPERIMENTAL — opt-in empirical calibration workflow; standard Beta-Binomial remains the default"
-)
+EXPERIMENTAL_BANNER = "EXPERIMENTAL — opt-in empirical calibration workflow; standard Beta-Binomial remains the default"
 
 CalibrationMode = Literal["matched-control", "loco-in-assay"]
 
@@ -254,7 +252,9 @@ def _is_primitive_motif(motif: str) -> bool:
     return all(not (p % d == 0 and motif == motif[:d] * (p // d)) for d in range(1, p))
 
 
-def _span_overlaps_3x_repeat(win_seq: str, anchor_idx: int, allele_len: int, max_period: int) -> bool:
+def _span_overlaps_3x_repeat(
+    win_seq: str, anchor_idx: int, allele_len: int, max_period: int
+) -> bool:
     lo_t = anchor_idx
     hi_t = anchor_idx + allele_len
     n = len(win_seq)
@@ -353,9 +353,7 @@ class RepeatContextAnnotator:
             chunk_start = p - 1
         anchor = chunk_buf[p - 1 - chunk_start]
         if anchor not in ACGT_SET:
-            raise ValueError(
-                f"outside_experimental_scope:non_acgt_reference_anchor ({chrom}:{p})"
-            )
+            raise ValueError(f"outside_experimental_scope:non_acgt_reference_anchor ({chrom}:{p})")
         return (p - 1, anchor, anchor + tract) if is_ins else (p - 1, anchor + tract, anchor)
 
     def annotate(self, chrom: str, pos: int, ref: str, alt: str) -> VariantContextFeatures:
@@ -370,9 +368,7 @@ class RepeatContextAnnotator:
         if pos < 1:
             raise ValueError(f"Position must be 1-based (>= 1); got {chrom}:{pos}")
         if chrom not in self.contig_lengths:
-            raise ValueError(
-                f"outside_experimental_scope:contig_not_in_reference ({chrom})"
-            )
+            raise ValueError(f"outside_experimental_scope:contig_not_in_reference ({chrom})")
         if not ref_u or not alt_u or ref_u == alt_u or "," in alt_u:
             raise ValueError(
                 f"outside_experimental_scope:non_biallelic_alleles ({chrom}:{pos}:{ref}>{alt})"
@@ -464,7 +460,11 @@ class RepeatContextAnnotator:
         equiv_alt_len = max(0, equiv_ref_len - del_len + ins_len)
         equiv_longer_len = max(equiv_ref_len, equiv_alt_len)
 
-        unit = (nref[1:] if len(nref) > 1 and nalt else nref) if is_deletion else (nalt[1:] if len(nalt) > 1 and nref else nalt)
+        unit = (
+            (nref[1:] if len(nref) > 1 and nalt else nref)
+            if is_deletion
+            else (nalt[1:] if len(nalt) > 1 and nref else nalt)
+        )
         p_unit = next(
             div
             for div in range(1, indel_len + 1)
@@ -626,9 +626,7 @@ def read_and_annotate_counts_tsv(
 ) -> tuple[list[AnnotatedCountRow], str | None]:
     """Read a count TSV (plain or `.gz`), auto-detect region column, and annotate all rows."""
     if per_variant and (region_col is not None or groupby is not None):
-        raise ValueError(
-            "per_variant cannot be combined with region_col or groupby: choose one."
-        )
+        raise ValueError("per_variant cannot be combined with region_col or groupby: choose one.")
     path = Path(tsv_path)
     if not path.is_file():
         raise FileNotFoundError(f"Count TSV not found: {path}")
@@ -1290,7 +1288,9 @@ def fit_centered_dispersion_single(
     if ref_counts.size == 0:
         raise ValueError("Cannot fit dispersion without eligible observations")
     k_arr, n_arr = prepare_inference_counts(ref_counts, alt_counts, pseudocount=pseudocount)
-    mu0_vec = np.clip(np.broadcast_to(np.asarray(mu0_ref, dtype=np.float64), k_arr.shape), 1e-6, 1.0 - 1e-6)
+    mu0_vec = np.clip(
+        np.broadcast_to(np.asarray(mu0_ref, dtype=np.float64), k_arr.shape), 1e-6, 1.0 - 1e-6
+    )
 
     def nll_obj(rho: float) -> float:
         rho_safe = float(clamp_rho(rho))
@@ -1368,10 +1368,14 @@ def _evaluate_region_lrt(
             signs = np.where(gt_norm == 0, 1.0, -1.0)
 
             def phased_nll(eta: float) -> float:
-                p_vec = np.clip(expit(logit_mu0 + signs * float(eta)), RHO_EPSILON, 1.0 - RHO_EPSILON)
+                p_vec = np.clip(
+                    expit(logit_mu0 + signs * float(eta)), RHO_EPSILON, 1.0 - RHO_EPSILON
+                )
                 return float(
                     -np.sum(
-                        beta_binomial_logpmf(k_arr, n_arr, p_vec * conc_arr, (1.0 - p_vec) * conc_arr)
+                        beta_binomial_logpmf(
+                            k_arr, n_arr, p_vec * conc_arr, (1.0 - p_vec) * conc_arr
+                        )
                     )
                 )
 
@@ -1406,7 +1410,9 @@ def _evaluate_region_lrt(
 
             def unphased_nll(eta: float) -> float:
                 p0 = min(max(float(expit(l0_first + float(eta))), RHO_EPSILON), 1.0 - RHO_EPSILON)
-                ll0 = float(beta_binomial_logpmf(k_first, n_first, p0 * c_first, (1.0 - p0) * c_first))
+                ll0 = float(
+                    beta_binomial_logpmf(k_first, n_first, p0 * c_first, (1.0 - p0) * c_first)
+                )
                 p_plus = np.clip(expit(l0_rest + float(eta)), RHO_EPSILON, 1.0 - RHO_EPSILON)
                 p_minus = np.clip(expit(l0_rest - float(eta)), RHO_EPSILON, 1.0 - RHO_EPSILON)
                 lp1 = np.asarray(
@@ -1414,7 +1420,9 @@ def _evaluate_region_lrt(
                     dtype=np.float64,
                 )
                 lp2 = np.asarray(
-                    beta_binomial_logpmf(k_rest, n_rest, p_minus * c_rest, (1.0 - p_minus) * c_rest),
+                    beta_binomial_logpmf(
+                        k_rest, n_rest, p_minus * c_rest, (1.0 - p_minus) * c_rest
+                    ),
                     dtype=np.float64,
                 )
                 ll_rest = float(np.sum(math.log(0.5) + np.logaddexp(lp1, lp2)))
@@ -1466,7 +1474,9 @@ def _evaluate_region_lrt(
         "rho_pred": float(np.mean(rho_pred_arr)),
         "imbalance_direction": imb_dir,
         "context_stratum": preds[0].stratum_key if len(stratum_set) == 1 else "mixed_region",
-        "subcontext": region_rows[0].features.subcontext if len(subctx_set) == 1 else "mixed_region",
+        "subcontext": region_rows[0].features.subcontext
+        if len(subctx_set) == 1
+        else "mixed_region",
         "l_tract_longer_bp": max(r.features.l_tract_longer_bp for r in region_rows),
         "fallback_triggered": any(p.fallback_triggered for p in preds),
     }
@@ -1539,9 +1549,7 @@ def run_experimental_context_calibrated_analysis(
             "(--matched-control-counts cannot be combined with --calibration-mode loco-in-assay)"
         )
     if str(count_file).lower().endswith(".h5ad") or Path(count_file).is_dir():
-        raise ValueError(
-            "outside_experimental_scope:single_cell_or_cohort_bundle_not_supported"
-        )
+        raise ValueError("outside_experimental_scope:single_cell_or_cohort_bundle_not_supported")
 
     _emit_experimental_calibration_banner()
 
@@ -1786,9 +1794,7 @@ def run_experimental_context_calibrated_analysis(
                                 if len(sub_set) == 1
                                 else "mixed_region"
                             ),
-                            "l_tract_longer_bp": max(
-                                r.features.l_tract_longer_bp for r in r_list
-                            ),
+                            "l_tract_longer_bp": max(r.features.l_tract_longer_bp for r in r_list),
                             "fallback_triggered": False,
                         }
                     )

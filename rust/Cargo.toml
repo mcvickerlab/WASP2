@@ -41,7 +41,7 @@ tempfile = "3.25"
 pyo3-build-config = "0.29"
 
 [features]
-default = ["extension-module"]
+default = []
 extension-module = ["pyo3/extension-module"]
 
 [profile.release]

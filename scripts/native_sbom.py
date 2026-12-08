@@ -59,7 +59,9 @@ def _source_components(manifest: Path) -> list[dict]:
         if not isinstance(url, str) or urlsplit(url).scheme != "https" or not urlsplit(url).netloc:
             raise ValueError(f"{name}: source URL must be HTTPS")
         if name == "bowtie2":
-            component = _component(name, record.get("version"), "upstream-binary", "distribution manifest")
+            component = _component(
+                name, record.get("version"), "upstream-binary", "distribution manifest"
+            )
         else:
             component = _component(name, record.get("version"), "source", "source manifest")
         component["externalReferences"] = [
