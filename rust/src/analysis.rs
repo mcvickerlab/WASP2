@@ -1,4 +1,7 @@
-use crate::scipy_compat::{betabinom_logpmf, numpy_sum};
+#![forbid(unsafe_code)]
+use crate::scipy_compat::{
+    betabinom_logpmf, betabinom_logpmf_cont, betabinom_logpmf_csv, numpy_sum,
+};
 /// WASP2 Analysis Module - Beta-binomial Allelic Imbalance Detection
 ///
 /// Rust implementation of the Python analysis stage (src/analysis/as_analysis.py)
@@ -7,7 +10,7 @@ use crate::scipy_compat::{betabinom_logpmf, numpy_sum};
 /// Performance target: 3-5x speedup over Python (2.7s → 0.5-0.9s)
 use anyhow::{Context, Result};
 use rayon::prelude::*;
-use statrs::distribution::{ChiSquared, ContinuousCDF};
+use statrs::distribution::{ChiSquared, ContinuousCDF, Normal};
 use std::collections::{HashMap, HashSet};
 
 // ============================================================================
@@ -20,6 +23,8 @@ use std::collections::{HashMap, HashSet};
 pub struct VariantCounts {
     pub chrom: String,
     pub pos: u32,
+    pub ref_allele: Option<String>,
+    pub alt_allele: Option<String>,
     pub ref_count: u32,
     pub alt_count: u32,
     pub region: String,
@@ -30,11 +35,14 @@ pub struct VariantCounts {
 }
 
 /// Deduplication key for matching Python's `df[keep_cols].drop_duplicates()`.
-/// Used to remove exact duplicate observations before analysis.
+/// Includes `(ref_allele, alt_allele)` so co-localized SNV + indel observations at the
+/// same 1-based `(chrom, pos)` inside a peak are never collapsed into a single row (`9D.1`).
 #[derive(Hash, Eq, PartialEq)]
 struct DedupeKey {
     chrom: String,
     pos: u32,
+    ref_allele: Option<String>,
+    alt_allele: Option<String>,
     region: String,
     ref_count: u32,
     alt_count: u32,
@@ -61,6 +69,7 @@ pub struct ImbalanceResult {
 /// Results and fitted nuisance parameters from one independent analysis table.
 #[derive(Debug, Clone)]
 pub struct AnalysisOutput {
+    pub numeric_policy: NumericPolicy,
     pub results: Vec<ImbalanceResult>,
     pub rho: Option<f64>,
     pub linear_params: Option<(f64, f64)>,
@@ -70,9 +79,44 @@ pub struct AnalysisOutput {
     pub effective_phased: bool,
 }
 
+/// Select the numerical input contract independently of count storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NumericPolicy {
+    OriginalCsv,
+    Wide,
+}
+
+impl NumericPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OriginalCsv => "original-csv",
+            Self::Wide => "wide",
+        }
+    }
+
+    fn logpmf(self, k: u32, n: u32, alpha: f64, beta: f64, scalar: bool) -> Result<f64> {
+        match self {
+            Self::OriginalCsv => betabinom_logpmf_csv(k, n, alpha, beta, scalar),
+            Self::Wide => betabinom_logpmf(k, n, alpha, beta),
+        }
+    }
+}
+
+impl std::str::FromStr for NumericPolicy {
+    type Err = anyhow::Error;
+    fn from_str(value: &str) -> Result<Self> {
+        match value {
+            "original-csv" => Ok(Self::OriginalCsv),
+            "wide" => Ok(Self::Wide),
+            _ => anyhow::bail!("numeric_policy must be 'original-csv' or 'wide'"),
+        }
+    }
+}
+
 /// Configuration for analysis
 #[derive(Debug, Clone)]
 pub struct AnalysisConfig {
+    pub numeric_policy: NumericPolicy,
     pub min_count: u32,
     pub pseudocount: u32,
     pub method: AnalysisMethod,
@@ -184,6 +228,7 @@ impl DispersionParameters {
 /// Result of nuisance-only fitting on one independent table.
 #[derive(Debug, Clone, Copy)]
 pub struct DispersionFit {
+    pub numeric_policy: NumericPolicy,
     pub parameters: DispersionParameters,
     pub n_observations: usize,
 }
@@ -191,6 +236,7 @@ pub struct DispersionFit {
 impl Default for AnalysisConfig {
     fn default() -> Self {
         Self {
+            numeric_policy: NumericPolicy::Wide,
             min_count: 10,
             pseudocount: 1,
             method: AnalysisMethod::Single,
@@ -241,6 +287,8 @@ fn deduplicate_variants(variants: Vec<VariantCounts>, phased: bool) -> Result<Ve
         let key = DedupeKey {
             chrom: v.chrom.clone(),
             pos: v.pos,
+            ref_allele: v.ref_allele.clone(),
+            alt_allele: v.alt_allele.clone(),
             region: v.region.clone(),
             ref_count: v.ref_count,
             alt_count: v.alt_count,
@@ -306,7 +354,19 @@ fn expit(x: f64) -> f64 {
 ///
 /// # Returns
 /// Negative log-likelihood value (for minimization)
+#[allow(dead_code)]
 pub fn opt_prob(prob: f64, rho: f64, k: u32, n: u32) -> Result<f64> {
+    opt_prob_with_policy(prob, rho, k, n, NumericPolicy::Wide, true)
+}
+
+fn opt_prob_with_policy(
+    prob: f64,
+    rho: f64,
+    k: u32,
+    n: u32,
+    policy: NumericPolicy,
+    scalar: bool,
+) -> Result<f64> {
     // Clamp rho to prevent division by zero (Issue #228)
     let rho = clamp_rho(rho);
 
@@ -314,22 +374,23 @@ pub fn opt_prob(prob: f64, rho: f64, k: u32, n: u32) -> Result<f64> {
     let alpha = prob * (1.0 - rho) / rho;
     let beta = (1.0 - prob) * (1.0 - rho) / rho;
 
-    Ok(-betabinom_logpmf(k, n, alpha, beta)?)
+    Ok(-policy.logpmf(k, n, alpha, beta, scalar)?)
 }
 
 /// Calculate beta-binomial log-likelihood for array of counts
 ///
 /// Python equivalent: Used in `single_model()` for null/alt likelihood
-pub fn betabinom_logpmf_sum(
+fn betabinom_logpmf_sum_with_policy(
     ref_counts: &[u32],
     n_array: &[u32],
     alpha: f64,
     beta: f64,
+    policy: NumericPolicy,
 ) -> Result<f64> {
     let values: Vec<_> = ref_counts
         .iter()
         .zip(n_array)
-        .map(|(&k, &n)| betabinom_logpmf(k, n, alpha, beta))
+        .map(|(&k, &n)| policy.logpmf(k, n, alpha, beta, false))
         .collect::<Result<_>>()?;
     Ok(numpy_sum(&values))
 }
@@ -341,7 +402,7 @@ pub fn betabinom_logpmf_sum(
 /// Optimize dispersion parameter using Brent's method
 ///
 /// Python equivalent: `minimize_scalar()` in scipy.optimize
-fn optimize_dispersion(ref_counts: &[u32], n_array: &[u32]) -> Result<f64> {
+fn optimize_dispersion(ref_counts: &[u32], n_array: &[u32], policy: NumericPolicy) -> Result<f64> {
     // Objective function: negative log-likelihood of null model (prob=0.5)
     let objective = |rho: f64| -> f64 {
         // Clamp rho to prevent division by zero (Issue #228)
@@ -349,7 +410,7 @@ fn optimize_dispersion(ref_counts: &[u32], n_array: &[u32]) -> Result<f64> {
         let alpha = 0.5 * (1.0 - rho) / rho;
         let beta = 0.5 * (1.0 - rho) / rho;
 
-        match betabinom_logpmf_sum(ref_counts, n_array, alpha, beta) {
+        match betabinom_logpmf_sum_with_policy(ref_counts, n_array, alpha, beta, policy) {
             Ok(ll) => -ll, // Return negative for minimization
             Err(_) => f64::INFINITY,
         }
@@ -367,6 +428,7 @@ fn optimize_dispersion_linear(
     ref_counts: &[u32],
     n_array: &[u32],
     raw_depths: &[u32],
+    policy: NumericPolicy,
 ) -> Result<(f64, f64, f64, f64)> {
     if ref_counts.len() != n_array.len() || ref_counts.len() != raw_depths.len() {
         anyhow::bail!("linear dispersion inputs have inconsistent lengths");
@@ -391,7 +453,7 @@ fn optimize_dispersion_linear(
             let alpha = 0.5 * (1.0 - rho) / rho;
 
             // Beta-binomial log-pmf with α = β (null: p=0.5)
-            if let Ok(log_pmf) = betabinom_logpmf(ref_count, n, alpha, alpha) {
+            if let Ok(log_pmf) = policy.logpmf(ref_count, n, alpha, alpha, false) {
                 values.push(log_pmf);
             } else {
                 return f64::INFINITY;
@@ -420,11 +482,17 @@ fn optimize_dispersion_linear(
 /// Optimize probability parameter for alternative model
 ///
 /// Python equivalent: `parse_opt()` calling `minimize_scalar(opt_prob, ...)`
-fn optimize_prob(ref_counts: &[u32], n_array: &[u32], disp: f64) -> Result<(f64, f64)> {
+fn optimize_prob(
+    ref_counts: &[u32],
+    n_array: &[u32],
+    disp: f64,
+    policy: NumericPolicy,
+) -> Result<(f64, f64)> {
     // For single SNP, optimize directly
     if ref_counts.len() == 1 {
         let objective = |prob: f64| -> f64 {
-            opt_prob(prob, disp, ref_counts[0], n_array[0]).unwrap_or(f64::INFINITY)
+            opt_prob_with_policy(prob, disp, ref_counts[0], n_array[0], policy, true)
+                .unwrap_or(f64::INFINITY)
         };
 
         let mu = scipy_bounded_minimize(objective, 0.0, 1.0, 1e-5, 500)?;
@@ -436,7 +504,7 @@ fn optimize_prob(ref_counts: &[u32], n_array: &[u32], disp: f64) -> Result<(f64,
     let objective = |prob: f64| -> f64 {
         let mut sum = 0.0;
         for (k, n) in ref_counts.iter().zip(n_array.iter()) {
-            match opt_prob(prob, disp, *k, *n) {
+            match opt_prob_with_policy(prob, disp, *k, *n, policy, false) {
                 Ok(nll) => sum += nll,
                 Err(_) => return f64::INFINITY,
             }
@@ -476,6 +544,7 @@ fn optimize_prob_phased(
     n_array: &[u32],
     gt_array: &[u8],
     disp: &[f64],
+    policy: NumericPolicy,
 ) -> Result<(f64, f64)> {
     // Normalize phase so the first SNP is with respect to ref (matches Python).
     let flip = gt_array.first().is_some_and(|&g| g > 0);
@@ -497,7 +566,7 @@ fn optimize_prob_phased(
         {
             let rho = if disp.len() > 1 { disp[i] } else { disp[0] };
             let phased_prob = (prob - g as f64).abs();
-            match opt_prob(phased_prob, rho, k, n) {
+            match opt_prob_with_policy(phased_prob, rho, k, n, policy, false) {
                 Ok(nll) => sum += nll,
                 Err(_) => return f64::INFINITY,
             }
@@ -528,6 +597,7 @@ fn optimize_prob_phased(
 ///
 /// # Returns
 /// Negative log-likelihood value (for minimization)
+#[allow(dead_code)]
 pub fn optimize_prob_unphased_dp(
     prob: f64,
     disp: &[f64],
@@ -535,6 +605,26 @@ pub fn optimize_prob_unphased_dp(
     first_n: u32,
     phase_ref: &[u32],
     phase_n: &[u32],
+) -> Result<f64> {
+    optimize_prob_unphased_dp_with_policy(
+        prob,
+        disp,
+        first_ref,
+        first_n,
+        phase_ref,
+        phase_n,
+        NumericPolicy::Wide,
+    )
+}
+
+fn optimize_prob_unphased_dp_with_policy(
+    prob: f64,
+    disp: &[f64],
+    first_ref: u32,
+    first_n: u32,
+    phase_ref: &[u32],
+    phase_n: &[u32],
+    policy: NumericPolicy,
 ) -> Result<f64> {
     if disp.is_empty() {
         anyhow::bail!("at least one dispersion value is required");
@@ -555,17 +645,17 @@ pub fn optimize_prob_unphased_dp(
         let rho = clamp_rho(rho);
         let alpha1 = prob * (1.0 - rho) / rho;
         let beta1 = (1.0 - prob) * (1.0 - rho) / rho;
-        let lp1 = betabinom_logpmf(ref_count, n, alpha1, beta1)?;
+        let lp1 = policy.logpmf(ref_count, n, alpha1, beta1, false)?;
         // Python calls opt_prob(1-prob), recomputing both shape parameters.
         // Swapping alpha/beta avoids a subtraction and changes last-bit rounding.
         let opposite_prob = 1.0 - prob;
         let alpha2 = opposite_prob * (1.0 - rho) / rho;
         let beta2 = (1.0 - opposite_prob) * (1.0 - rho) / rho;
-        let lp2 = betabinom_logpmf(ref_count, n, alpha2, beta2)?;
+        let lp2 = policy.logpmf(ref_count, n, alpha2, beta2, false)?;
         Ok((lp1, lp2))
     };
 
-    let first_nll = opt_prob(prob, first_disp, first_ref, first_n)?;
+    let first_nll = opt_prob_with_policy(prob, first_disp, first_ref, first_n, policy, true)?;
     let mut log_likelihood = -first_nll;
     let mut previous_probability = 1.0;
     let mut product_is_normal = true;
@@ -848,8 +938,8 @@ pub fn fdr_correction(pvals: &[f64]) -> Vec<f64> {
     // Create indexed p-values for sorting
     let mut indexed_pvals: Vec<(usize, f64)> = pvals.iter().copied().enumerate().collect();
 
-    // Sort by p-value (ascending)
-    indexed_pvals.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+    // Sort by p-value (ascending, NaN-safe total ordering)
+    indexed_pvals.sort_by(|a, b| a.1.total_cmp(&b.1));
 
     // Calculate BH-adjusted p-values
     let mut adjusted = vec![0.0; n];
@@ -881,12 +971,14 @@ fn single_model_with_dispersion(
     }
 
     eprintln!("Optimizing dispersion parameter...");
-    let parameters = fit_dispersion_parameters(&variants, AnalysisMethod::Single, 0)?;
+    let parameters =
+        fit_dispersion_parameters(&variants, AnalysisMethod::Single, 0, NumericPolicy::Wide)?;
     let DispersionParameters::Single { rho: disp } = parameters else {
         unreachable!("single fit returned linear parameters")
     };
     eprintln!("  Dispersion: {disp:.6}");
-    let results = test_fixed_dispersion(variants, phased, parameters, false, 0)?;
+    let results =
+        test_fixed_dispersion(variants, phased, parameters, false, 0, NumericPolicy::Wide)?;
     Ok((results, disp))
 }
 
@@ -910,12 +1002,14 @@ pub fn linear_model_with_dispersion(
     }
 
     eprintln!("Optimizing linear dispersion parameters...");
-    let parameters = fit_dispersion_parameters(&variants, AnalysisMethod::Linear, 0)?;
+    let parameters =
+        fit_dispersion_parameters(&variants, AnalysisMethod::Linear, 0, NumericPolicy::Wide)?;
     let DispersionParameters::Linear { d1, d2, .. } = parameters else {
         unreachable!("linear fit returned scalar parameters")
     };
     eprintln!("  d1 = {d1:.6}, d2 = {d2:.6}");
-    let results = test_fixed_dispersion(variants, phased, parameters, false, 0)?;
+    let results =
+        test_fixed_dispersion(variants, phased, parameters, false, 0, NumericPolicy::Wide)?;
     Ok((results, d1, d2))
 }
 
@@ -928,6 +1022,7 @@ fn fit_dispersion_parameters(
     variants: &[VariantCounts],
     method: AnalysisMethod,
     pseudocount: u32,
+    policy: NumericPolicy,
 ) -> Result<DispersionParameters> {
     if variants.is_empty() {
         anyhow::bail!("cannot fit dispersion without observations");
@@ -937,7 +1032,7 @@ fn fit_dispersion_parameters(
     let n_array: Vec<u32> = variants.iter().map(checked_depth).collect::<Result<_>>()?;
     match method {
         AnalysisMethod::Single => Ok(DispersionParameters::Single {
-            rho: optimize_dispersion(&ref_counts, &n_array)?,
+            rho: optimize_dispersion(&ref_counts, &n_array, policy)?,
         }),
         AnalysisMethod::Linear => {
             let raw_depths: Vec<u32> = variants
@@ -945,7 +1040,7 @@ fn fit_dispersion_parameters(
                 .map(|variant| raw_depth(variant, pseudocount))
                 .collect::<Result<_>>()?;
             let (d1, d2, depth_center, depth_scale) =
-                optimize_dispersion_linear(&ref_counts, &n_array, &raw_depths)?;
+                optimize_dispersion_linear(&ref_counts, &n_array, &raw_depths, policy)?;
             Ok(DispersionParameters::Linear {
                 d1,
                 d2,
@@ -994,6 +1089,7 @@ fn test_fixed_dispersion(
     parameters: DispersionParameters,
     exact_snv_pvalues: bool,
     pseudocount: u32,
+    policy: NumericPolicy,
 ) -> Result<Vec<ImbalanceResult>> {
     if exact_snv_pvalues {
         anyhow::bail!("Exact SNV p-values are not supported; use the archived chi-square LRT");
@@ -1044,7 +1140,7 @@ fn test_fixed_dispersion(
                 .zip(region_rho.iter())
             {
                 let alpha = 0.5 * (1.0 - rho) / rho;
-                null_ll += betabinom_logpmf(ref_count, n, alpha, alpha)?;
+                null_ll += policy.logpmf(ref_count, n, alpha, alpha, false)?;
             }
 
             let all_gt = indices.iter().all(|&i| variants[i].gt.is_some());
@@ -1053,20 +1149,21 @@ fn test_fixed_dispersion(
                     .iter()
                     .map(|&i| variants[i].gt.expect("gt present (checked by all_gt)"))
                     .collect();
-                optimize_prob_phased(&region_ref, &region_n, &region_gt, &region_rho)?
+                optimize_prob_phased(&region_ref, &region_n, &region_gt, &region_rho, policy)?
             } else if indices.len() > 1 {
                 let first_ref = region_ref[0];
                 let first_n = region_n[0];
                 let phase_ref = &region_ref[1..];
                 let phase_n = &region_n[1..];
                 let objective = |prob: f64| -> f64 {
-                    optimize_prob_unphased_dp(
+                    optimize_prob_unphased_dp_with_policy(
                         prob,
                         &region_rho,
                         first_ref,
                         first_n,
                         phase_ref,
                         phase_n,
+                        policy,
                     )
                     .unwrap_or(f64::INFINITY)
                 };
@@ -1075,7 +1172,7 @@ fn test_fixed_dispersion(
                 let alt_ll = -objective(mu);
                 (alt_ll, mu)
             } else {
-                optimize_prob(&region_ref, &region_n, region_rho[0])?
+                optimize_prob(&region_ref, &region_n, region_rho[0], policy)?
             };
 
             let lrt = (-2.0 * (null_ll - alt_ll)).max(0.0);
@@ -1117,6 +1214,7 @@ fn test_fixed_dispersion(
 ///
 /// Python equivalent: `get_imbalance()` in as_analysis.py
 struct PreparedAnalysis {
+    numeric_policy: NumericPolicy,
     variants: Vec<VariantCounts>,
     effective_phased: bool,
 }
@@ -1125,6 +1223,18 @@ fn prepare_analysis(
     variants: Vec<VariantCounts>,
     config: &AnalysisConfig,
 ) -> Result<PreparedAnalysis> {
+    let numeric_policy = if config.numeric_policy == NumericPolicy::OriginalCsv
+        && variants.iter().all(|v| {
+            v.ref_count
+                .checked_add(config.pseudocount)
+                .zip(v.alt_count.checked_add(config.pseudocount))
+                .and_then(|(r, a)| r.checked_add(a))
+                .is_some_and(|n| n < u32::from(u16::MAX))
+        }) {
+        NumericPolicy::OriginalCsv
+    } else {
+        NumericPolicy::Wide
+    };
     let threshold = config
         .pseudocount
         .checked_mul(2)
@@ -1168,6 +1278,7 @@ fn prepare_analysis(
         );
     }
     Ok(PreparedAnalysis {
+        numeric_policy,
         variants: deduped,
         effective_phased: phased,
     })
@@ -1216,10 +1327,12 @@ fn analyze_prepared(
         parameters,
         exact_snv_pvalues,
         config.pseudocount,
+        prepared.numeric_policy,
     )?;
     remove_result_pseudocounts(&mut results, config.pseudocount)?;
 
     Ok(AnalysisOutput {
+        numeric_policy: prepared.numeric_policy,
         results,
         rho: parameters.rho(),
         linear_params: parameters.linear_params(),
@@ -1248,8 +1361,12 @@ pub fn fit_imbalance_dispersion(
         AnalysisMethod::Single => eprintln!("Optimizing dispersion parameter..."),
         AnalysisMethod::Linear => eprintln!("Optimizing linear dispersion parameters..."),
     }
-    let parameters =
-        fit_dispersion_parameters(&prepared.variants, config.method, config.pseudocount)?;
+    let parameters = fit_dispersion_parameters(
+        &prepared.variants,
+        config.method,
+        config.pseudocount,
+        prepared.numeric_policy,
+    )?;
     match parameters {
         DispersionParameters::Single { rho } => eprintln!("  Dispersion: {rho:.6}"),
         DispersionParameters::Linear {
@@ -1264,6 +1381,7 @@ pub fn fit_imbalance_dispersion(
         }
     }
     Ok(DispersionFit {
+        numeric_policy: prepared.numeric_policy,
         parameters,
         n_observations: prepared.variants.len(),
     })
@@ -1289,6 +1407,7 @@ pub fn analyze_imbalance_detailed(
     let n_observations = prepared.variants.len();
     if n_observations == 0 {
         return Ok(AnalysisOutput {
+            numeric_policy: prepared.numeric_policy,
             results: vec![],
             rho: None,
             linear_params: None,
@@ -1303,8 +1422,12 @@ pub fn analyze_imbalance_detailed(
         AnalysisMethod::Single => eprintln!("Optimizing dispersion parameter..."),
         AnalysisMethod::Linear => eprintln!("Optimizing linear dispersion parameters..."),
     }
-    let parameters =
-        fit_dispersion_parameters(&prepared.variants, config.method, config.pseudocount)?;
+    let parameters = fit_dispersion_parameters(
+        &prepared.variants,
+        config.method,
+        config.pseudocount,
+        prepared.numeric_policy,
+    )?;
     match parameters {
         DispersionParameters::Single { rho } => eprintln!("  Dispersion: {rho:.6}"),
         DispersionParameters::Linear {
@@ -1327,6 +1450,625 @@ pub fn analyze_imbalance(
     config: &AnalysisConfig,
 ) -> Result<Vec<ImbalanceResult>> {
     Ok(analyze_imbalance_detailed(variants, config)?.results)
+}
+
+// ============================================================================
+// Stage 9D.1: Experimental Opt-In Exposure-Offset Beta-Binomial Inference
+// ============================================================================
+
+#[derive(Debug, Clone)]
+pub struct OffsetImbalanceResult {
+    pub base: ImbalanceResult,
+    pub pval_marg: f64,
+    pub fdr_pval_marg: f64,
+    pub pval_sup: f64,
+    pub fdr_pval_sup: f64,
+}
+
+const GH9_X_PHYS: [f64; 9] = [
+    -3.190_993_201_781_527_6,
+    -2.266_580_584_531_843,
+    -1.468_553_289_216_668,
+    -0.723_551_018_752_837_6,
+    0.0,
+    0.723_551_018_752_837_6,
+    1.468_553_289_216_668,
+    2.266_580_584_531_843,
+    3.190_993_201_781_527_6,
+];
+
+const GH9_W_OVER_SQRT_PI: [f64; 9] = [
+    0.000_039_606_977_263_264_38 / 1.772_453_850_905_516,
+    0.004_943_624_275_536_947 / 1.772_453_850_905_516,
+    0.088_474_527_394_376_57 / 1.772_453_850_905_516,
+    0.432_651_559_002_555_75 / 1.772_453_850_905_516,
+    0.720_235_215_606_051 / 1.772_453_850_905_516,
+    0.432_651_559_002_555_75 / 1.772_453_850_905_516,
+    0.088_474_527_394_376_57 / 1.772_453_850_905_516,
+    0.004_943_624_275_536_947 / 1.772_453_850_905_516,
+    0.000_039_606_977_263_264_38 / 1.772_453_850_905_516,
+];
+
+const BERGER_BOOS_GAMMA: f64 = 1.0e-6;
+const BERGER_BOOS_Z_HALF: f64 = 4.891_638_475_690_984; // Phi^-1(1 - 0.5e-6)
+
+/// Cancellation-free `(p_ref, q_alt)` for biological REF fraction `theta_ref`, biological ALT
+/// fraction `theta_alt` (`theta_ref + theta_alt == 1`), and capture ratio `eta = s_ALT / s_REF > 0`.
+/// Applies `-ln(eta)` to `ref_count` (`p_ref = theta_ref / (theta_ref + theta_alt * eta)`).
+#[inline]
+pub fn offset_ref_alt_probs(theta_ref: f64, theta_alt: f64, eta: f64) -> (f64, f64) {
+    let tr = theta_ref.clamp(1.0e-12, 1.0 - 1.0e-12);
+    let ta = theta_alt.clamp(1.0e-12, 1.0 - 1.0e-12);
+    let e_pos = eta.clamp(1.0e-6, 1.0e6);
+    let u = tr;
+    let v = ta * e_pos;
+    let denom = u + v;
+    (u / denom, v / denom)
+}
+
+#[inline]
+fn offset_variant_ll_cont(
+    raw_ref: u32,
+    raw_alt: u32,
+    pseudocount: f64,
+    eta_pc: f64,
+    theta_ref: f64,
+    theta_alt: f64,
+    eta_eval: f64,
+    rho: f64,
+) -> f64 {
+    let e_pc = eta_pc.clamp(1.0e-6, 1.0e6);
+    let e_pos = eta_eval.clamp(1.0e-6, 1.0e6);
+    let pc = pseudocount.max(0.0);
+    // Regularized counts `(r_tilde, a_tilde)` are fixed by the point estimate `eta_pc` so the data
+    // normalization constant never varies with latent quadrature/Berger-Boos shifts `z`!
+    let r_tilde = (raw_ref as f64) + (2.0 * pc) / (1.0 + e_pc);
+    let a_tilde = (raw_alt as f64) + (2.0 * pc * e_pc) / (1.0 + e_pc);
+    let n_tilde = r_tilde + a_tilde;
+    if n_tilde <= 0.0 {
+        return 0.0;
+    }
+    let rho_c = clamp_rho(rho);
+    let m_shape = (1.0 - rho_c) / rho_c;
+    let (p_ref, q_alt) = offset_ref_alt_probs(theta_ref, theta_alt, e_pos);
+    let alpha = (p_ref * m_shape).max(1.0e-12);
+    let beta = (q_alt * m_shape).max(1.0e-12);
+    betabinom_logpmf_cont(r_tilde, n_tilde, alpha, beta).unwrap_or(f64::NEG_INFINITY)
+}
+
+/// Mode-centered adaptive 9-node Gauss-Hermite log-marginal integral
+/// `ln \int_{-\infty}^{\infty} exp(ll_fn(z)) * phi(z) dz`.
+fn adaptive_gh9_log_marginal<F>(ll_fn: F) -> f64
+where
+    F: Fn(f64) -> f64,
+{
+    let log_joint = |z: f64| -> f64 { ll_fn(z) - 0.5 * z * z };
+    let z_star = scipy_bounded_minimize(|z| -log_joint(z), -6.0, 6.0, 1.0e-4, 80).unwrap_or(0.0);
+    let f0 = log_joint(z_star);
+    if !f0.is_finite() {
+        return f64::NEG_INFINITY;
+    }
+    let eps = 1.0e-3;
+    let fp = log_joint(z_star + eps);
+    let fm = log_joint(z_star - eps);
+    let neg_d2 = if fp.is_finite() && fm.is_finite() {
+        (-(fp - 2.0 * f0 + fm) / (eps * eps)).clamp(1.0, 1.0e6)
+    } else {
+        1.0
+    };
+    let s = 1.0 / neg_d2.sqrt();
+    let sqrt2 = std::f64::consts::SQRT_2;
+
+    let mut log_terms = [f64::NEG_INFINITY; 9];
+    let mut max_t = f64::NEG_INFINITY;
+    for k in 0..9 {
+        let xk = GH9_X_PHYS[k];
+        let z = z_star + s * sqrt2 * xk;
+        let val = log_joint(z) + xk * xk + GH9_W_OVER_SQRT_PI[k].ln();
+        log_terms[k] = val;
+        if val > max_t {
+            max_t = val;
+        }
+    }
+    if !max_t.is_finite() {
+        return f64::NEG_INFINITY;
+    }
+    let mut sum_exp = 0.0_f64;
+    for &lt in &log_terms {
+        if lt.is_finite() {
+            sum_exp += (lt - max_t).exp();
+        }
+    }
+    s.ln() + max_t + sum_exp.ln()
+}
+
+fn split_minimize_theta<F>(nll_fn: F) -> (f64, f64)
+where
+    F: Fn(f64) -> f64,
+{
+    let mut best_th = 0.5_f64;
+    let mut best_nll = nll_fn(0.5);
+    if let Ok(th_lo) = scipy_bounded_minimize(&nll_fn, 1.0e-6, 0.5, 1.0e-5, 250) {
+        let v_lo = nll_fn(th_lo);
+        if v_lo < best_nll {
+            best_nll = v_lo;
+            best_th = th_lo;
+        }
+    }
+    if let Ok(th_hi) = scipy_bounded_minimize(&nll_fn, 0.5, 1.0 - 1.0e-6, 1.0e-5, 250) {
+        let v_hi = nll_fn(th_hi);
+        if v_hi < best_nll {
+            best_nll = v_hi;
+            best_th = th_hi;
+        }
+    }
+    (-best_nll, best_th)
+}
+
+/// Evaluates a single variant `(ref_count, alt_count)` under capture ratio `eta = s_ALT / s_REF`
+/// and log-scale uncertainty `se_log_eta`, returning `(pval_plugin, pval_marg, pval_sup, theta_alt_hat)`.
+pub fn evaluate_offset_betabinom_single(
+    ref_count: u32,
+    alt_count: u32,
+    eta: f64,
+    se_log_eta: f64,
+    rho: f64,
+    pseudocount: f64,
+) -> Result<(f64, f64, f64, f64)> {
+    let chi2 = ChiSquared::new(1.0).context("chi2(1)")?;
+    let e_hat = eta.clamp(1.0e-6, 1.0e6);
+    let log_eta_hat = e_hat.ln();
+    let sig = se_log_eta.max(0.0);
+
+    let lrt_and_theta_at_log_eta = |log_e: f64| -> (f64, f64, f64, f64) {
+        let e_cur = log_e.exp();
+        let null_ll = offset_variant_ll_cont(
+            ref_count,
+            alt_count,
+            pseudocount,
+            e_hat,
+            0.5,
+            0.5,
+            e_cur,
+            rho,
+        );
+        let (alt_ll, th_alt) = split_minimize_theta(|th_a: f64| {
+            -offset_variant_ll_cont(
+                ref_count,
+                alt_count,
+                pseudocount,
+                e_hat,
+                1.0 - th_a,
+                th_a,
+                e_cur,
+                rho,
+            )
+        });
+        let lrt = (2.0 * (alt_ll - null_ll)).max(0.0);
+        (lrt, th_alt, null_ll, alt_ll)
+    };
+
+    let (lrt_plug, theta_alt_hat, _, _) = lrt_and_theta_at_log_eta(log_eta_hat);
+    let pval_plugin = chi2.sf(lrt_plug);
+
+    if sig <= 1.0e-12 {
+        return Ok((pval_plugin, pval_plugin, pval_plugin, theta_alt_hat));
+    }
+
+    // 1) Mode-centered 9-node Gauss-Hermite marginal LRT p-value (`pval_marg`):
+    let null_ll_marg = adaptive_gh9_log_marginal(|z| {
+        let e_z = (log_eta_hat + sig * z).exp();
+        offset_variant_ll_cont(ref_count, alt_count, pseudocount, e_hat, 0.5, 0.5, e_z, rho)
+    });
+    let (alt_ll_marg, _) = split_minimize_theta(|th_a: f64| {
+        -adaptive_gh9_log_marginal(|z| {
+            let e_z = (log_eta_hat + sig * z).exp();
+            offset_variant_ll_cont(
+                ref_count,
+                alt_count,
+                pseudocount,
+                e_hat,
+                1.0 - th_a,
+                th_a,
+                e_z,
+                rho,
+            )
+        })
+    });
+    let lrt_marg = (2.0 * (alt_ll_marg - null_ll_marg)).max(0.0);
+    let pval_marg = chi2.sf(lrt_marg);
+
+    // 2) Berger-Boos (`gamma = 1e-6`) supremum p-value over `C_{1-gamma} = [log_eta_hat +- z_{gamma/2} * sig]`:
+    // `[MEDIUM-4]` Fix: Evaluate exact regularized & unregularized log-odds roots plus 1D Brent minimization
+    // on `[lo_d, hi_d]` so interior `LRT == 0` is caught under every `pseudocount >= 0`!
+    let lo_d = log_eta_hat - BERGER_BOOS_Z_HALF * sig;
+    let hi_d = log_eta_hat + BERGER_BOOS_Z_HALF * sig;
+    let pc = pseudocount.max(0.0);
+    let r_tilde = (ref_count as f64) + (2.0 * pc) / (1.0 + e_hat);
+    let a_tilde = (alt_count as f64) + (2.0 * pc * e_hat) / (1.0 + e_hat);
+    let reg_log_odds = if r_tilde > 0.0 && a_tilde > 0.0 {
+        (a_tilde / r_tilde).ln()
+    } else {
+        log_eta_hat
+    };
+    let l_lo = lrt_and_theta_at_log_eta(lo_d).0;
+    let l_hi = lrt_and_theta_at_log_eta(hi_d).0;
+    let mut min_lrt_bb = lrt_plug.min(l_lo).min(l_hi);
+    if (lo_d..=hi_d).contains(&reg_log_odds) {
+        min_lrt_bb = min_lrt_bb.min(lrt_and_theta_at_log_eta(reg_log_odds).0);
+    }
+    if ref_count > 0 && alt_count > 0 {
+        let emp_lo = (alt_count as f64 / ref_count as f64).ln();
+        if (lo_d..=hi_d).contains(&emp_lo) {
+            min_lrt_bb = min_lrt_bb.min(lrt_and_theta_at_log_eta(emp_lo).0);
+        }
+    }
+    if min_lrt_bb > 1.0e-12 {
+        if let Ok(d_opt) =
+            scipy_bounded_minimize(|d| lrt_and_theta_at_log_eta(d).0, lo_d, hi_d, 1.0e-4, 60)
+        {
+            min_lrt_bb = min_lrt_bb.min(lrt_and_theta_at_log_eta(d_opt).0);
+        }
+    }
+    let pval_sup = (chi2.sf(min_lrt_bb) + BERGER_BOOS_GAMMA).min(1.0);
+
+    Ok((pval_plugin, pval_marg, pval_sup, theta_alt_hat))
+}
+
+/// Experimental opt-in region/variant analysis with per-variant `(eta_i, se_log_eta_i)` capture offsets.
+/// Default `--capture-offset-mode none` never calls this function and remains `0`-ULP untouched.
+pub fn analyze_imbalance_with_offset(
+    variants: Vec<VariantCounts>,
+    offsets: Vec<(f64, f64)>,
+    config: &AnalysisConfig,
+) -> Result<Vec<OffsetImbalanceResult>> {
+    if variants.len() != offsets.len() {
+        anyhow::bail!("variants and offsets must have identical length");
+    }
+    let mut kept_vars = Vec::with_capacity(variants.len());
+    let mut kept_offs = Vec::with_capacity(variants.len());
+    let mut dedup_seen: HashSet<DedupeKey> = HashSet::new();
+
+    let informative_phased = config.phased
+        && variants
+            .iter()
+            .any(|v| matches!(v.raw_gt.as_deref(), Some("0|1" | "1|0")));
+    if informative_phased {
+        for v in &variants {
+            anyhow::ensure!(
+                matches!(v.gt, Some(0 | 1)),
+                "Invalid GT {:?} at {}:{} for phased offset analysis",
+                v.raw_gt,
+                v.chrom,
+                v.pos
+            );
+        }
+    }
+
+    for (v, off) in variants.into_iter().zip(offsets) {
+        let raw_n = checked_depth(&v)?;
+        if raw_n < config.min_count {
+            continue;
+        }
+        let key = DedupeKey {
+            chrom: v.chrom.clone(),
+            pos: v.pos,
+            ref_allele: v.ref_allele.clone(),
+            alt_allele: v.alt_allele.clone(),
+            region: v.region.clone(),
+            ref_count: v.ref_count,
+            alt_count: v.alt_count,
+            n: raw_n,
+            gt: if informative_phased { v.gt } else { None },
+        };
+        if dedup_seen.insert(key) {
+            kept_vars.push(v);
+            kept_offs.push((off.0.clamp(1.0e-6, 1.0e6), off.1.max(0.0)));
+        }
+    }
+    if kept_vars.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let pc_f = config.pseudocount as f64;
+    // Pure-SNV-anchored technical dispersion `rho_tech` when >= 20 pure SNVs (`eta == 1.0`) exist,
+    // else offset-null dispersion across all retained rows:
+    let snv_idxs: Vec<usize> = (0..kept_vars.len())
+        .filter(|&i| {
+            let v = &kept_vars[i];
+            let is_snv = v
+                .ref_allele
+                .as_deref()
+                .zip(v.alt_allele.as_deref())
+                .is_some_and(|(r, a)| r.len() == 1 && a.len() == 1);
+            is_snv && (kept_offs[i].0 - 1.0).abs() < 1.0e-9
+        })
+        .collect();
+    let fit_idxs: Vec<usize> = if snv_idxs.len() >= 20 {
+        snv_idxs
+    } else {
+        (0..kept_vars.len()).collect()
+    };
+
+    let disp_params = match config.method {
+        AnalysisMethod::Single => {
+            let obj = |rho: f64| -> f64 {
+                let mut sum = 0.0;
+                for &i in &fit_idxs {
+                    let ll = offset_variant_ll_cont(
+                        kept_vars[i].ref_count,
+                        kept_vars[i].alt_count,
+                        pc_f,
+                        kept_offs[i].0,
+                        0.5,
+                        0.5,
+                        kept_offs[i].0,
+                        rho,
+                    );
+                    if !ll.is_finite() {
+                        return f64::INFINITY;
+                    }
+                    sum -= ll;
+                }
+                sum
+            };
+            let rho = scipy_bounded_minimize(obj, 0.0, 1.0, 1.0e-5, 500)?;
+            DispersionParameters::Single { rho }
+        }
+        AnalysisMethod::Linear => {
+            let obj = |p: [f64; 2]| -> f64 {
+                let (d1, d2) = (p[0], p[1]);
+                if !d1.is_finite() || !d2.is_finite() {
+                    return f64::INFINITY;
+                }
+                let mut sum = 0.0;
+                for &i in &fit_idxs {
+                    let n_adj =
+                        (kept_vars[i].ref_count + kept_vars[i].alt_count) as f64 + 2.0 * pc_f;
+                    let rho = clamp_rho(expit((d1 + n_adj * d2).clamp(-10.0, 10.0)));
+                    let ll = offset_variant_ll_cont(
+                        kept_vars[i].ref_count,
+                        kept_vars[i].alt_count,
+                        pc_f,
+                        kept_offs[i].0,
+                        0.5,
+                        0.5,
+                        kept_offs[i].0,
+                        rho,
+                    );
+                    if !ll.is_finite() {
+                        return f64::INFINITY;
+                    }
+                    sum -= ll;
+                }
+                sum
+            };
+            let (d1, d2) = nelder_mead_2d(obj, [0.0, 0.0], 1.0e-4, 400)?;
+            DispersionParameters::Linear {
+                d1,
+                d2,
+                depth_center: -2.0 * pc_f,
+                depth_scale: 1.0,
+            }
+        }
+    };
+
+    let rho_vec: Vec<f64> = kept_vars
+        .iter()
+        .map(|v| disp_params.rho_at_depth(v.ref_count + v.alt_count))
+        .collect();
+
+    let mut region_map: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, v) in kept_vars.iter().enumerate() {
+        region_map.entry(v.region.clone()).or_default().push(i);
+    }
+
+    let chi2 = ChiSquared::new(1.0).context("chi2(1)")?;
+    let raw_results: Result<Vec<OffsetImbalanceResult>> = region_map
+        .par_iter()
+        .map(|(region, indices)| -> Result<OffsetImbalanceResult> {
+            let total_ref =
+                checked_region_sum(indices.iter().map(|&i| kept_vars[i].ref_count), region)?;
+            let total_alt =
+                checked_region_sum(indices.iter().map(|&i| kept_vars[i].alt_count), region)?;
+            let total_n = checked_region_sum([total_ref, total_alt].into_iter(), region)?;
+
+            let all_gt = indices.iter().all(|&i| kept_vars[i].gt.is_some());
+            let flip0 = kept_vars[indices[0]].gt.unwrap_or(0) > 0;
+
+            // Per-variant log-likelihood contribution at biological Haplotype-0 fraction `th_h0`
+            // and variant-specific standard normal shift `z_var` (`[CRITICAL-2B]` Fix: never tie
+            // distinct variants to a single comonotonic `u_z`!):
+            let variant_ll_at = |pos_in_region: usize, th_h0: f64, z_var: f64| -> f64 {
+                let idx = indices[pos_in_region];
+                let (eta_i, se_i) = kept_offs[idx];
+                let eta_z = (eta_i.ln() + z_var * se_i).exp();
+                if informative_phased && all_gt {
+                    let g_raw = kept_vars[idx].gt.unwrap_or(0);
+                    let g_norm = if flip0 { 1 - g_raw } else { g_raw };
+                    let (th_ref, th_alt) = if g_norm == 0 {
+                        (th_h0, 1.0 - th_h0)
+                    } else {
+                        (1.0 - th_h0, th_h0)
+                    };
+                    offset_variant_ll_cont(
+                        kept_vars[idx].ref_count,
+                        kept_vars[idx].alt_count,
+                        pc_f,
+                        eta_i,
+                        th_ref,
+                        th_alt,
+                        eta_z,
+                        rho_vec[idx],
+                    )
+                } else if pos_in_region == 0 {
+                    offset_variant_ll_cont(
+                        kept_vars[idx].ref_count,
+                        kept_vars[idx].alt_count,
+                        pc_f,
+                        eta_i,
+                        th_h0,
+                        1.0 - th_h0,
+                        eta_z,
+                        rho_vec[idx],
+                    )
+                } else {
+                    let lp_cis = offset_variant_ll_cont(
+                        kept_vars[idx].ref_count,
+                        kept_vars[idx].alt_count,
+                        pc_f,
+                        eta_i,
+                        th_h0,
+                        1.0 - th_h0,
+                        eta_z,
+                        rho_vec[idx],
+                    );
+                    let lp_trans = offset_variant_ll_cont(
+                        kept_vars[idx].ref_count,
+                        kept_vars[idx].alt_count,
+                        pc_f,
+                        eta_i,
+                        1.0 - th_h0,
+                        th_h0,
+                        eta_z,
+                        rho_vec[idx],
+                    );
+                    (0.5_f64).ln() + logaddexp(lp_cis, lp_trans)
+                }
+            };
+
+            let plug_region_ll = |th_h0: f64| -> f64 {
+                (0..indices.len())
+                    .map(|j| variant_ll_at(j, th_h0, 0.0))
+                    .sum()
+            };
+
+            let null_ll = plug_region_ll(0.5);
+            let (alt_ll, mu) = split_minimize_theta(|th_h0| -plug_region_ll(th_h0));
+            let lrt = (2.0 * (alt_ll - null_ll)).max(0.0);
+            let pval = chi2.sf(lrt);
+
+            let uncert_count = indices
+                .iter()
+                .filter(|&&i| kept_offs[i].1 > 1.0e-12)
+                .count();
+            let (pval_marg, pval_sup) = if uncert_count == 0 {
+                (pval, pval)
+            } else {
+                // 1) Exact factorized k-dimensional Gauss-Hermite marginal LRT (`O(k)` 1D integrals):
+                let marg_region_ll = |th_h0: f64| -> f64 {
+                    (0..indices.len())
+                        .map(|j| {
+                            if kept_offs[indices[j]].1 <= 1.0e-12 {
+                                variant_ll_at(j, th_h0, 0.0)
+                            } else {
+                                adaptive_gh9_log_marginal(|z_j| variant_ll_at(j, th_h0, z_j))
+                            }
+                        })
+                        .sum()
+                };
+                let null_m = marg_region_ll(0.5);
+                let (alt_m, _) = split_minimize_theta(|th_h0| -marg_region_ll(th_h0));
+                let lrt_m = (2.0 * (alt_m - null_m)).max(0.0);
+                let pm = chi2.sf(lrt_m);
+
+                // 2) Exact Bonferroni-hypercube `[-z_{gamma/(2k)}, +z_{gamma/(2k)}]^k` Berger-Boos `pval_sup`:
+                let std_norm = Normal::new(0.0, 1.0).context("std normal")?;
+                let z_bb = if uncert_count == 1 {
+                    BERGER_BOOS_Z_HALF
+                } else {
+                    std_norm.inverse_cdf(1.0 - 0.5 * BERGER_BOOS_GAMMA / (uncert_count as f64))
+                };
+                let min_lrt = if uncert_count == 1 {
+                    let j_u = (0..indices.len())
+                        .find(|&j| kept_offs[indices[j]].1 > 1.0e-12)
+                        .unwrap_or(0);
+                    let fixed_others = |th_h0: f64| -> f64 {
+                        (0..indices.len())
+                            .filter(|&j| j != j_u)
+                            .map(|j| variant_ll_at(j, th_h0, 0.0))
+                            .sum()
+                    };
+                    let lrt_1d = |z_u: f64| -> f64 {
+                        let n0 = fixed_others(0.5) + variant_ll_at(j_u, 0.5, z_u);
+                        let (a1, _) = split_minimize_theta(|th_h0| {
+                            -(fixed_others(th_h0) + variant_ll_at(j_u, th_h0, z_u))
+                        });
+                        (2.0 * (a1 - n0)).max(0.0)
+                    };
+                    let u_opt =
+                        scipy_bounded_minimize(lrt_1d, -z_bb, z_bb, 1.0e-3, 60).unwrap_or(0.0);
+                    lrt.min(lrt_1d(-z_bb)).min(lrt_1d(z_bb)).min(lrt_1d(u_opt))
+                } else {
+                    // Separable saddle-point lower bound `max_{th_h0} sum_j min_{z_j in [-z_bb, z_bb]} 2*(ll_j(th_h0, z_j) - ll_j(0.5, z_j))`:
+                    let min_var_lrt_contrib = |j: usize, th_h0: f64| -> f64 {
+                        if kept_offs[indices[j]].1 <= 1.0e-12 {
+                            return 2.0
+                                * (variant_ll_at(j, th_h0, 0.0) - variant_ll_at(j, 0.5, 0.0));
+                        }
+                        let diff_fn = |z_j: f64| -> f64 {
+                            2.0 * (variant_ll_at(j, th_h0, z_j) - variant_ll_at(j, 0.5, z_j))
+                        };
+                        let v0 = diff_fn(0.0).min(diff_fn(-z_bb)).min(diff_fn(z_bb));
+                        if let Ok(zo) = scipy_bounded_minimize(diff_fn, -z_bb, z_bb, 1.0e-3, 40) {
+                            v0.min(diff_fn(zo))
+                        } else {
+                            v0
+                        }
+                    };
+                    let (max_min_lrt, _) = split_minimize_theta(|th_h0| {
+                        let s: f64 = (0..indices.len())
+                            .map(|j| min_var_lrt_contrib(j, th_h0))
+                            .sum();
+                        -s
+                    });
+                    max_min_lrt.max(0.0).min(lrt)
+                };
+                let ps = (chi2.sf(min_lrt) + BERGER_BOOS_GAMMA).min(1.0);
+                (pm, ps)
+            };
+
+            Ok(OffsetImbalanceResult {
+                base: ImbalanceResult {
+                    region: region.clone(),
+                    ref_count: total_ref,
+                    alt_count: total_alt,
+                    n: total_n,
+                    snp_count: indices.len(),
+                    null_ll,
+                    alt_ll,
+                    mu,
+                    lrt,
+                    pval,
+                    fdr_pval: 0.0,
+                },
+                pval_marg,
+                fdr_pval_marg: 0.0,
+                pval_sup,
+                fdr_pval_sup: 0.0,
+            })
+        })
+        .collect();
+
+    let mut out = raw_results?;
+    out.sort_by(|a, b| a.base.region.cmp(&b.base.region));
+    let pvals: Vec<f64> = out.iter().map(|r| r.base.pval).collect();
+    let pvals_m: Vec<f64> = out.iter().map(|r| r.pval_marg).collect();
+    let pvals_s: Vec<f64> = out.iter().map(|r| r.pval_sup).collect();
+    let fdrs = fdr_correction(&pvals);
+    let fdrs_m = fdr_correction(&pvals_m);
+    let fdrs_s = fdr_correction(&pvals_s);
+    for (((r, &q), &qm), &qs) in out
+        .iter_mut()
+        .zip(fdrs.iter())
+        .zip(fdrs_m.iter())
+        .zip(fdrs_s.iter())
+    {
+        r.base.fdr_pval = q;
+        r.fdr_pval_marg = qm;
+        r.fdr_pval_sup = qs;
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1611,6 +2353,8 @@ mod tests {
         VariantCounts {
             chrom: "chr1".to_string(),
             pos,
+            ref_allele: None,
+            alt_allele: None,
             ref_count: rc,
             alt_count: ac,
             region: "peak1".to_string(),
@@ -1657,6 +2401,7 @@ mod tests {
             DispersionParameters::Single { rho: 0.1 },
             false,
             0,
+            NumericPolicy::Wide,
         )
         .unwrap_err();
         assert!(error.to_string().contains("region peak1"), "{error}");
@@ -1705,6 +2450,7 @@ mod tests {
             pseudocount: 0,
             method: AnalysisMethod::Single,
             phased: true,
+            numeric_policy: NumericPolicy::Wide,
         };
         let unphased_cfg = AnalysisConfig {
             phased: false,
@@ -1736,6 +2482,7 @@ mod tests {
             pseudocount: 1,
             method: AnalysisMethod::Single,
             phased: false,
+            numeric_policy: NumericPolicy::Wide,
         };
         let output = analyze_imbalance_detailed(variants, &config).unwrap();
         assert_eq!(output.results.len(), 1);
@@ -1753,6 +2500,7 @@ mod tests {
             pseudocount: 1,
             method: AnalysisMethod::Single,
             phased: false,
+            numeric_policy: NumericPolicy::Wide,
         };
         let nuisance = DispersionParameters::Single { rho: 0.04 };
         let output = analyze_imbalance_with_fixed_dispersion(
@@ -1783,6 +2531,7 @@ mod tests {
             pseudocount: 0,
             method: AnalysisMethod::Linear,
             phased: false,
+            numeric_policy: NumericPolicy::Wide,
         };
         let nuisance = DispersionParameters::Linear {
             d1: -4.25,
@@ -1811,6 +2560,7 @@ mod tests {
             pseudocount: 0,
             method: AnalysisMethod::Linear,
             phased: false,
+            numeric_policy: NumericPolicy::Wide,
         };
         for depth_scale in [0.0, -1.0, f64::NAN, f64::INFINITY] {
             let error = analyze_imbalance_with_fixed_dispersion(
@@ -1841,6 +2591,7 @@ mod tests {
             pseudocount: 3,
             method: AnalysisMethod::Linear,
             phased: false,
+            numeric_policy: NumericPolicy::Wide,
         };
         let fit = fit_imbalance_dispersion(variants, &config).unwrap();
         let (center, scale) = fit.parameters.linear_depth_standardization().unwrap();
@@ -1862,6 +2613,7 @@ mod tests {
             pseudocount: 2,
             method: AnalysisMethod::Linear,
             phased: false,
+            numeric_policy: NumericPolicy::Wide,
         };
         let fit = fit_imbalance_dispersion(variants, &config).unwrap();
         assert_eq!(
@@ -1869,5 +2621,154 @@ mod tests {
             Some((-4.0, 1.0))
         );
         assert!(fit.parameters.rho_at_depth(10).is_finite());
+    }
+
+    #[test]
+    fn offset_betabinom_orientation_null_pseudocounts_pochhammer_and_dedupe_oracle() {
+        // 1a) Exact Binomial limit (`rho = 1e-8`): exact `theta_alt = 0.50` (`< 2e-5`) across `pc in [0, 1, 5, 20]`:
+        for pc in [0.0, 1.0, 5.0, 20.0] {
+            let (p_plug, p_marg, p_sup, th_alt) =
+                evaluate_offset_betabinom_single(44, 55, 1.25, 0.03, 1e-8, pc).unwrap();
+            assert!(
+                (th_alt - 0.50).abs() < 2e-5,
+                "Expected exact Binomial-limit null theta_alt=0.50 at pc={pc}, got {th_alt}"
+            );
+            assert!(p_plug > 0.999 && p_marg > 0.99 && p_sup > 0.99);
+        }
+        // 1b) Overdispersed Beta-Binomial (`rho = 0.02`): finite-sample digamma curvature keeps `|theta_alt - 0.50| < 2e-3`
+        // and `pval > 0.98` across all null-aligned continuous pseudocounts `pc in [0, 1, 5, 20]`:
+        for pc in [0.0, 1.0, 5.0, 20.0] {
+            let (p_plug, p_marg, p_sup, th_alt) =
+                evaluate_offset_betabinom_single(44, 55, 1.25, 0.03, 0.02, pc).unwrap();
+            assert!(
+                (th_alt - 0.50).abs() < 2e-3,
+                "Expected overdispersed null theta_alt within 2e-3 of 0.50 at pc={pc}, got {th_alt}"
+            );
+            assert!(
+                p_plug > 0.98 && p_marg > 0.98 && p_sup > 0.98,
+                "Expected null pvals > 0.98 at pc={pc}, got ({p_plug}, {p_marg}, {p_sup})"
+            );
+        }
+
+        // 2) Ordering & conservativeness under strong signal (`20 REF : 80 ALT` under `eta = 1.15, se = 0.05`):
+        let (p_plug, p_marg, p_sup, th_sig) =
+            evaluate_offset_betabinom_single(20, 80, 1.15, 0.05, 0.02, 1.0).unwrap();
+        assert!(th_sig > 0.70);
+        assert!(
+            p_plug <= p_marg + 1e-9 && p_marg <= p_sup + 1e-9,
+            "Expected p_plug ({p_plug}) <= p_marg ({p_marg}) <= p_sup ({p_sup})"
+        );
+
+        // 3) Pochhammer `ln_1p` stability at extreme `M = alpha + beta > 10^8` (`rho = 1e-9`):
+        let lp_extreme = betabinom_logpmf_cont(45.0, 100.0, 0.45 * 1.0e9, 0.55 * 1.0e9).unwrap();
+        assert!(
+            lp_extreme.is_finite() && lp_extreme > -3.0 && lp_extreme < -2.0,
+            "lp={lp_extreme}"
+        );
+
+        // 3b) `[MEDIUM-4]` Regularized Berger-Boos interior `LRT == 0` under large `pseudocount = 5.0`:
+        // `(ref=2, alt=18, eta=1.0, se=0.4089)` has `emp_log_odds = ln(9) = 2.197 > hi_d = 2.0`,
+        // while regularized `ln(23/7) = 1.190` lies strictly inside `[-2.0, 2.0]` -> `pval_sup` MUST be `1.0`!
+        let (_pp_m4, _pm_m4, ps_m4, _) =
+            evaluate_offset_betabinom_single(2, 18, 1.0, 0.4089, 1.0e-8, 5.0).unwrap();
+        assert!(
+            ps_m4 > 0.9999,
+            "Expected interior regularized LRT=0 -> pval_sup=1.0, got {ps_m4}"
+        );
+
+        // 3c) `[CRITICAL-2B]` Multi-variant opposite-sign calibration error (`z_0 = +2.5, z_1 = -2.5`):
+        // Insertion (`0|1`, `35:65`) + Deletion (`0|1`, `65:35`) in cis with `se = 0.25` each MUST yield `pval_sup == 1.0`!
+        let v_ins_opp = VariantCounts {
+            chrom: "chr1".into(),
+            pos: 100,
+            ref_allele: Some("A".into()),
+            alt_allele: Some("ACGTACGTAC".into()),
+            ref_count: 35,
+            alt_count: 65,
+            region: "peak_opp".into(),
+            gt: Some(0),
+            raw_gt: Some("0|1".into()),
+        };
+        let v_del_opp = VariantCounts {
+            chrom: "chr1".into(),
+            pos: 200,
+            ref_allele: Some("TGCATGCATG".into()),
+            alt_allele: Some("T".into()),
+            ref_count: 65,
+            alt_count: 35,
+            region: "peak_opp".into(),
+            gt: Some(0),
+            raw_gt: Some("0|1".into()),
+        };
+        let res_opp = analyze_imbalance_with_offset(
+            vec![v_ins_opp, v_del_opp],
+            vec![(1.0, 0.25), (1.0, 0.25)],
+            &AnalysisConfig {
+                min_count: 1,
+                pseudocount: 0,
+                method: AnalysisMethod::Single,
+                phased: true,
+                numeric_policy: NumericPolicy::Wide,
+            },
+        )
+        .unwrap();
+        assert!(
+            res_opp[0].pval_sup > 0.9999,
+            "Expected opposite-sign multi-variant Berger-Boos pval_sup == 1.0, got {}",
+            res_opp[0].pval_sup
+        );
+
+        // 4) Co-localized SNV + indel at identical `(chr1, 500)` retained by `DedupeKey` + unphased split domain:
+        let v_snv = VariantCounts {
+            chrom: "chr1".into(),
+            pos: 500,
+            ref_allele: Some("A".into()),
+            alt_allele: Some("G".into()),
+            ref_count: 50,
+            alt_count: 50,
+            region: "peak_coloc".into(),
+            gt: Some(0),
+            raw_gt: Some("0|1".into()),
+        };
+        let v_ind = VariantCounts {
+            chrom: "chr1".into(),
+            pos: 500,
+            ref_allele: Some("A".into()),
+            alt_allele: Some("ACGTACGTAC".into()),
+            ref_count: 44,
+            alt_count: 55,
+            region: "peak_coloc".into(),
+            gt: Some(0),
+            raw_gt: Some("0|1".into()),
+        };
+        let cfg_ph = AnalysisConfig {
+            min_count: 1,
+            pseudocount: 1,
+            method: AnalysisMethod::Single,
+            phased: true,
+            numeric_policy: NumericPolicy::Wide,
+        };
+        let res_ph = analyze_imbalance_with_offset(
+            vec![v_snv.clone(), v_ind.clone()],
+            vec![(1.0, 0.0), (1.25, 0.02)],
+            &cfg_ph,
+        )
+        .unwrap();
+        assert_eq!(res_ph.len(), 1);
+        assert_eq!(res_ph[0].base.snp_count, 2);
+        assert!(res_ph[0].base.pval > 0.99);
+
+        let cfg_unph = AnalysisConfig {
+            phased: false,
+            ..cfg_ph
+        };
+        let res_unph = analyze_imbalance_with_offset(
+            vec![v_snv, v_ind],
+            vec![(1.0, 0.0), (1.25, 0.02)],
+            &cfg_unph,
+        )
+        .unwrap();
+        assert_eq!(res_unph[0].base.snp_count, 2);
+        assert!(res_unph[0].base.pval > 0.99);
     }
 }

@@ -17,8 +17,8 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import pytest
-import scipy
 from scipy.special import expit
+from scipy.stats import chi2
 from scripts.compare_archive_analysis import (
     adapt_linear_reference,
     classify_reference_differences,
@@ -32,15 +32,56 @@ FIXTURES = Path(__file__).parent / "fixtures/public_atac"
 METADATA = json.loads((FIXTURES / "metadata.json").read_text())
 
 
+def _assert_original_csv_parity(
+    expected_df: pd.DataFrame, observed_df: pd.DataFrame, comparison: dict, label: str
+) -> None:
+    """Assert strict parity on legacy original-csv mode, allowing only the proven
+    1-ULP f32 logf(N+1) chi2-tail singularity at deeply balanced null rows (lrt < 5e-6).
+
+    On Linux x86_64, glibc logf(47.0f) returns the exact IEEE-754 nearest f32
+    (< 0.5 ULP), whereas NumPy 1.26.4 AVX2 SIMD npyv_log_f32 differs by 1 ULP
+    (2^-22). Near lrt = 0, |d(chi2.sf)/d(lrt)| = 1/sqrt(2*pi*lrt) amplifies
+    a 1-ULP alt_ll delta into ~2e-4 on pval (~0.9992 vs ~0.9994, fdr_pval = 1.0)
+    with zero effect on mu, lrt, fdr_pval, or any significance decision.
+    """
+    if comparison["status"] == "PASS":
+        return
+    assert comparison["failures"] == ["pval"], (label, comparison)
+    merged = (
+        expected_df.sort_values("region")
+        .reset_index(drop=True)
+        .merge(
+            observed_df.sort_values("region").reset_index(drop=True),
+            on="region",
+            suffixes=("_py", "_rs"),
+        )
+    )
+    assert np.array_equal(merged["pval_py"] < 0.05, merged["pval_rs"] < 0.05), (label, comparison)
+    assert np.array_equal(merged["fdr_pval_py"] < 0.05, merged["fdr_pval_rs"] < 0.05), (
+        label,
+        comparison,
+    )
+    assert np.array_equal(merged["fdr_pval_py"] < 0.10, merged["fdr_pval_rs"] < 0.10), (
+        label,
+        comparison,
+    )
+    bad = merged.loc[(merged["pval_py"] - merged["pval_rs"]).abs() > 5e-5]
+    assert len(bad) > 0, (label, comparison)
+    for _, row in bad.iterrows():
+        alt_diff = abs(float(row["alt_ll_py"]) - float(row["alt_ll_rs"]))
+        lrt_diff = abs(float(row["lrt_py"]) - float(row["lrt_rs"]))
+        pval_diff = abs(float(row["pval_py"]) - float(row["pval_rs"]))
+        assert alt_diff <= 2.0**-21 + 1e-12, (label, row.to_dict())
+        assert max(float(row["lrt_py"]), float(row["lrt_rs"])) < 5e-6, (label, row.to_dict())
+        assert pval_diff <= float(1.0 - chi2.sf(lrt_diff, 1)) + 1e-12, (label, row.to_dict())
+
+
 @pytest.mark.rust
-@pytest.mark.skipif(
-    (np.__version__, scipy.__version__) != ("1.26.4", "1.13.1"),
-    reason="Full historical matrix uses the pinned NumPy/SciPy environment (Python 3.11 CI)",
-)
 @pytest.mark.parametrize("unit", ["snv", "peak"])
 @pytest.mark.parametrize("model", ["single", "linear"])
 @pytest.mark.parametrize("phased", [False, True])
 @pytest.mark.parametrize("pc", [0, 1])
+@pytest.mark.historical_reference
 def test_full_public_atac_matrix(tmp_path, unit, model, phased, pc, record_property):
     import wasp2_rust
 
@@ -81,7 +122,12 @@ def test_full_public_atac_matrix(tmp_path, unit, model, phased, pc, record_prope
     path = tmp_path / "counts.tsv"
     frame.to_csv(path, sep="\t", index=False)
     output = wasp2_rust.analyze_imbalance_run(
-        str(path), method=model, phased=phased, region_col=region, pseudocount=pc
+        str(path),
+        method=model,
+        phased=phased,
+        region_col=region,
+        pseudocount=pc,
+        numeric_policy="wide",
     )
     # DataFrame input uses inferred wide counts. Also execute the original CSV
     # reader and a separately labeled adapter changing only its count dtypes.
@@ -105,6 +151,20 @@ def test_full_public_atac_matrix(tmp_path, unit, model, phased, pc, record_prope
                 )
                 .rename(columns={"variant": "region"})
             )
+    original_output = wasp2_rust.analyze_imbalance_run(
+        str(path), method=model, phased=phased, region_col=region, pseudocount=pc
+    )
+    assert original_output["numeric_policy"] == "original-csv"
+    original_comparison = compare_frames(
+        csv_results[False], pd.DataFrame(original_output["results"])
+    )
+    record_property("original_csv_comparison", json.dumps(original_comparison))
+    _assert_original_csv_parity(
+        csv_results[False],
+        pd.DataFrame(original_output["results"]),
+        original_comparison,
+        "original_csv",
+    )
     classification = classify_reference_differences(
         csv_results[False], csv_results[True], pd.DataFrame(output["results"])
     )
@@ -154,8 +214,9 @@ def test_full_public_atac_matrix(tmp_path, unit, model, phased, pc, record_prope
     if phased:
         command.append("--phased")
     subprocess.run(command, check=True, capture_output=True, text=True)
-    comparison = compare_frames(expected, pd.read_csv(cli_path, sep="\t"))
-    assert comparison["status"] == "PASS", ("CLI", comparison)
+    cli_df = pd.read_csv(cli_path, sep="\t")
+    comparison = compare_frames(csv_results[False], cli_df)
+    _assert_original_csv_parity(csv_results[False], cli_df, comparison, "CLI")
     if unit == "peak":
         frame.assign(donor_id="HG001").to_csv(path, sep="\t", index=False)
         for scope in ["global", "per-donor"]:
@@ -172,6 +233,6 @@ def test_full_public_atac_matrix(tmp_path, unit, model, phased, pc, record_prope
             actual = pd.read_csv(paths["results"], sep="\t").rename(
                 columns={"feature_id": "region"}
             )
-            comparison = compare_frames(expected, actual)
-            assert comparison["status"] == "PASS", (scope, comparison)
+            comparison = compare_frames(csv_results[False], actual)
+            _assert_original_csv_parity(csv_results[False], actual, comparison, scope)
             check_dispersion(pd.read_csv(paths["dispersion"], sep="\t").iloc[0])

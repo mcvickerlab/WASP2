@@ -5,6 +5,12 @@
 name: CI
 
 on:
+  workflow_call:
+    inputs:
+      source_ref:
+        description: Immutable source commit for non-publishing maintenance
+        required: true
+        type: string
   push:
     branches: [master, dev]
   pull_request:
@@ -12,7 +18,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ci-${{ github.ref }}-${{ inputs.source_ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -27,26 +33,27 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ inputs.source_ref || github.sha }}
 
       - name: Set up Python
-        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405  # v6
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
         with:
           python-version: "3.12"
 
       - name: Install uv
-        uses: astral-sh/setup-uv@7eb50e6e20e1e2009087999ba91242e80253875f  # v7
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884  # v10.3.0
 
       - name: Install ruff
         run: uv pip install --system ruff
 
       - name: Ruff check
-        run: ruff check src/ tests/
+        run: ruff check src/ tests/ scripts/
 
       - name: Ruff format check
-        run: ruff format --check src/ tests/
+        run: ruff format --check src/ tests/ scripts/
 
       - name: Check release metadata
         run: python scripts/release_version.py --check
@@ -55,17 +62,26 @@ jobs:
   # Python tests with Rust extension (matrix: Python 3.10-3.13)
   # ===========================================================================
   test:
-    name: Test (Python ${{ matrix.python-version }})
-    runs-on: ubuntu-latest
+    name: Test (${{ matrix.runner }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
         python-version: ["3.10", "3.11", "3.12", "3.13"]
+        include:
+          - python-version: "3.11"
+            runner: ubuntu-24.04
+            minimum-dependencies: true
+          - python-version: "3.11"
+            runner: ubuntu-24.04-arm
+            minimum-dependencies: true
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ inputs.source_ref || github.sha }}
           # Runtime reference tests read the pinned pre-Rust archive commit.
           fetch-depth: 0
 
@@ -82,10 +98,15 @@ jobs:
             libclang-dev \
             samtools \
             bcftools \
-            bedtools
+            bedtools bwa
+
+      - name: Install the Bowtie2 release used by the indel integration tests
+        run: |
+          python3 scripts/install_bowtie2_release.py "$RUNNER_TEMP/wasp2-bowtie2"
+          echo "$RUNNER_TEMP/wasp2-bowtie2/bin" >> "$GITHUB_PATH"
 
       - name: Set up Python
-        uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405  # v6
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
         with:
           python-version: ${{ matrix.python-version }}
 
@@ -93,7 +114,7 @@ jobs:
         uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7  # stable
 
       - name: Set up sccache
-        uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad  # v0.0.9
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba  # v0.0.11
 
       - name: Configure sccache
         run: |
@@ -101,7 +122,7 @@ jobs:
           echo "RUSTC_WRAPPER=sccache" >> $GITHUB_ENV
 
       - name: Install uv
-        uses: astral-sh/setup-uv@7eb50e6e20e1e2009087999ba91242e80253875f  # v7
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884  # v10.3.0
 
       - name: Create virtualenv and install dependencies
         run: |
@@ -109,7 +130,7 @@ jobs:
           source .venv/bin/activate
           uv pip install maturin
           maturin develop --release
-          uv pip install -e ".[dev]" --no-build-isolation
+          uv pip install -e ".[dev,plink,cyvcf2,export]"
 
       - name: Verify Rust extension loads
         run: |
@@ -128,12 +149,37 @@ jobs:
             --ignore=tests/benchmarks \
             --ignore=tests/sanity
 
+      - name: Check sanity comparison completeness without historical data
+        run: |
+          source .venv/bin/activate
+          pytest tests/sanity/test_real_data_sanity.py::test_sanity_comparisons_require_complete_outputs -q
+
+      - name: Measure native versus archived bulk inference (advisory timings)
+        if: matrix.python-version == '3.11' && matrix.runner == 'ubuntu-24.04'
+        env:
+          RAYON_NUM_THREADS: "1"
+          OMP_NUM_THREADS: "1"
+          OPENBLAS_NUM_THREADS: "1"
+        run: |
+          uv pip install --python .venv/bin/python pytest-benchmark py-cpuinfo
+          .venv/bin/python -m pytest tests/benchmarks/test_archive_comparison.py -q \
+            --benchmark-json=archive-benchmarks.json
+
+      - name: Check minimum supported scientific dependencies
+        if: matrix.minimum-dependencies == true
+        run: |
+          uv pip install --python .venv/bin/python "numpy==1.26.4" "pandas==1.5.3" "polars==1.0.0" "scipy==1.13.1"
+          source .venv/bin/activate
+          pytest tests/counting tests/analysis tests/test_rust_python_counting_parity.py -q --tb=short
+
       - name: Upload Python test results
         if: always()
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: pytest-${{ matrix.python-version }}
-          path: test-results.xml
+          name: pytest-${{ matrix.runner }}-${{ matrix.python-version }}-${{ inputs.source_ref || github.sha }}
+          path: |
+            test-results.xml
+            archive-benchmarks.json
           if-no-files-found: warn
 
   # ===========================================================================
@@ -144,9 +190,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+          ref: ${{ inputs.source_ref || github.sha }}
 
       - name: Install system dependencies
         run: |
@@ -166,7 +213,7 @@ jobs:
           components: clippy
 
       - name: Set up sccache
-        uses: mozilla-actions/sccache-action@7d986dd989559c6ecdb630a3fd2557667be217ad  # v0.0.9
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba  # v0.0.11
 
       - name: Configure sccache
         run: |
@@ -176,6 +223,12 @@ jobs:
       - name: Run cargo test
         working-directory: rust
         run: PYO3_PYTHON=$(command -v python3) cargo test
+
+      - name: Check declared Rust 1.88 minimum
+        working-directory: rust
+        run: |
+          rustup toolchain install 1.88.0 --profile minimal
+          PYO3_PYTHON=$(command -v python3) cargo +1.88.0 check --locked --lib
 
       - name: Run clippy
         working-directory: rust

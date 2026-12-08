@@ -227,8 +227,11 @@ pub fn intersect_bam_with_store(
         result?;
         read_count += 1;
 
-        // Skip unmapped, secondary, supplementary
+        // Skip unmapped, secondary, supplementary, or malformed paired flags
         if read.is_unmapped() || read.is_secondary() || read.is_supplementary() {
+            continue;
+        }
+        if read.is_paired() && (read.is_first_in_template() == read.is_last_in_template()) {
             continue;
         }
 
@@ -245,24 +248,34 @@ pub fn intersect_bam_with_store(
             None => continue,
         };
 
-        // Read coordinates (0-based, half-open)
+        // Read coordinates (0-based, half-open) for output columns; actual overlap queries
+        // inspect only non-RefSkip ('N') exon blocks so intronic SNVs are excluded.
+        let blocks = crate::cigar_utils::exon_ref_blocks(&read);
+        if blocks.is_empty() {
+            continue;
+        }
         let read_start = read.pos();
         let read_end = read.reference_end();
 
-        // Determine mate number and strand for output
-        let mate = if read.is_first_in_template() { 1 } else { 2 };
+        // Determine mate number and strand for output (single-end unpaired reads use mate=1)
+        let mate = if !read.is_paired() || read.is_first_in_template() {
+            1
+        } else {
+            2
+        };
         let strand = if read.is_reverse() { '-' } else { '+' };
         let mapq = read.mapq();
         let read_name = String::from_utf8_lossy(read.qname());
 
         let mut has_overlap = false;
+        let mut seen_indices: smallvec::SmallVec<[u32; 8]> = smallvec::SmallVec::new();
 
-        // Query overlapping variants using SortedQuerent + AVX2
-        // coitrees uses inclusive intervals, so query [start, end-1]
-        querent.query(read_start as i32, read_end as i32 - 1, |node| {
-            // Lookup full variant data by index (only on matches!)
-            let idx = interval_index(node) as usize;
-            let info = &store.variants[idx];
+        let mut emit_match = |idx: u32| {
+            if seen_indices.contains(&idx) {
+                return;
+            }
+            seen_indices.push(idx);
+            let info = &store.variants[idx as usize];
             has_overlap = true;
 
             // Write bedtools-compatible output format
@@ -286,7 +299,21 @@ pub fn intersect_bam_with_store(
             .ok();
 
             intersection_count += 1;
+        };
+
+        let (b0_start, b0_end) = blocks[0];
+        querent.query(b0_start, b0_end, |node| {
+            emit_match(interval_index(node));
         });
+        if blocks.len() > 1 {
+            if let Some(tree) = store.trees.get(chrom) {
+                for &(bk_start, bk_end) in &blocks[1..] {
+                    tree.query(bk_start, bk_end, |node| {
+                        emit_match(interval_index(node));
+                    });
+                }
+            }
+        }
 
         if has_overlap {
             reads_with_overlaps += 1;
@@ -487,6 +514,9 @@ pub fn intersect_bam_with_store_multi(
         if read.is_unmapped() || read.is_secondary() || read.is_supplementary() {
             continue;
         }
+        if read.is_paired() && (read.is_first_in_template() == read.is_last_in_template()) {
+            continue;
+        }
 
         let tid = read.tid();
         if tid < 0 || tid as usize >= tid_to_name.len() {
@@ -499,16 +529,28 @@ pub fn intersect_bam_with_store_multi(
             None => continue,
         };
 
+        let blocks = crate::cigar_utils::exon_ref_blocks(&read);
+        if blocks.is_empty() {
+            continue;
+        }
         let read_start = read.pos();
         let read_end = read.reference_end();
-        let mate = if read.is_first_in_template() { 1 } else { 2 };
+        let mate = if !read.is_paired() || read.is_first_in_template() {
+            1
+        } else {
+            2
+        };
         let strand = if read.is_reverse() { '-' } else { '+' };
         let mapq = read.mapq();
         let read_name = String::from_utf8_lossy(read.qname());
+        let mut seen_indices: smallvec::SmallVec<[u32; 8]> = smallvec::SmallVec::new();
 
-        querent.query(read_start as i32, read_end as i32 - 1, |node| {
-            let idx = interval_index(node) as usize;
-            let info = &store.variants[idx];
+        let mut emit_multi = |idx: u32| {
+            if seen_indices.contains(&idx) {
+                return;
+            }
+            seen_indices.push(idx);
+            let info = &store.variants[idx as usize];
 
             // Write base columns
             write!(
@@ -536,7 +578,21 @@ pub fn intersect_bam_with_store_multi(
             writeln!(writer).ok();
 
             intersection_count += 1;
+        };
+
+        let (b0_start, b0_end) = blocks[0];
+        querent.query(b0_start, b0_end, |node| {
+            emit_multi(interval_index(node));
         });
+        if blocks.len() > 1 {
+            if let Some(tree) = store.trees.get(chrom) {
+                for &(bk_start, bk_end) in &blocks[1..] {
+                    tree.query(bk_start, bk_end, |node| {
+                        emit_multi(interval_index(node));
+                    });
+                }
+            }
+        }
     }
 
     writer.flush()?;

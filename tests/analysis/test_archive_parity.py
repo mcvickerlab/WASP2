@@ -12,6 +12,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from scripts.compare_archive_analysis import (
+    adapt_linear_reference,
     bulk_counts,
     compare_frames,
     load_archive,
@@ -34,6 +35,7 @@ REFERENCE = json.loads(
 @pytest.mark.parametrize("phased", [False, True])
 @pytest.mark.parametrize("pc", [0, 1])
 @pytest.mark.parametrize("min_count", [0, 10, 20])
+@pytest.mark.historical_reference
 def test_live_single_cell_archive_matrix(scenario, mode, phased, pc, min_count):
     from scipy.sparse import csr_matrix
 
@@ -51,9 +53,8 @@ def test_live_single_cell_archive_matrix(scenario, mode, phased, pc, min_count):
             else:
                 values[:, 2:] *= 4
             historical.layers[layer] = csr_matrix(values)
-    # Explicit reference repair: current sums are uint64 to prevent overflow.
-    # The unchanged archive remains covered by the frozen tests below.
-    archive = load_archive(widen_single_cell_sums=True)
+    # Counts fit the original UInt16 numerical domain: compare untouched Python.
+    archive = load_archive()
     reference = {
         "single": archive["as_analysis_sc"].get_imbalance_sc,
         "shared": archive["compare_ai"].get_compared_imbalance,
@@ -122,12 +123,13 @@ def test_single_cell_phasing_requires_exact_archived_genotype_set(
 
 @pytest.mark.parametrize("sample", [None, "sample1"])
 @pytest.mark.parametrize("mode", ["single", "shared", "different"])
+@pytest.mark.historical_reference
 def test_mixed_phasing_matches_unphased_archived_inference(sample, mode):
     historical = single_cell_counts()
     historical.obs["sample1"] = ["0|1", "1|0", "0/1", "1/0", "0|1", "1|0"]
     with pytest.warns(UserWarning, match="Switching to unphased model"):
         prepared = process_adata_inputs(historical.T.copy(), sample=sample, phased=True)
-    archive = load_archive(widen_single_cell_sums=True)
+    archive = load_archive()
     reference = {
         "single": archive["as_analysis_sc"].get_imbalance_sc,
         "shared": archive["compare_ai"].get_compared_imbalance,
@@ -184,6 +186,7 @@ def test_missing_genotypes_force_unphased_and_missing_groups_fail(phased):
 @pytest.mark.parametrize("unit", ["snv", "atac", "rna"])
 @pytest.mark.parametrize("phased", [False, True])
 @pytest.mark.parametrize("pc", [0, 1])
+@pytest.mark.historical_reference
 def test_bulk_archive_parity(tmp_path, unit, phased, pc):
     region = {"snv": None, "atac": "region", "rna": "gene"}[unit]
     counts = bulk_counts().drop(
@@ -199,7 +202,13 @@ def test_bulk_archive_parity(tmp_path, unit, phased, pc):
         pseudocount=pc,
         out_file=str(output),
     )
-    expected = pd.DataFrame(REFERENCE["bulk"][f"{unit}/{phased}/{pc}"])
+    expected = (
+        load_archive()["as_analysis"]
+        .get_imbalance(
+            str(count_file), method="single", phased=phased, region_col=region, pseudocount=pc
+        )
+        .rename(columns={"variant": "region", "gene": "region"})
+    )
     actual = pd.read_csv(output, sep="\t")
     comparison = compare_frames(expected, actual)
     assert comparison["status"] == "PASS", comparison
@@ -210,6 +219,7 @@ def test_bulk_archive_parity(tmp_path, unit, phased, pc):
     "unit,phased", [("snv", False), ("snv", True), ("atac", False), ("rna", False)]
 )
 @pytest.mark.parametrize("pc", [0, 1])
+@pytest.mark.historical_reference
 def test_linear_shape_adapted_reference(tmp_path, unit, phased, pc):
     # The fixture records the reference-only adaptations. Phased multi-SNP
     # linear results are excluded because the archive silently ignored phasing.
@@ -227,7 +237,15 @@ def test_linear_shape_adapted_reference(tmp_path, unit, phased, pc):
         pseudocount=pc,
         out_file=str(output),
     )
-    expected = pd.DataFrame(REFERENCE["linear"][f"{unit}/{phased}/{pc}"])
+    modules = load_archive()
+    adapt_linear_reference(modules)
+    expected = (
+        modules["as_analysis"]
+        .get_imbalance(
+            str(count_file), method="linear", phased=phased, region_col=region, pseudocount=pc
+        )
+        .rename(columns={"variant": "region", "gene": "region"})
+    )
     comparison = compare_frames(expected, pd.read_csv(output, sep="\t"))
     assert comparison["status"] == "PASS", comparison
 
@@ -351,3 +369,81 @@ def test_single_cell_cli_mixed_phasing_selects_unphased_inference(
     files = sorted(tmp_path.glob("ai_*.tsv"))
     assert len(files) == (2 if command == "find-imbalance-sc" else 1)
     assert all(not pd.read_csv(file, sep="\t").empty for file in files)
+
+
+@pytest.mark.parametrize("total,narrow", [(65534, True), (65535, False), (65536, False)])
+@pytest.mark.parametrize("pc", [0, 1])
+def test_single_cell_inference_precision_boundary(total, narrow, pc):
+    from analysis.as_analysis import prepare_inference_counts
+
+    ref, n = prepare_inference_counts(
+        np.array([10, total - 100 - 2 * pc], dtype=np.uint64),
+        np.array([20, 100], dtype=np.uint64),
+        pc,
+    )
+    expected_dtype = np.uint16 if narrow else np.uint64
+    assert ref.dtype == n.dtype == expected_dtype
+    np.testing.assert_array_equal(ref, [10 + pc, total - 100 - pc])
+    np.testing.assert_array_equal(n, [30 + 2 * pc, total])
+
+
+@pytest.mark.parametrize("mode", ["single", "shared", "different"])
+def test_large_single_cell_inference_remains_finite(mode):
+    current = single_cell_counts().T.copy()
+    current.layers["ref"] = current.layers["ref"].astype(np.uint64) * 10000
+    current.layers["alt"] = current.layers["alt"].astype(np.uint64) * 10000
+    function = {
+        "single": get_imbalance_sc,
+        "shared": get_compared_imbalance,
+        "different": get_compared_imbalance_diff_snps,
+    }[mode]
+    results = function(current, sample="sample1", phased=False, pseudocount=0)
+    assert results
+    for frame in results.values():
+        assert not frame.empty
+        assert np.isfinite(frame.select_dtypes(include=np.number).to_numpy()).all()
+
+
+@pytest.mark.parametrize("overflow", ["pseudocount", "total", "n_plus_one"])
+def test_single_cell_precision_never_wraps_uint64(overflow):
+    from analysis.as_analysis import prepare_inference_counts
+
+    maximum = np.iinfo(np.uint64).max
+    ref, alt, pc = {
+        "pseudocount": (maximum, 0, 1),
+        "total": (maximum - 1, 2, 0),
+        "n_plus_one": (maximum - 1, 1, 0),
+    }[overflow]
+    with pytest.raises(OverflowError):
+        prepare_inference_counts(
+            np.array([ref], dtype=np.uint64), np.array([alt], dtype=np.uint64), pc
+        )
+
+
+@pytest.mark.rust
+@pytest.mark.parametrize(
+    "section,key", [(section, key) for section in ["bulk", "linear"] for key in REFERENCE[section]]
+)
+def test_bulk_frozen_wide_reference_all_supported_runtimes(tmp_path, section, key):
+    """Frozen archived DataFrame outputs remain independent of the active SciPy."""
+    import wasp2_rust
+
+    unit, phase, pc = key.split("/")
+    region = {"snv": None, "atac": "region", "rna": "gene"}[unit]
+    counts = bulk_counts().drop(
+        columns=["region", "gene"] if unit == "snv" else ["gene"] if unit == "atac" else ["region"]
+    )
+    path = tmp_path / "counts.tsv"
+    counts.to_csv(path, sep="\t", index=False)
+    actual = wasp2_rust.analyze_imbalance_run(
+        str(path),
+        method="single" if section == "bulk" else "linear",
+        phased=phase == "True",
+        region_col=region,
+        pseudocount=int(pc),
+        numeric_policy="wide",
+    )
+    comparison = compare_frames(
+        pd.DataFrame(REFERENCE[section][key]), pd.DataFrame(actual["results"])
+    )
+    assert comparison["status"] == "PASS", comparison

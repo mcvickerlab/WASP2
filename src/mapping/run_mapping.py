@@ -286,20 +286,15 @@ def run_make_remap_reads(
     )
 
     # Create Checks for not integrated options
-    if not wasp_files.is_paired:
-        raise ValueError("Single-End not Implemented")
-
     if not wasp_files.is_phased:
         raise ValueError("Unphased not Implemented")
 
     if wasp_files.samples is None:
         raise ValueError("Zero samples not supported yet")
 
-    # Type narrowing: help mypy understand the types after the above checks
-    # - is_paired is True, so remap_fq2 is str (not None)
-    # - samples is List[str] (normalized in WaspDataFiles, not None)
     assert isinstance(wasp_files.samples, list), "samples should be normalized to list"
-    assert wasp_files.remap_fq2 is not None, "remap_fq2 should be set when is_paired is True"
+    if wasp_files.is_paired:
+        assert wasp_files.remap_fq2 is not None, "remap_fq2 should be set when is_paired is True"
 
     Path(str(wasp_files.out_dir)).mkdir(parents=True, exist_ok=True)
 
@@ -340,9 +335,67 @@ def run_make_remap_reads(
         include_indels=include_indels,
         insert_qual=insert_qual,
         max_seqs=max_seqs,
+        is_paired=bool(wasp_files.is_paired),
     )
 
+    # Record split Figure 1E non-overlap vs. overlap candidate telemetry in wasp_data_files.json
+    _populate_make_reads_split_telemetry(wasp_files)
+
     wasp_files.write_data(out_file=out_json)  # export json
+
+
+def _count_primary_templates_and_reads(bam_path: str) -> tuple[int, int]:
+    """Count `(unique_primary_qnames, primary_mapped_reads)` in a BAM file."""
+    import pysam
+
+    qnames: set[str] = set()
+    n_reads = 0
+    if not os.path.exists(bam_path):
+        return 0, 0
+    with pysam.AlignmentFile(bam_path, "rb") as bf:
+        for rec in bf.fetch(until_eof=True):
+            if rec.is_unmapped or rec.is_secondary or rec.is_supplementary:
+                continue
+            n_reads += 1
+            if rec.query_name is not None:
+                qnames.add(rec.query_name)
+    return len(qnames), n_reads
+
+
+def _count_fastq_parent_templates(fq_path: str | None) -> tuple[int, int]:
+    """Count `(unique_parent_qnames, emitted_fastq_records)` from a WASP swapped-allele FASTQ."""
+    if not fq_path or not os.path.exists(fq_path):
+        return 0, 0
+    parents: set[str] = set()
+    n_recs = 0
+    with open(fq_path, encoding="utf-8") as fh:
+        while True:
+            hdr = fh.readline()
+            if not hdr:
+                break
+            _seq = fh.readline()
+            _plus = fh.readline()
+            _qual = fh.readline()
+            n_recs += 1
+            token = hdr.strip().lstrip("@").split()[0]
+            if token.endswith("/1") or token.endswith("/2"):
+                token = token[:-2]
+            parents.add(token.split("_WASP_")[0])
+    return len(parents), n_recs
+
+
+def _populate_make_reads_split_telemetry(wasp_files: WaspDataFiles) -> None:
+    kept_templates, kept_reads = _count_primary_templates_and_reads(wasp_files.keep_bam)
+    cand_templates, cand_reads = _count_primary_templates_and_reads(wasp_files.to_remap_bam)
+    emitted_parents, emitted_r1_recs = _count_fastq_parent_templates(wasp_files.remap_fq1)
+    wasp_files.nonoverlap_kept_pairs = kept_templates
+    wasp_files.nonoverlap_kept_reads = kept_reads
+    wasp_files.overlap_candidate_pairs = cand_templates
+    wasp_files.overlap_candidate_reads = cand_reads
+    wasp_files.remap_emitted_parent_pairs = emitted_parents
+    wasp_files.remap_emitted_fastq_records = (
+        emitted_r1_recs * 2 if wasp_files.is_paired else emitted_r1_recs
+    )
 
 
 # Decorator and Parser for post remap filtering
@@ -364,8 +417,10 @@ def check_filt_input(func: Callable[..., Any]) -> Callable[..., Any]:
 
         # If json used instead of bams
         if kwargs.get("wasp_data_json") is not None:
-            with open(kwargs.pop("wasp_data_json")) as json_file:
+            json_path = kwargs.pop("wasp_data_json")
+            with open(json_path) as json_file:
                 json_dict = json.load(json_file)
+            kwargs["_wasp_data_json_path"] = json_path
 
             if bam_input or any((kwargs.get("to_remap_bam"), kwargs.get("keep_bam"))):
                 # Raise warning if json and bams given
@@ -379,6 +434,8 @@ def check_filt_input(func: Callable[..., Any]) -> Callable[..., Any]:
             # Set json inputs to bams
             kwargs["to_remap_bam"] = json_dict["to_remap_bam"]
             kwargs["keep_bam"] = json_dict["keep_bam"]
+            if "is_paired" in json_dict and kwargs.get("is_paired") is None:
+                kwargs["is_paired"] = json_dict["is_paired"]
 
         elif not bam_input:
             raise ValueError("Must provide either wasp_data_json OR BOTH to_remap_bam + keep_bam")
@@ -416,6 +473,8 @@ def run_wasp_filt(
     threads: int = 1,
     use_rust: bool = True,
     same_locus_slop: int = 0,
+    is_paired: bool | None = None,
+    _wasp_data_json_path: str | None = None,
 ) -> None:
     """
     Filter reads that remap to the same loc
@@ -453,6 +512,13 @@ def run_wasp_filt(
                 keep_read_file=remap_keep_file,
                 threads=threads,
                 same_locus_slop=same_locus_slop,
+                is_paired=is_paired,
+            )
+            _record_post_filter_split_telemetry(
+                keep_bam=keep_bam,
+                to_remap_bam=to_remap_bam,
+                remap_keep_bam=remap_keep_bam,
+                wasp_data_json_path=_wasp_data_json_path,
             )
 
             merge_filt_bam(keep_bam, remap_keep_bam, wasp_out_bam, threads=threads)
@@ -464,6 +530,13 @@ def run_wasp_filt(
             keep_read_file=remap_keep_file,
             threads=threads,
             same_locus_slop=same_locus_slop,
+            is_paired=is_paired,
+        )
+        _record_post_filter_split_telemetry(
+            keep_bam=keep_bam,
+            to_remap_bam=to_remap_bam,
+            remap_keep_bam=remap_keep_bam,
+            wasp_data_json_path=_wasp_data_json_path,
         )
 
         print(f"\nWrote remapped bam with filtered reads to...\n{remap_keep_bam}\n")
@@ -472,3 +545,26 @@ def run_wasp_filt(
 
     # Finished
     print(f"\nWASP filtered Bam written to...\n{wasp_out_bam}\n")
+
+
+def _record_post_filter_split_telemetry(
+    keep_bam: str,
+    to_remap_bam: str,
+    remap_keep_bam: str,
+    wasp_data_json_path: str | None,
+) -> None:
+    if not wasp_data_json_path or not os.path.exists(wasp_data_json_path):
+        return
+    kept_templates, _ = _count_primary_templates_and_reads(keep_bam)
+    cand_templates, _ = _count_primary_templates_and_reads(to_remap_bam)
+    ret_templates, ret_reads = _count_primary_templates_and_reads(remap_keep_bam)
+    with open(wasp_data_json_path, encoding="utf-8") as fh:
+        payload = json.load(fh)
+    payload["nonoverlap_kept_pairs"] = kept_templates
+    payload["overlap_candidate_pairs"] = cand_templates
+    payload["overlap_retained_pairs"] = ret_templates
+    payload["overlap_retained_reads"] = ret_reads
+    payload["overlap_rejected_pairs"] = max(0, cand_templates - ret_templates)
+    payload["total_retained_pairs"] = kept_templates + ret_templates
+    with open(wasp_data_json_path, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh)

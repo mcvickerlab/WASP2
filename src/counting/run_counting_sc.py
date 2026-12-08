@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 import re
 from pathlib import Path
 
@@ -117,6 +116,9 @@ def run_count_variants_sc(
     out_file: str | None = None,
     temp_loc: str | None = None,
     biallelic_only: bool = True,
+    variants_mode: str = "snv",
+    include_indels: bool = False,
+    max_indel_len: int = 20,
 ) -> None:
     """Run single-cell ATAC variant counting pipeline.
 
@@ -144,6 +146,16 @@ def run_count_variants_sc(
     None
         Results are written to out_file as AnnData.
     """
+    if not biallelic_only:
+        raise ValueError("Single-cell counting requires biallelic variants")
+
+    effective_mode = variants_mode.strip().lower()
+    if effective_mode not in ("snv", "indel", "joint"):
+        raise ValueError(f"Unsupported single-cell variants_mode: {variants_mode!r}")
+    if include_indels and effective_mode == "snv":
+        effective_mode = "joint"
+    effective_include_indels = effective_mode in ("indel", "joint")
+
     # Stores file names
     count_files = WaspCountSC(
         bam_file,
@@ -162,6 +174,8 @@ def run_count_variants_sc(
         out_bed=count_files.vcf_bed,
         samples=count_files.samples,
         include_gt=True,
+        include_indels=effective_include_indels,
+        max_indel_len=max_indel_len,
         biallelic_only=biallelic_only,
     )
 
@@ -178,25 +192,38 @@ def run_count_variants_sc(
             out_file=count_files.intersect_file,
         )
 
+    if Path(count_files.intersect_file).stat().st_size == 0:
+        raise ValueError(
+            "No variants survived selection/intersection; no count matrix was written."
+        )
+
     df = parse_intersect_region_new(
         intersect_file=count_files.intersect_file,
         samples=count_files.samples,
         use_region_names=use_region_names,
         region_col=None,
     )
+    if effective_mode == "indel" and not df.is_empty():
+        import polars as pl
 
-    # Guard: if no variants survived intersection, warn and write empty output
-    if df.is_empty():
-        logging.getLogger(__name__).warning(
-            "No variants found after intersection — writing empty output file."
+        df = df.filter(
+            (pl.col("ref").cast(pl.Utf8).str.len_bytes() != 1)
+            | (pl.col("alt").cast(pl.Utf8).str.len_bytes() != 1)
         )
-        import anndata as ad
 
-        ad.AnnData().write_h5ad(count_files.out_file)
-        return
+    # An untyped empty AnnData cannot satisfy the downstream analysis contract.
+    if df.is_empty():
+        raise ValueError(
+            "No variants survived selection/intersection; no count matrix was written."
+        )
 
     with open(count_files.barcode_file) as file:
-        bc_dict = {line.rstrip(): i for i, line in enumerate(file)}
+        barcodes = [line.strip() for line in file]
+    if not barcodes or any(not barcode for barcode in barcodes):
+        raise ValueError("Barcode whitelist must contain nonempty barcode lines")
+    if len(set(barcodes)) != len(barcodes):
+        raise ValueError("Barcode whitelist contains duplicate barcodes")
+    bc_dict = {barcode: i for i, barcode in enumerate(barcodes)}
 
     # Generate Output
     adata = make_count_matrix(

@@ -23,6 +23,32 @@ use std::path::Path;
 
 use crate::seq_decode::{copy_qual_into, decode_seq_into};
 
+/// Resolve numeric VCF genotypes or translated nucleotide genotypes at the
+/// mapping boundary. Counting retains numeric genotypes for its phase tests.
+pub(crate) fn genotype_to_alleles_view<'a>(
+    genotype: &'a str,
+    ref_allele: &'a str,
+    alt_allele: &'a str,
+) -> Option<(&'a str, &'a str)> {
+    let (left, right) = genotype.split_once('|')?;
+    let resolve = |allele: &'a str| -> Option<&'a str> {
+        if allele.is_empty() || allele == "." {
+            return None;
+        }
+        if allele.bytes().all(|base| base.is_ascii_digit()) {
+            let index = allele.parse::<usize>().ok()?;
+            if index == 0 {
+                Some(ref_allele)
+            } else {
+                alt_allele.split(',').nth(index - 1)
+            }
+        } else {
+            Some(allele)
+        }
+    };
+    Some((resolve(left)?, resolve(right)?))
+}
+
 // ============================================================================
 // Data Structures
 // ============================================================================
@@ -96,6 +122,8 @@ pub struct RemapConfig {
     pub max_seqs: usize,
     /// Whether genotypes are phased
     pub is_phased: bool,
+    /// Quality for inserted bases when neither flank provides qualities.
+    pub insert_qual: u8,
 }
 
 impl Default for RemapConfig {
@@ -103,6 +131,7 @@ impl Default for RemapConfig {
         Self {
             max_seqs: 64,
             is_phased: true,
+            insert_qual: 30,
         }
     }
 }
@@ -272,12 +301,11 @@ pub fn parse_intersect_bed<P: AsRef<Path>>(
             .context("Failed to parse mate number")?;
 
         // Parse phased genotype
-        let gt_parts: Vec<&str> = genotype.split('|').collect();
-        if gt_parts.len() != 2 {
-            continue; // Skip unphased or malformed genotypes
-        }
-        let hap1 = gt_parts[0].to_string();
-        let hap2 = gt_parts[1].to_string();
+        let Some((hap1, hap2)) = genotype_to_alleles_view(genotype, fields[9], fields[10]) else {
+            continue; // Skip unphased or missing genotypes.
+        };
+        let hap1 = hap1.to_string();
+        let hap2 = hap2.to_string();
 
         let span = VariantSpan {
             chrom,
@@ -380,12 +408,11 @@ pub fn parse_intersect_bed_by_chrom<P: AsRef<Path>>(
             .parse::<u8>()
             .context("Failed to parse mate number")?;
 
-        let gt_parts: Vec<&str> = genotype.split('|').collect();
-        if gt_parts.len() != 2 {
-            continue;
-        }
-        let hap1 = gt_parts[0].to_string();
-        let hap2 = gt_parts[1].to_string();
+        let Some((hap1, hap2)) = genotype_to_alleles_view(genotype, fields[9], fields[10]) else {
+            continue; // Skip unphased or missing genotypes.
+        };
+        let hap1 = hap1.to_string();
+        let hap2 = hap2.to_string();
 
         let span = VariantSpan {
             chrom: chrom.clone(),
@@ -453,18 +480,32 @@ pub fn parse_intersect_bed_by_chrom<P: AsRef<Path>>(
 /// # Performance
 /// - Python: 0.147s (string operations + dict lookups)
 /// - Rust: ~0.020s (byte operations + FxHashMap) → 7x faster
-pub fn swap_alleles_for_chrom(
+pub type HaplotypePair = (HaplotypeRead, HaplotypeRead);
+
+#[inline]
+fn is_valid_paired_primary(read: &bam::Record) -> bool {
+    !read.is_unmapped()
+        && read.is_paired()
+        && read.is_proper_pair()
+        && !read.is_secondary()
+        && !read.is_supplementary()
+        && (read.is_first_in_template() != read.is_last_in_template())
+}
+
+pub fn swap_alleles_pairs_for_chrom(
     bam_path: &str,
     variants: &FxHashMap<Vec<u8>, Vec<VariantSpan>>,
     chrom: &str,
     config: &RemapConfig,
-) -> Result<(Vec<HaplotypeRead>, RemapStats)> {
+) -> Result<(Vec<HaplotypePair>, RemapStats)> {
+    use rustc_hash::FxHashSet;
+
     let mut bam = bam::IndexedReader::from_path(bam_path).context("Failed to open BAM file")?;
 
     // Enable parallel BGZF decompression (2 threads per chromosome worker)
     bam.set_threads(2).ok();
 
-    let mut results = Vec::new();
+    let mut results: Vec<HaplotypePair> = Vec::new();
     let mut stats = RemapStats::default();
 
     // Fetch reads for this chromosome
@@ -477,23 +518,56 @@ pub fn swap_alleles_for_chrom(
     bam.fetch(tid as i32)
         .context("Failed to fetch chromosome")?;
 
-    // Pair reads using a HashMap (like Python's paired_read_gen)
+    // Pair reads with strict mate-flag and duplicate-primary validation
     let mut read_dict: FxHashMap<Vec<u8>, bam::Record> = FxHashMap::default();
+    let mut corrupt_qnames: FxHashSet<Vec<u8>> = FxHashSet::default();
+    let mut completed_qnames: FxHashSet<Vec<u8>> = FxHashSet::default();
+    let mut pending_results: FxHashMap<Vec<u8>, Vec<HaplotypePair>> = FxHashMap::default();
 
     for result in bam.records() {
         let read = result.context("Failed to read BAM record")?;
 
-        // Filter: only proper pairs, no secondary/supplementary
-        if !read.is_proper_pair() || read.is_secondary() || read.is_supplementary() {
+        // Secondary and supplementary alignments are skipped without tainting primary pairs
+        if read.is_secondary() || read.is_supplementary() {
             stats.reads_discarded += 1;
             continue;
         }
 
-        let read_name = read.qname().to_vec();
+        if !is_valid_paired_primary(&read) {
+            stats.reads_discarded += 1;
+            continue;
+        }
+
+        let qname_slice = read.qname();
+        if corrupt_qnames.contains(qname_slice) {
+            stats.reads_discarded += 1;
+            continue;
+        }
+        if completed_qnames.contains(qname_slice) {
+            // A third primary record sharing QNAME makes this QNAME ambiguous:
+            // retract any previously staged output for this QNAME and mark corrupt.
+            if let Some(prev) = pending_results.remove(qname_slice) {
+                stats.haplotypes_generated =
+                    stats.haplotypes_generated.saturating_sub(prev.len() * 2);
+                stats.pairs_processed = stats.pairs_processed.saturating_sub(1);
+            }
+            corrupt_qnames.insert(qname_slice.to_vec());
+            stats.reads_discarded += 3;
+            continue;
+        }
+
+        let read_name = qname_slice.to_vec();
 
         // Check if we've seen the mate
         if let Some(mate) = read_dict.remove(&read_name) {
-            // Found the pair! Process it
+            // Require complementary mate flags (one R1 and one R2)
+            if read.is_first_in_template() == mate.is_first_in_template() {
+                corrupt_qnames.insert(read_name);
+                stats.reads_discarded += 2;
+                continue;
+            }
+
+            completed_qnames.insert(read_name.clone());
             stats.pairs_processed += 1;
 
             // Determine R1 and R2
@@ -503,11 +577,11 @@ pub fn swap_alleles_for_chrom(
                 (mate, read)
             };
 
-            // Process this pair
+            // Process this pair into atomic (R1, R2) tuples
             if let Some(pair_results) =
-                process_read_pair(&read1, &read2, variants, config, &mut stats)?
+                process_read_pair_tuples(&read1, &read2, variants, config, &mut stats)?
             {
-                results.extend(pair_results);
+                pending_results.insert(read_name, pair_results);
             }
         } else {
             // Haven't seen mate yet, store this read
@@ -518,7 +592,53 @@ pub fn swap_alleles_for_chrom(
     // Any unpaired reads left are discarded
     stats.reads_discarded += read_dict.len();
 
+    // Collect non-corrupt pairs in deterministic order
+    for (_qn, pairs) in pending_results {
+        results.extend(pairs);
+    }
+
     Ok((results, stats))
+}
+
+pub fn swap_alleles_for_chrom(
+    bam_path: &str,
+    variants: &FxHashMap<Vec<u8>, Vec<VariantSpan>>,
+    chrom: &str,
+    config: &RemapConfig,
+) -> Result<(Vec<HaplotypeRead>, RemapStats)> {
+    let (pair_tuples, stats) = swap_alleles_pairs_for_chrom(bam_path, variants, chrom, config)?;
+    let mut flat = Vec::with_capacity(pair_tuples.len() * 2);
+    for (r1, r2) in pair_tuples {
+        flat.push(r1);
+        flat.push(r2);
+    }
+    Ok((flat, stats))
+}
+
+/// Process a single read pair and generate atomic (R1, R2) haplotype pairs
+fn process_read_pair_tuples(
+    read1: &bam::Record,
+    read2: &bam::Record,
+    variants: &FxHashMap<Vec<u8>, Vec<VariantSpan>>,
+    config: &RemapConfig,
+    stats: &mut RemapStats,
+) -> Result<Option<Vec<HaplotypePair>>> {
+    let flat = match process_read_pair(read1, read2, variants, config, stats)? {
+        Some(v) => v,
+        None => return Ok(None),
+    };
+    let mut pairs = Vec::with_capacity(flat.len() / 2);
+    let mut iter = flat.into_iter();
+    while let (Some(r1), Some(r2)) = (iter.next(), iter.next()) {
+        debug_assert!(r1.name.ends_with(b"/1"));
+        debug_assert!(r2.name.ends_with(b"/2"));
+        pairs.push((r1, r2));
+    }
+    if pairs.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(pairs))
+    }
 }
 
 /// Process a single read pair and generate haplotypes
@@ -581,21 +701,23 @@ fn process_read_pair(
     // Only keep pairs where at least one read differs from original
     let mut haplotype_reads = Vec::new();
 
-    for (hap_idx, ((r1_seq, r1_qual), (r2_seq, r2_qual))) in
-        r1_haps.iter().zip(r2_haps.iter()).enumerate()
+    let changed_pairs: Vec<_> = r1_haps
+        .iter()
+        .zip(r2_haps.iter())
+        .enumerate()
+        .filter(|(_, ((r1_seq, _), (r2_seq, _)))| r1_seq != &r1_original || r2_seq != &r2_original)
+        .collect();
+    let total_seqs = changed_pairs.len();
+    for (write_idx, (hap_idx, ((r1_seq, r1_qual), (r2_seq, r2_qual)))) in
+        changed_pairs.into_iter().enumerate()
     {
-        // Skip if both sequences are unchanged
-        if r1_seq == &r1_original && r2_seq == &r2_original {
-            continue;
-        }
-
         stats.haplotypes_generated += 2; // Count both R1 and R2
 
         // Generate WASP names
         let r1_pos = read1.pos() as u32;
         let r2_pos = read2.pos() as u32;
-        let seq_num = hap_idx + 1;
-        let total_seqs = 2; // We're generating 2 haplotypes (hap1, hap2)
+        // The filter expects the number of pairs actually written, as in Python.
+        let seq_num = write_idx + 1;
 
         let base_name = generate_wasp_name(read_name, r1_pos, r2_pos, seq_num, total_seqs);
 
@@ -660,7 +782,7 @@ fn process_read_pair(
 pub fn generate_haplotype_seqs(
     read: &bam::Record,
     variants: &[&VariantSpan],
-    _config: &RemapConfig,
+    config: &RemapConfig,
 ) -> Result<Option<Vec<(Vec<u8>, Vec<u8>)>>> {
     if variants.is_empty() {
         // No variants, return original sequence twice
@@ -800,7 +922,8 @@ pub fn generate_haplotype_seqs(
                     &[]
                 };
 
-                let extra_quals = fill_insertion_quals(extra_len, left_qual, right_qual, 30);
+                let extra_quals =
+                    fill_insertion_quals(extra_len, left_qual, right_qual, config.insert_qual);
                 let mut combined = split_qual[i].to_vec();
                 combined.extend(extra_quals);
                 hap1_qual_parts.push(combined);
@@ -845,7 +968,8 @@ pub fn generate_haplotype_seqs(
                     &[]
                 };
 
-                let extra_quals = fill_insertion_quals(extra_len, left_qual, right_qual, 30);
+                let extra_quals =
+                    fill_insertion_quals(extra_len, left_qual, right_qual, config.insert_qual);
                 let mut combined = split_qual[i].to_vec();
                 combined.extend(extra_quals);
                 hap2_qual_parts.push(combined);
@@ -866,7 +990,7 @@ pub fn generate_haplotype_seqs(
 pub fn generate_haplotype_seqs_view(
     read: &bam::Record,
     variants: &[VariantSpanView<'_>],
-    _config: &RemapConfig,
+    config: &RemapConfig,
 ) -> Result<Option<Vec<(Vec<u8>, Vec<u8>)>>> {
     // Compatibility wrapper: keep the old signature for tests/other callers.
     // Hot-path callers should use `generate_haplotype_seqs_view_with_buffers`.
@@ -875,13 +999,13 @@ pub fn generate_haplotype_seqs_view(
     decode_seq_into(read, &mut seq_buf);
     copy_qual_into(read, &mut qual_buf);
 
-    generate_haplotype_seqs_view_with_buffers(read, variants, _config, &seq_buf, &qual_buf)
+    generate_haplotype_seqs_view_with_buffers(read, variants, config, &seq_buf, &qual_buf)
 }
 
 pub fn generate_haplotype_seqs_view_with_buffers(
     read: &bam::Record,
     variants: &[VariantSpanView<'_>],
-    _config: &RemapConfig,
+    config: &RemapConfig,
     original_seq: &[u8],
     original_qual: &[u8],
 ) -> Result<Option<Vec<(Vec<u8>, Vec<u8>)>>> {
@@ -1055,7 +1179,8 @@ pub fn generate_haplotype_seqs_view_with_buffers(
                     &[]
                 };
 
-                let extra_quals = fill_insertion_quals(extra_len, left_qual, right_qual, 30);
+                let extra_quals =
+                    fill_insertion_quals(extra_len, left_qual, right_qual, config.insert_qual);
                 let mut combined = split_qual[i].to_vec();
                 combined.extend(extra_quals);
                 hap1_qual_parts.push(combined);
@@ -1093,7 +1218,8 @@ pub fn generate_haplotype_seqs_view_with_buffers(
                     &[]
                 };
 
-                let extra_quals = fill_insertion_quals(extra_len, left_qual, right_qual, 30);
+                let extra_quals =
+                    fill_insertion_quals(extra_len, left_qual, right_qual, config.insert_qual);
                 let mut combined = split_qual[i].to_vec();
                 combined.extend(extra_quals);
                 hap2_qual_parts.push(combined);
@@ -1476,9 +1602,9 @@ pub fn process_and_write_parallel<P: AsRef<std::path::Path>>(
         return Ok(RemapStats::default());
     }
 
-    // Bounded channel to prevent unbounded memory growth
-    // Buffer ~1000 haplotypes at a time
-    let (tx, rx): (Sender<HaplotypeRead>, _) = bounded(1000);
+    // Bounded channel transporting COMPLETE (R1, R2) pairs as atomic units so concurrent
+    // Rayon chromosome workers can never interleave R1 and R2 writes across FASTQ files.
+    let (tx, rx): (Sender<HaplotypePair>, _) = bounded(1000);
 
     // Clone paths for writer thread
     let r1_path_str = r1_path.as_ref().to_path_buf();
@@ -1486,39 +1612,48 @@ pub fn process_and_write_parallel<P: AsRef<std::path::Path>>(
 
     // Spawn writer thread (consumer)
     let writer_handle = thread::spawn(move || -> Result<(usize, usize)> {
-        let mut r1_file = std::io::BufWriter::new(
+        let mut r1_file = std::io::BufWriter::with_capacity(
+            1024 * 1024,
             std::fs::File::create(&r1_path_str).context("Failed to create R1 FASTQ")?,
         );
-        let mut r2_file = std::io::BufWriter::new(
+        let mut r2_file = std::io::BufWriter::with_capacity(
+            1024 * 1024,
             std::fs::File::create(&r2_path_str).context("Failed to create R2 FASTQ")?,
         );
 
-        let mut r1_count = 0;
-        let mut r2_count = 0;
+        let mut r1_count = 0usize;
+        let mut r2_count = 0usize;
+        let mut qual_buf: Vec<u8> = Vec::with_capacity(256);
 
-        // Receive and write haplotypes as they arrive
-        for hap in rx {
-            let is_r1 = hap.name.ends_with(b"/1");
-            let qual_string: Vec<u8> = hap.quals.iter().map(|&q| q + 33).collect();
+        let write_entry = |writer: &mut std::io::BufWriter<std::fs::File>,
+                           hap: &HaplotypeRead,
+                           qbuf: &mut Vec<u8>|
+         -> Result<()> {
+            qbuf.clear();
+            qbuf.extend(hap.quals.iter().map(|&q| q.saturating_add(33)));
+            writer.write_all(b"@")?;
+            writer.write_all(&hap.name)?;
+            writer.write_all(b"\n")?;
+            writer.write_all(&hap.sequence)?;
+            writer.write_all(b"\n+\n")?;
+            writer.write_all(qbuf)?;
+            writer.write_all(b"\n")?;
+            Ok(())
+        };
 
-            let fastq_entry = format!(
-                "@{}\n{}\n+\n{}\n",
-                String::from_utf8_lossy(&hap.name),
-                String::from_utf8_lossy(&hap.sequence),
-                String::from_utf8_lossy(&qual_string)
-            );
-
-            if is_r1 {
-                r1_file
-                    .write_all(fastq_entry.as_bytes())
-                    .context("Failed to write R1 FASTQ entry")?;
-                r1_count += 1;
-            } else {
-                r2_file
-                    .write_all(fastq_entry.as_bytes())
-                    .context("Failed to write R2 FASTQ entry")?;
-                r2_count += 1;
+        // Receive and write each complete pair atomically in lockstep
+        for (r1_hap, r2_hap) in rx {
+            if !r1_hap.name.ends_with(b"/1") || !r2_hap.name.ends_with(b"/2") {
+                return Err(anyhow::anyhow!(
+                    "Malformed HaplotypePair mate suffixes during parallel FASTQ write"
+                ));
             }
+            write_entry(&mut r1_file, &r1_hap, &mut qual_buf)
+                .context("Failed to write R1 FASTQ entry")?;
+            write_entry(&mut r2_file, &r2_hap, &mut qual_buf)
+                .context("Failed to write R2 FASTQ entry")?;
+            r1_count += 1;
+            r2_count += 1;
         }
 
         r1_file.flush().context("Failed to flush R1 file")?;
@@ -1534,14 +1669,14 @@ pub fn process_and_write_parallel<P: AsRef<std::path::Path>>(
             let chrom_variants = variants_by_chrom.get(*chrom).unwrap();
             let tx = tx.clone();
 
-            // Process chromosome
-            let (haplotypes, stats) =
-                swap_alleles_for_chrom(bam_path, chrom_variants, chrom, config)?;
+            // Process chromosome into atomic (R1, R2) pairs
+            let (pair_tuples, stats) =
+                swap_alleles_pairs_for_chrom(bam_path, chrom_variants, chrom, config)?;
 
-            // Stream haplotypes to writer
-            for hap in haplotypes {
+            // Stream atomic pairs to writer
+            for pair in pair_tuples {
                 // If channel is closed, writer failed - abort
-                if tx.send(hap).is_err() {
+                if tx.send(pair).is_err() {
                     return Err(anyhow::anyhow!("Writer thread failed"));
                 }
             }
@@ -1592,6 +1727,264 @@ pub fn process_all_chromosomes_sequential(
     }
 
     Ok((all_haplotypes, combined_stats))
+}
+
+// ============================================================================
+// Single-End Remapping Pipeline (Commit A4)
+// ============================================================================
+
+#[inline]
+fn is_valid_single_primary(read: &bam::Record) -> bool {
+    !read.is_unmapped() && !read.is_paired() && !read.is_secondary() && !read.is_supplementary()
+}
+
+pub fn swap_alleles_for_chrom_single(
+    bam_path: &str,
+    variants: &FxHashMap<Vec<u8>, Vec<VariantSpan>>,
+    chrom: &str,
+    config: &RemapConfig,
+) -> Result<(Vec<HaplotypeRead>, RemapStats)> {
+    use rustc_hash::FxHashSet;
+
+    let mut bam = bam::IndexedReader::from_path(bam_path).context("Failed to open BAM file")?;
+    bam.set_threads(2).ok();
+
+    let mut results: Vec<HaplotypeRead> = Vec::new();
+    let mut stats = RemapStats::default();
+
+    let header = bam.header().clone();
+    let tid = header
+        .tid(chrom.as_bytes())
+        .ok_or_else(|| anyhow::anyhow!("Chromosome {chrom} not found in BAM"))?;
+    bam.fetch(tid as i32)
+        .context("Failed to fetch chromosome")?;
+
+    let mut seen_qnames: FxHashSet<Vec<u8>> = FxHashSet::default();
+    let mut corrupt_qnames: FxHashSet<Vec<u8>> = FxHashSet::default();
+    let mut pending_results: FxHashMap<Vec<u8>, Vec<HaplotypeRead>> = FxHashMap::default();
+
+    for result in bam.records() {
+        let read = result.context("Failed to read BAM record")?;
+        if read.is_secondary() || read.is_supplementary() {
+            stats.reads_discarded += 1;
+            continue;
+        }
+        if !is_valid_single_primary(&read) {
+            stats.reads_discarded += 1;
+            continue;
+        }
+
+        let qname_slice = read.qname();
+        if corrupt_qnames.contains(qname_slice) {
+            stats.reads_discarded += 1;
+            continue;
+        }
+        if seen_qnames.contains(qname_slice) {
+            if let Some(prev) = pending_results.remove(qname_slice) {
+                stats.haplotypes_generated = stats.haplotypes_generated.saturating_sub(prev.len());
+                stats.pairs_processed = stats.pairs_processed.saturating_sub(1);
+            }
+            corrupt_qnames.insert(qname_slice.to_vec());
+            stats.reads_discarded += 2;
+            continue;
+        }
+
+        let read_name = qname_slice.to_vec();
+        seen_qnames.insert(read_name.clone());
+        stats.pairs_processed += 1;
+
+        if let Some(read_haps) = process_single_read(&read, variants, config, &mut stats)? {
+            pending_results.insert(read_name, read_haps);
+        }
+    }
+
+    for (_qn, haps) in pending_results {
+        results.extend(haps);
+    }
+
+    Ok((results, stats))
+}
+
+fn process_single_read(
+    read: &bam::Record,
+    variants: &FxHashMap<Vec<u8>, Vec<VariantSpan>>,
+    config: &RemapConfig,
+    stats: &mut RemapStats,
+) -> Result<Option<Vec<HaplotypeRead>>> {
+    let read_name = read.qname();
+    let read_variants = match variants.get(read_name) {
+        Some(v) if !v.is_empty() => v,
+        _ => return Ok(None),
+    };
+
+    stats.pairs_with_variants += 1;
+    let r_variants: Vec<&VariantSpan> = read_variants.iter().collect();
+
+    let haps = match generate_haplotype_seqs(read, &r_variants, config)? {
+        Some(h) => h,
+        None => return Ok(None),
+    };
+
+    let original_seq = read.seq().as_bytes();
+    let changed: Vec<(usize, (Vec<u8>, Vec<u8>))> = haps
+        .into_iter()
+        .enumerate()
+        .filter(|(_, (seq, _))| seq != &original_seq)
+        .take(config.max_seqs)
+        .collect();
+
+    let total_seqs = changed.len();
+    if total_seqs == 0 {
+        return Ok(None);
+    }
+
+    let r_pos = read.pos() as u32;
+    let mut out = Vec::with_capacity(total_seqs);
+    for (write_idx, (hap_idx, (mut seq_out, mut qual_out))) in changed.into_iter().enumerate() {
+        stats.haplotypes_generated += 1;
+        let seq_num = write_idx + 1;
+        // Single-end WASP name omits /1 or /2 so aligners preserve the full suffix in QNAME
+        let wasp_name = generate_wasp_name(read_name, r_pos, 0, seq_num, total_seqs);
+        if read.is_reverse() {
+            reverse_complement_in_place(&mut seq_out);
+            qual_out.reverse();
+        }
+        out.push(HaplotypeRead {
+            name: wasp_name,
+            sequence: seq_out,
+            quals: qual_out,
+            original_pos: (r_pos, 0),
+            haplotype: (hap_idx + 1) as u8,
+        });
+    }
+
+    Ok(Some(out))
+}
+
+pub fn write_fastq_single<P: AsRef<Path>>(
+    haplotypes: &[HaplotypeRead],
+    out_path: P,
+) -> Result<usize> {
+    use std::io::Write as IoWrite;
+    let mut file = std::io::BufWriter::with_capacity(
+        1024 * 1024,
+        File::create(out_path.as_ref()).context("Failed to create single-end FASTQ")?,
+    );
+    let mut qual_buf: Vec<u8> = Vec::with_capacity(256);
+    for hap in haplotypes {
+        qual_buf.clear();
+        qual_buf.extend(hap.quals.iter().map(|&q| q.saturating_add(33)));
+        file.write_all(b"@")?;
+        file.write_all(&hap.name)?;
+        file.write_all(b"\n")?;
+        file.write_all(&hap.sequence)?;
+        file.write_all(b"\n+\n")?;
+        file.write_all(&qual_buf)?;
+        file.write_all(b"\n")?;
+    }
+    file.flush().context("Failed to flush single-end FASTQ")?;
+    Ok(haplotypes.len())
+}
+
+pub fn process_all_chromosomes_sequential_single(
+    bam_path: &str,
+    variants_by_chrom: &FxHashMap<String, FxHashMap<Vec<u8>, Vec<VariantSpan>>>,
+    config: &RemapConfig,
+) -> Result<(Vec<HaplotypeRead>, RemapStats)> {
+    let mut all_haplotypes: Vec<HaplotypeRead> = Vec::new();
+    let mut combined_stats = RemapStats::default();
+    for (chrom, chrom_variants) in variants_by_chrom.iter() {
+        let (haps, stats) = swap_alleles_for_chrom_single(bam_path, chrom_variants, chrom, config)?;
+        all_haplotypes.extend(haps);
+        combined_stats.pairs_processed += stats.pairs_processed;
+        combined_stats.pairs_with_variants += stats.pairs_with_variants;
+        combined_stats.haplotypes_generated += stats.haplotypes_generated;
+        combined_stats.reads_discarded += stats.reads_discarded;
+    }
+    Ok((all_haplotypes, combined_stats))
+}
+
+pub fn process_and_write_parallel_single<P: AsRef<std::path::Path>>(
+    bam_path: &str,
+    variants_by_chrom: &FxHashMap<String, FxHashMap<Vec<u8>, Vec<VariantSpan>>>,
+    config: &RemapConfig,
+    out_path: P,
+    num_threads: usize,
+) -> Result<RemapStats> {
+    use crossbeam_channel::{bounded, Sender};
+    use rayon::prelude::*;
+    use std::io::Write as IoWrite;
+    use std::thread;
+
+    if num_threads > 0 {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(num_threads)
+            .build_global()
+            .ok();
+    }
+
+    let chromosomes: Vec<&String> = variants_by_chrom.keys().collect();
+    if chromosomes.is_empty() {
+        std::fs::File::create(out_path.as_ref())?;
+        return Ok(RemapStats::default());
+    }
+
+    let (tx, rx): (Sender<HaplotypeRead>, _) = bounded(1000);
+    let out_path_buf = out_path.as_ref().to_path_buf();
+
+    let writer_handle = thread::spawn(move || -> Result<usize> {
+        let mut out_file = std::io::BufWriter::with_capacity(
+            1024 * 1024,
+            std::fs::File::create(&out_path_buf).context("Failed to create single-end FASTQ")?,
+        );
+        let mut count = 0usize;
+        let mut qual_buf: Vec<u8> = Vec::with_capacity(256);
+        for hap in rx {
+            qual_buf.clear();
+            qual_buf.extend(hap.quals.iter().map(|&q| q.saturating_add(33)));
+            out_file.write_all(b"@")?;
+            out_file.write_all(&hap.name)?;
+            out_file.write_all(b"\n")?;
+            out_file.write_all(&hap.sequence)?;
+            out_file.write_all(b"\n+\n")?;
+            out_file.write_all(&qual_buf)?;
+            out_file.write_all(b"\n")?;
+            count += 1;
+        }
+        out_file.flush()?;
+        Ok(count)
+    });
+
+    let results: Vec<Result<RemapStats>> = chromosomes
+        .par_iter()
+        .map(|chrom| {
+            let chrom_variants = variants_by_chrom.get(*chrom).unwrap();
+            let tx = tx.clone();
+            let (haps, stats) =
+                swap_alleles_for_chrom_single(bam_path, chrom_variants, chrom, config)?;
+            for hap in haps {
+                if tx.send(hap).is_err() {
+                    return Err(anyhow::anyhow!("Single-end writer thread failed"));
+                }
+            }
+            Ok(stats)
+        })
+        .collect();
+
+    drop(tx);
+    let _written = writer_handle
+        .join()
+        .map_err(|_| anyhow::anyhow!("Single-end writer thread panicked"))??;
+
+    let mut combined = RemapStats::default();
+    for res in results {
+        let st = res?;
+        combined.pairs_processed += st.pairs_processed;
+        combined.pairs_with_variants += st.pairs_with_variants;
+        combined.haplotypes_generated += st.haplotypes_generated;
+        combined.reads_discarded += st.reads_discarded;
+    }
+    Ok(combined)
 }
 
 // ============================================================================
@@ -1969,6 +2362,122 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::NamedTempFile;
+
+    #[test]
+    fn test_insert_quality_configuration_reaches_owned_and_borrowed_haplotypes() {
+        // A one-base read has no flanking sequence, so only the inserted bases
+        // use the configured fallback. The original base retains its quality.
+        let read = create_test_record(100, "1M");
+        let variant = VariantSpan {
+            chrom: "chr1".into(),
+            start: 100,
+            stop: 101,
+            vcf_start: 100,
+            vcf_stop: 101,
+            mate: 1,
+            hap1: "A".into(),
+            hap2: "ATT".into(),
+        };
+        let view = [VariantSpanView {
+            vcf_start: 100,
+            vcf_stop: 101,
+            hap1: "A",
+            hap2: "ATT",
+        }];
+        for quality in [7, 30, 45] {
+            let config = RemapConfig {
+                insert_qual: quality,
+                ..RemapConfig::default()
+            };
+            let owned = generate_haplotype_seqs(&read, &[&variant], &config)
+                .unwrap()
+                .unwrap();
+            let borrowed = generate_haplotype_seqs_view(&read, &view, &config)
+                .unwrap()
+                .unwrap();
+            assert_eq!(owned, borrowed);
+            assert_eq!(owned[1].0, b"ATT");
+            assert_eq!(owned[1].1, vec![30, quality, quality]);
+        }
+    }
+
+    #[test]
+    fn test_remap_names_count_only_changed_pairs() {
+        for (hap1, expected_pairs) in [("A", 1), ("G", 2)] {
+            let read1 = create_test_record(100, "50M");
+            let read2 = create_test_record(200, "50M");
+            let mut variants = FxHashMap::default();
+            variants.insert(
+                b"test_read".to_vec(),
+                vec![VariantSpan {
+                    chrom: "chr1".into(),
+                    start: 100,
+                    stop: 150,
+                    vcf_start: 110,
+                    vcf_stop: 111,
+                    mate: 1,
+                    hap1: hap1.into(),
+                    hap2: "C".into(),
+                }],
+            );
+            let output = process_read_pair(
+                &read1,
+                &read2,
+                &variants,
+                &RemapConfig::default(),
+                &mut RemapStats::default(),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(output.len(), expected_pairs * 2);
+            for (index, pair) in output.as_chunks::<2>().0.iter().enumerate() {
+                let base = format!("test_read_WASP_100_200_{}_{}", index + 1, expected_pairs);
+                assert_eq!(pair[0].name, format!("{base}/1").as_bytes());
+                assert_eq!(pair[1].name, format!("{base}/2").as_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn test_numeric_and_translated_genotypes_resolve_identically() {
+        for (genotype, expected) in [
+            ("0|1", Some(("A", "G"))),
+            ("1|0", Some(("G", "A"))),
+            ("A|G", Some(("A", "G"))),
+            ("0/1", None),
+            (".|1", None),
+            ("2|0", None),
+        ] {
+            assert_eq!(genotype_to_alleles_view(genotype, "A", "G"), expected);
+        }
+        assert_eq!(
+            genotype_to_alleles_view("1|2", "A", "C,G"),
+            Some(("C", "G"))
+        );
+        assert_eq!(
+            genotype_to_alleles_view("0|1", "A", "ATT"),
+            Some(("A", "ATT"))
+        );
+    }
+
+    #[test]
+    fn test_both_intersection_parsers_translate_numeric_genotypes() {
+        let mut input = NamedTempFile::new().unwrap();
+        writeln!(
+            input,
+            "chr1\t100\t150\tread/1\t60\t+\tchr1\t110\t111\tA\tG\t1|0"
+        )
+        .unwrap();
+        input.flush().unwrap();
+        let parsed = parse_intersect_bed(input.path()).unwrap();
+        let grouped = parse_intersect_bed_by_chrom(input.path()).unwrap();
+        for spans in [
+            parsed.get(b"read".as_slice()).unwrap(),
+            grouped["chr1"].get(b"read".as_slice()).unwrap(),
+        ] {
+            assert_eq!((spans[0].hap1.as_str(), spans[0].hap2.as_str()), ("G", "A"));
+        }
+    }
 
     #[test]
     fn test_parse_intersect_bed() {

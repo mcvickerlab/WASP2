@@ -23,7 +23,13 @@ from wasp2.cli import (
 )
 
 # Rust acceleration (required; no fallback)
-from wasp2_rust import remap_all_chromosomes, remap_chromosome, remap_chromosome_multi
+from wasp2_rust import (
+    remap_all_chromosomes,
+    remap_all_chromosomes_single,
+    remap_chromosome,
+    remap_chromosome_multi,
+    remap_chromosome_multi_single,
+)
 
 
 def _write_remap_bam_rust_optimized(
@@ -33,6 +39,7 @@ def _write_remap_bam_rust_optimized(
     r2_out: str,
     max_seqs: int = 64,
     parallel: bool = True,
+    insert_qual: int = 30,
 ) -> None:
     """
     Optimized Rust remapping - parses intersect file ONCE, processes chromosomes in parallel.
@@ -42,26 +49,17 @@ def _write_remap_bam_rust_optimized(
     - Uses rayon for parallel chromosome processing (4-8x speedup with 8 cores)
     - Total expected speedup: ~100x for large RNA-seq datasets
     """
-    import inspect
-
     mode = "parallel" if parallel else "sequential"
     rust_status(f"Using optimized Rust remapper (parse-once, {mode})")
-
-    # Check if the Rust function accepts 'parallel' parameter (backward compatibility)
-    sig = inspect.signature(remap_all_chromosomes)
-    has_parallel_param = "parallel" in sig.parameters
-
-    if has_parallel_param:
-        # New version with parallel parameter
-        pairs, haps = remap_all_chromosomes(
-            bam_file, intersect_file, r1_out, r2_out, max_seqs=max_seqs, parallel=parallel
-        )
-    else:
-        # Old version without parallel parameter (always runs in parallel)
-        detail("Using Rust version without 'parallel' parameter (parallel by default)")
-        pairs, haps = remap_all_chromosomes(
-            bam_file, intersect_file, r1_out, r2_out, max_seqs=max_seqs
-        )
+    pairs, haps = remap_all_chromosomes(
+        bam_file,
+        intersect_file,
+        r1_out,
+        r2_out,
+        max_seqs=max_seqs,
+        parallel=parallel,
+        insert_qual=insert_qual,
+    )
 
     success(f"Rust remapper (optimized): {pairs:,} pairs → {haps:,} haplotypes")
     print_file_path("R1 output", r1_out)
@@ -204,37 +202,122 @@ def _write_remap_bam_rust_multi(
         print_file_path("R2 output", r2_out)
 
 
+def _write_remap_bam_rust_single(
+    bam_file: str,
+    intersect_file: str,
+    fq_out: str,
+    max_seqs: int = 64,
+    parallel: bool = True,
+    insert_qual: int = 30,
+) -> None:
+    mode = "parallel" if parallel else "sequential"
+    rust_status(f"Using optimized single-end Rust remapper (parse-once, {mode})")
+    reads, haps = remap_all_chromosomes_single(
+        bam_file,
+        intersect_file,
+        fq_out,
+        max_seqs=max_seqs,
+        parallel=parallel,
+        insert_qual=insert_qual,
+    )
+    success(f"Rust single-end remapper: {reads:,} reads → {haps:,} haplotypes")
+    print_file_path("FASTQ output", fq_out)
+
+
+def _write_remap_bam_rust_multi_single(
+    bam_file: str,
+    intersect_file: str,
+    fq_out: str,
+    num_samples: int,
+    max_seqs: int = 64,
+) -> None:
+    intersect_chroms = set()
+    with open(intersect_file) as f:
+        for line in f:
+            if line.strip():
+                intersect_chroms.add(line.split("\t")[0])
+
+    with pysam.AlignmentFile(bam_file, "rb") as bam:
+        chromosomes = [c for c in bam.header.references if c in intersect_chroms]
+
+    status(
+        f"Processing {len(chromosomes)} single-end chromosomes with variants ({num_samples} samples)"
+    )
+    with tempfile.TemporaryDirectory() as tmpdir:
+        total_reads = 0
+        total_haps = 0
+        for chrom in chromosomes:
+            chrom_fq = f"{tmpdir}/{chrom}.fq"
+            reads, haps = remap_chromosome_multi_single(
+                bam_file,
+                intersect_file,
+                chrom,
+                chrom_fq,
+                num_samples=num_samples,
+                max_seqs=max_seqs,
+            )
+            total_reads += reads
+            total_haps += haps
+        fq_files = sorted(Path(tmpdir).glob("*.fq"))
+        with open(fq_out, "wb") as outfile:
+            for fq_path in fq_files:
+                with open(fq_path, "rb") as infile:
+                    shutil.copyfileobj(infile, outfile)
+        success(
+            f"Rust multi-sample single-end remapper: {total_reads:,} reads → {total_haps:,} haplotypes"
+        )
+        print_file_path("FASTQ output", fq_out)
+
+
 def write_remap_bam(
     bam_file: str,
     intersect_file: str,
     r1_out: str,
-    r2_out: str,
+    r2_out: str | None,
     samples: list[str],
     max_seqs: int = 64,
     include_indels: bool = False,
     insert_qual: int = 30,
+    is_paired: bool = True,
 ) -> None:
     """Rust-accelerated remapping - parses intersect file once, processes chromosomes in parallel.
 
     Uses Rust acceleration (required; no fallback).
-
-    Args:
-        bam_file: Input BAM file
-        intersect_file: Intersect BED file
-        r1_out: Output FASTQ for read 1
-        r2_out: Output FASTQ for read 2
-        samples: List of sample IDs
-        max_seqs: Maximum haplotype sequences per read pair
-        include_indels: Include indels in remapping (not yet supported in Rust)
-        insert_qual: Quality score for inserted bases (not yet supported in Rust)
     """
     num_samples = len(samples)
 
+    if not is_paired:
+        if num_samples == 1:
+            _write_remap_bam_rust_single(
+                bam_file,
+                intersect_file,
+                r1_out,
+                max_seqs=max_seqs,
+                parallel=True,
+                insert_qual=insert_qual,
+            )
+        else:
+            if include_indels:
+                raise ValueError("Multi-sample remapping supports SNPs only; omit --indels")
+            _write_remap_bam_rust_multi_single(
+                bam_file, intersect_file, r1_out, num_samples=num_samples, max_seqs=max_seqs
+            )
+        return
+
+    assert r2_out is not None, "r2_out must be provided when is_paired is True"
     if num_samples == 1:
         # Single sample: use optimized all-chromosome Rust
         _write_remap_bam_rust_optimized(
-            bam_file, intersect_file, r1_out, r2_out, max_seqs, parallel=True
+            bam_file,
+            intersect_file,
+            r1_out,
+            r2_out,
+            max_seqs,
+            parallel=True,
+            insert_qual=insert_qual,
         )
     else:
+        if include_indels:
+            raise ValueError("Multi-sample remapping supports SNPs only; omit --indels")
         # Multi-sample: use per-chromosome Rust
         _write_remap_bam_rust_multi(bam_file, intersect_file, r1_out, r2_out, num_samples, max_seqs)

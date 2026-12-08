@@ -13,8 +13,7 @@
 //! 3. Stream BAM again, split to remap/keep based on name membership
 
 use anyhow::{Context, Result};
-use coitrees::{COITreeSortedQuerent, SortedQuerent};
-use rust_htslib::bam::ext::BamRecordExtensions;
+use coitrees::{COITreeSortedQuerent, IntervalTree, SortedQuerent};
 use rust_htslib::{bam, bam::Read as BamRead};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::time::Instant;
@@ -124,7 +123,7 @@ fn phase2_collect_remap_names(
         result?;
         processed += 1;
 
-        if read.flags() & 0x4 != 0 {
+        if read.is_unmapped() || read.is_secondary() || read.is_supplementary() {
             continue;
         }
 
@@ -141,15 +140,33 @@ fn phase2_collect_remap_names(
             None => continue,
         };
 
-        // Read coordinates (0-based, half-open)
-        let read_start = read.pos();
-        let read_end = read.reference_end();
+        // Query contiguous non-RefSkip (non-'N') exon blocks so spliced RNA introns do not
+        // pull unaffected pairs out of keep.bam. Block 0 uses SortedQuerent (monotonic with
+        // coordinate-sorted read.pos()); downstream spliced blocks query COITree directly so
+        // SortedQuerent's cursor never jumps ahead of subsequent reads.
+        let blocks = crate::cigar_utils::exon_ref_blocks(&read);
+        if blocks.is_empty() {
+            continue;
+        }
 
-        // Check for overlap with any variant
         let mut has_overlap = false;
-        querent.query(read_start as i32, read_end as i32 - 1, |_| {
+        let (b0_start, b0_end) = blocks[0];
+        querent.query(b0_start, b0_end, |_| {
             has_overlap = true;
         });
+
+        if !has_overlap && blocks.len() > 1 {
+            if let Some(tree) = store.trees.get(chrom) {
+                for &(bk_start, bk_end) in &blocks[1..] {
+                    tree.query(bk_start, bk_end, |_| {
+                        has_overlap = true;
+                    });
+                    if has_overlap {
+                        break;
+                    }
+                }
+            }
+        }
 
         if has_overlap {
             // Store read name (as bytes, no String allocation)
@@ -216,6 +233,12 @@ fn phase3_split_bam(
     let mut record = bam::Record::new();
     while let Some(result) = bam.read(&mut record) {
         result?;
+
+        if !config.is_paired
+            && (record.is_unmapped() || record.is_secondary() || record.is_supplementary())
+        {
+            continue;
+        }
 
         // For paired-end: if THIS read's name is in the set, BOTH mates go to remap
         // This ensures pairs stay together

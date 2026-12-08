@@ -16,13 +16,10 @@ Skip with: pytest -m "not sanity"
 from __future__ import annotations
 
 import gzip
+from contextlib import nullcontext
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 import pytest
-
-if TYPE_CHECKING:
-    pass
 
 # Mark all tests in this module as sanity tests
 pytestmark = pytest.mark.sanity
@@ -65,23 +62,27 @@ class TestAlleleCounts:
                 parts = line.strip().split("\t")
                 row = dict(zip(header, parts))
                 key = (row["chrom"], int(row["pos"]))
+                assert key not in expected, f"Duplicate expected site: {key}"
                 expected[key] = (
                     int(row["ref_count"]),
                     int(row["alt_count"]),
                     int(row["other_count"]),
                 )
 
-        # Compare counts
+        assert len(counts) == len(regions), "Counter returned an incomplete site list"
+        region_keys = [(chrom, pos) for chrom, pos, _ref, _alt in regions]
+        assert len(set(region_keys)) == len(region_keys), "Duplicate input sites"
+        assert set(region_keys) == set(expected), "Count site identities differ from the baseline"
+
         mismatches = []
-        for (chrom, pos, _ref, _alt), (ref_count, alt_count, other_count) in zip(regions, counts):
-            key = (chrom, pos)
-            if key in expected:
-                exp = expected[key]
-                if (ref_count, alt_count, other_count) != exp:
-                    mismatches.append(
-                        f"{chrom}:{pos} - got ({ref_count},{alt_count},{other_count}), "
-                        f"expected {exp}"
-                    )
+        for (chrom, pos), (ref_count, alt_count, other_count) in zip(
+            region_keys, counts, strict=True
+        ):
+            exp = expected[(chrom, pos)]
+            if (ref_count, alt_count, other_count) != exp:
+                mismatches.append(
+                    f"{chrom}:{pos} - got ({ref_count},{alt_count},{other_count}), expected {exp}"
+                )
 
         assert not mismatches, (
             "Count mismatches found:\n"
@@ -287,23 +288,26 @@ class TestAnalysis:
             for line in f:
                 parts = line.strip().split("\t")
                 row = dict(zip(header, parts))
+                assert row["region"] not in expected_regions, "Duplicate expected region"
                 expected_regions[row["region"]] = {
                     "ref_count": int(row["ref_count"]),
                     "alt_count": int(row["alt_count"]),
                     "pval": float(row["pval"]),
                 }
 
-        # Compare (counts should match exactly, p-values with tolerance)
+        result_regions = [result["region"] for result in results]
+        assert len(result_regions) == len(set(result_regions)), "Duplicate result regions"
+        assert set(result_regions) == set(expected_regions), "Analysis region identities differ"
+
+        # Counts must match exactly; p-values retain the established tolerance.
         for result in results:
             region = result["region"]
-            if region in expected_regions:
-                exp = expected_regions[region]
-                assert result["ref_count"] == exp["ref_count"], f"{region}: ref_count mismatch"
-                assert result["alt_count"] == exp["alt_count"], f"{region}: alt_count mismatch"
-                # P-values may have small floating-point differences
-                assert abs(result["pval"] - exp["pval"]) < 1e-6, (
-                    f"{region}: pval mismatch (got {result['pval']}, expected {exp['pval']})"
-                )
+            exp = expected_regions[region]
+            assert result["ref_count"] == exp["ref_count"], f"{region}: ref_count mismatch"
+            assert result["alt_count"] == exp["alt_count"], f"{region}: alt_count mismatch"
+            assert abs(result["pval"] - exp["pval"]) < 1e-6, (
+                f"{region}: pval mismatch (got {result['pval']}, expected {exp['pval']})"
+            )
 
 
 class TestPipelineIntegration:
@@ -370,3 +374,63 @@ class TestPipelineIntegration:
         )
 
         assert len(results) > 0, "Analysis should produce results"
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "complete-counts",
+        "truncated-counts",
+        "different-sites",
+        "complete-analysis",
+        "missing-region",
+        "duplicate-region",
+        "extra-region",
+    ],
+)
+def test_sanity_comparisons_require_complete_outputs(tmp_path, monkeypatch, case):
+    """A successful tool call must not conceal missing or unexpected results."""
+    from types import SimpleNamespace
+
+    import wasp2_rust
+
+    vcf = tmp_path / "variants.vcf"
+    vcf.write_text(
+        "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=1000>\n"
+        '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tsample\n"
+        "chr1\t10\t.\tA\tG\t.\tPASS\t.\tGT\t0/1\n"
+    )
+    expected_counts = tmp_path / "counts.tsv"
+    expected_counts.write_text(
+        "chrom\tpos\tref_count\talt_count\tother_count\n"
+        f"chr1\t{11 if case == 'different-sites' else 10}\t3\t2\t0\n"
+    )
+    expected_analysis = tmp_path / "analysis.tsv"
+    expected_analysis.write_text("region\tref_count\talt_count\tpval\nchr1_10\t3\t2\t0.5\n")
+    data = {
+        "bam": tmp_path / "unused.bam",
+        "vcf": vcf,
+        "expected_counts": expected_counts,
+        "expected_analysis": expected_analysis,
+    }
+    expectation = nullcontext() if case.startswith("complete-") else pytest.raises(AssertionError)
+    if case in {"complete-counts", "truncated-counts", "different-sites"}:
+        counts = [] if case == "truncated-counts" else [(3, 2, 0)]
+        monkeypatch.setattr(
+            wasp2_rust,
+            "BamCounter",
+            lambda _path: SimpleNamespace(count_alleles=lambda *_args, **_kwargs: counts),
+        )
+        with expectation:
+            TestAlleleCounts().test_counts_exact_match(data, tmp_path)
+    else:
+        row = {"region": "chr1_10", "ref_count": 3, "alt_count": 2, "pval": 0.5}
+        results = [] if case == "missing-region" else [row]
+        if case in {"duplicate-region", "extra-region"}:
+            results.append(row.copy())
+        if case == "extra-region":
+            results[1]["region"] = "chr1_11"
+        monkeypatch.setattr(wasp2_rust, "analyze_imbalance", lambda *_args, **_kwargs: results)
+        with expectation:
+            TestAnalysis().test_analysis_reproducible(data, tmp_path)

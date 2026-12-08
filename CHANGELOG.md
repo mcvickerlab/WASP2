@@ -5,6 +5,46 @@ All notable changes to WASP2 will be documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- Verify the complete tested package bundle and signed source provenance before
+  upload; require release approval before publishing provenance attestations.
+- Validate historical maintenance capabilities explicitly, check fresh public
+  installations monthly, and support opt-in deduplicated maintenance failure reports.
+- Exercise native bulk inference against archived Python in explicit performance
+  benchmarks; reject benchmark runs without measurements and extend independent
+  likelihood, phase-orientation, pseudocount and thread-count regressions.
+- Stabilize single-cell historical numerical precision across NumPy/SciPy versions
+  using the existing Rust special-function compatibility kernel.
+- Correct documentation and Galaxy backend controls, and reject incomplete
+  sanity-comparison outputs before comparing values.
+- Require exact-commit validation and explicit release enablement before publishing;
+  add development/stable maintenance checks and native dependency monitoring.
+- Restore primary/proper-mate remap filtering, multi-sample site selection and
+  genotype columns, paired haplotype correspondence and reverse-read qualities.
+- Restore comma/file/repeated sample and group selection; return native
+  single-cell QC statistics and reject malformed barcode or empty count inputs.
+- Reproduce original valid-range bulk and single-cell numerical precision while
+  retaining wide storage and arithmetic safety; preserve fit/test numerical policy.
+- Forward insertion qualities and align CyVCF2 export options with the common adapter.
+- Build standalone HTS tools from verified patched sources and enforce security
+  baselines for independently inventoried embedded native libraries.
+- Prevent optional Parquet validation from hanging during Python 3.13 shutdown
+  by using Arrow's native local filesystem for the read-back check.
+- Reserve macOS extension header space for Conda library-path relocation.
+- Refresh maintained CI actions and remove unused Python build helpers from runtime images.
+- Refresh Rust HTSlib wrapper/binding patch releases and collect independent runtime
+  scans and SIF checks when a build-image security gate fails.
+- Resolve numeric mapping genotypes to allele sequences and label swapped FASTQs
+  with the number of pairs actually written, preserving valid remapped reads.
+- Preserve PGEN sample order and phase during BED export and accept the common
+  variant-selection options used by counting and mapping.
+- Correct supported Polars/SciPy dependency floors, position join types, Conda
+  environments, Pixi tasks and the current Pixi manifest format.
+- Fail installation smoke tests on missing inputs and incorrect counts, swapped
+  sequences, remap decisions or single-cell matrices; reuse them for release artifacts.
+- Require complete documentation imports and meaningful SBOM inventories; stage
+  tested images by digest and reconcile immutable PyPI artifacts before publication.
+- Provide optional Zarr/Parquet export dependencies and repair executable tutorial
+  examples, sample identifiers and Singularity validation.
 - Restore archived single-cell phasing fallback for mixed phased/unphased
   genotypes and require the native counter for normal single-cell counting.
 - Reject overflowing bulk count, threshold, pseudocount and regional-total
@@ -21,7 +61,7 @@ All notable changes to WASP2 will be documented in this file.
   and update release SIF setup.
 - Compare validation count columns exactly before floating-point conversion,
   including UInt64 values above 2**53. Distinguish archived narrow CSV input
-  from explicitly widened reference counts; retain strict legacy discrepancies.
+  from explicitly widened reference counts; require original valid-range compatibility.
 - Document Rust counting/bulk inference and Python/SciPy single-cell inference,
   and correct the single-cell AnnData axes. Precision regressions cover balanced
   likelihoods, overflow and conditional unphased symmetry.

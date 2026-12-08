@@ -60,3 +60,42 @@ def test_bulk_counting_rejects_multiple_alleles_at_one_position(monkeypatch):
 
     with pytest.raises(ValueError, match="biallelic positions only"):
         count_alleles.make_count_df("sample.bam", variants)
+
+
+@pytest.mark.parametrize("form", ["comma", "file", "repeated"])
+def test_bulk_cli_normalizes_sample_selection(tmp_path, monkeypatch, form):
+    from typer.testing import CliRunner
+
+    from counting import __main__ as cli
+
+    sample_file = tmp_path / "samples.txt"
+    sample_file.write_text(" sample1 \n\nsample2\n")
+    options = {
+        "comma": ["--sample", "sample1,sample2"],
+        "file": ["--samples", str(sample_file)],
+        "repeated": ["-s", "sample1", "-s", "sample2", "-s", "sample1"],
+    }[form]
+    captured = {}
+    monkeypatch.setattr(cli, "run_count_variants", lambda **kwargs: captured.update(kwargs))
+    result = CliRunner().invoke(cli.app, ["count-variants", "input.bam", "input.vcf", *options])
+    assert result.exit_code == 0, result.exception
+    assert captured["samples"] == ["sample1", "sample2"]
+
+
+def test_sample_selection_programmatic_and_empty_inputs(tmp_path):
+    from counting.run_counting import WaspCountFiles
+    from wasp2.samples import normalize_names
+
+    selected = WaspCountFiles("input.bam", "input.vcf", samples=["sample1,sample2", "sample1"])
+    assert selected.samples == ["sample1", "sample2"]
+    assert normalize_names(None) is None
+    for empty in [[], "", " , "]:
+        with pytest.raises(ValueError, match="No sample names"):
+            normalize_names(empty)
+
+
+def test_bulk_rejects_multiallelic_opt_in_before_input_io():
+    from counting.run_counting import run_count_variants
+
+    with pytest.raises(ValueError, match="--include-multiallelic is not supported"):
+        run_count_variants("missing.bam", "missing.vcf", biallelic_only=False)

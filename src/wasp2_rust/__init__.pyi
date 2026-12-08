@@ -5,8 +5,13 @@ for allele-specific analysis in WASP2.
 """
 
 __version__: str
+__htslib_version__: str
 
 from typing import TypedDict
+
+def compat_betaln(left: list[float], right: list[float]) -> list[float]:
+    """Internal batched SciPy 1.13 positive-domain log-beta primitive."""
+    ...
 
 class UnifiedStats(TypedDict):
     """Statistics from unified pipeline execution."""
@@ -66,6 +71,26 @@ class DispersionFit(_DispersionFitDiagnostics):
     linear_depth_center: float | None
     linear_depth_scale: float | None
     n_observations: int
+    numeric_policy: str
+
+class BamCounterSC:
+    """Native per-cell counts and chromosome-level QC diagnostics."""
+
+    def __init__(self, bam_path: str) -> None: ...
+    def count_bc_alleles(
+        self,
+        regions: list[tuple[int, str, int, str, str]],
+        bc_dict: dict[str, int],
+        min_qual: int = 0,
+        threads: int = 1,
+    ) -> list[tuple[int, int, int, int, int]]: ...
+    def count_bc_alleles_with_stats(
+        self,
+        regions: list[tuple[int, str, int, str, str]],
+        bc_dict: dict[str, int],
+        min_qual: int = 0,
+        threads: int = 1,
+    ) -> tuple[list[tuple[int, int, int, int, int]], dict[str, dict[str, int]]]: ...
 
 class ImbalanceRun(TypedDict):
     """One independent analysis run with fitted or fixed nuisance parameters."""
@@ -83,6 +108,7 @@ class ImbalanceRun(TypedDict):
     nuisance_source: str
     exact_snv: bool
     pvalue_method: str
+    numeric_policy: str
 
 class VariantSpan(TypedDict):
     """Variant span information from intersection parsing."""
@@ -282,6 +308,7 @@ def remap_chromosome(
     out_r1: str,
     out_r2: str,
     max_seqs: int = 64,
+    insert_qual: int = 30,
 ) -> tuple[int, int]:
     """Remap reads for a single chromosome.
 
@@ -350,6 +377,7 @@ def remap_all_chromosomes(
     max_seqs: int = 64,
     parallel: bool = True,
     num_threads: int = 0,
+    insert_qual: int = 30,
 ) -> tuple[int, int]:
     """Remap all chromosomes in parallel.
 
@@ -604,6 +632,7 @@ def analyze_imbalance(
     method: str = "single",
     phased: bool = False,
     region_col: str | None = None,
+    numeric_policy: str = "original-csv",
 ) -> list[ImbalanceResult]:
     """Analyze allelic imbalance using beta-binomial model.
 
@@ -638,6 +667,7 @@ def analyze_imbalance_run(
     linear_depth_center: float | None = None,
     linear_depth_scale: float | None = None,
     exact_snv: bool | None = None,
+    numeric_policy: str = "original-csv",
 ) -> ImbalanceRun:
     """Analyze with optional fixed dispersion and archived chi-square LRT p-values.
 
@@ -652,6 +682,7 @@ def fit_imbalance_dispersion(
     method: str = "single",
     phased: bool = False,
     region_col: str | None = None,
+    numeric_policy: str = "original-csv",
 ) -> DispersionFit:
     """Fit reusable nuisance parameters from independent SNV observations."""
     ...

@@ -14,12 +14,11 @@
 //! - Total: ~1.3GB
 
 use anyhow::{Context, Result};
-use coitrees::{COITreeSortedQuerent, GenericInterval, SortedQuerent};
+use coitrees::{COITreeSortedQuerent, GenericInterval, IntervalTree, SortedQuerent};
 use crossbeam_channel::{bounded, Receiver, Sender};
 use flate2::Compression;
 use gzp::{deflate::Gzip, ZBuilder};
 use itoa::Buffer as ItoaBuffer;
-use rust_htslib::bam::ext::BamRecordExtensions;
 use rust_htslib::{bam, bam::Read as BamRead};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -39,8 +38,8 @@ fn interval_index(interval: &impl GenericInterval<u32>) -> u32 {
 use crate::bam_intersect::{build_variant_store, VariantStore};
 use crate::bam_remapper::{
     apply_trim_combination, calculate_indel_delta, classify_variant_location,
-    generate_haplotype_seqs_view_with_buffers, generate_trim_combinations, IndelConfig,
-    RemapConfig, VariantLocation, VariantSpanView,
+    generate_haplotype_seqs_view_with_buffers, generate_trim_combinations,
+    genotype_to_alleles_view, IndelConfig, RemapConfig, VariantLocation, VariantSpanView,
 };
 use crate::seq_decode::{copy_qual_into, decode_seq_into};
 
@@ -311,11 +310,16 @@ fn expected_start_upstream_only(
 fn build_querents_by_tid<'a>(
     header: &bam::HeaderView,
     trees: &'a FxHashMap<String, coitrees::COITree<u32, u32>>,
-) -> Vec<Option<COITreeSortedQuerent<'a, u32, u32>>> {
+) -> Vec<
+    Option<(
+        &'a coitrees::COITree<u32, u32>,
+        COITreeSortedQuerent<'a, u32, u32>,
+    )>,
+> {
     (0..header.target_count())
         .map(|tid| {
             let name = std::str::from_utf8(header.tid2name(tid)).unwrap_or("unknown");
-            trees.get(name).map(SortedQuerent::new)
+            trees.get(name).map(|t| (t, SortedQuerent::new(t)))
         })
         .collect()
 }
@@ -374,7 +378,10 @@ struct BufferedMate {
 /// - Found: All overlapping variants (baseline traversal order)
 fn check_overlaps(
     read: &bam::Record,
-    querents_by_tid: &mut [Option<COITreeSortedQuerent<'_, u32, u32>>],
+    querents_by_tid: &mut [Option<(
+        &coitrees::COITree<u32, u32>,
+        COITreeSortedQuerent<'_, u32, u32>,
+    )>],
     store: &VariantStore,
 ) -> CheckOverlapResult {
     let tid = read.tid();
@@ -382,23 +389,38 @@ fn check_overlaps(
         return CheckOverlapResult::NoOverlaps;
     }
 
-    let querent = match querents_by_tid
+    let (tree, querent) = match querents_by_tid
         .get_mut(tid as usize)
         .and_then(|q| q.as_mut())
     {
-        Some(q) => q,
+        Some(pair) => pair,
         None => return CheckOverlapResult::NoOverlaps,
     };
 
-    let read_start = read.pos() as i32;
-    let read_end = read.reference_end() as i32 - 1;
+    let blocks = crate::cigar_utils::exon_ref_blocks(read);
+    if blocks.is_empty() {
+        return CheckOverlapResult::NoOverlaps;
+    }
 
     let mut overlapping: Overlaps = SmallVec::new();
-    querent.query(read_start, read_end, |node| {
+    let (b0_start, b0_end) = blocks[0];
+    querent.query(b0_start, b0_end, |node| {
         let variant_idx = interval_index(node);
         let variant = &store.variants[variant_idx as usize];
         overlapping.push((variant_idx, variant.start, variant.stop));
     });
+
+    if blocks.len() > 1 {
+        for &(bk_start, bk_end) in &blocks[1..] {
+            tree.query(bk_start, bk_end, |node| {
+                let variant_idx = interval_index(node);
+                if !overlapping.iter().any(|&(idx, _, _)| idx == variant_idx) {
+                    let variant = &store.variants[variant_idx as usize];
+                    overlapping.push((variant_idx, variant.start, variant.stop));
+                }
+            });
+        }
+    }
 
     if overlapping.is_empty() {
         return CheckOverlapResult::NoOverlaps;
@@ -447,23 +469,6 @@ fn increment_overlap_stats(stats: &mut UnifiedStats, mask: u8) {
         3 => stats.pairs_with_snvs_and_indels += 1,
         _ => {}
     }
-}
-
-/// Convert phased genotype to haplotype alleles (borrowed).
-///
-/// Supports both 0/1 indexing (ref/alt) and direct allele strings.
-fn genotype_to_alleles_view<'a>(
-    genotype: &'a str,
-    ref_allele: &'a str,
-    alt_allele: &'a str,
-) -> Option<(&'a str, &'a str)> {
-    let (left, right) = genotype.split_once('|')?;
-    let to_allele = |s: &'a str| match s {
-        "0" => ref_allele,
-        "1" => alt_allele,
-        _ => s,
-    };
-    Some((to_allele(left), to_allele(right)))
 }
 
 /// Generate haplotype sequences for a read with variants
@@ -515,6 +520,7 @@ fn generate_haplotypes_for_read(
     let remap_config = RemapConfig {
         max_seqs,
         is_phased: true,
+        ..RemapConfig::default()
     };
 
     match generate_haplotype_seqs_view_with_buffers(
@@ -1155,6 +1161,8 @@ pub fn unified_make_reads(
     // Pair buffer: read_name -> first-seen mate
     let mut pair_buffer: FxHashMap<Vec<u8>, BufferedMate> = FxHashMap::default();
     pair_buffer.reserve(config.pair_buffer_reserve);
+    let mut corrupt_qnames: rustc_hash::FxHashSet<Vec<u8>> = rustc_hash::FxHashSet::default();
+    let mut completed_qnames: rustc_hash::FxHashSet<Vec<u8>> = rustc_hash::FxHashSet::default();
 
     // Pre-allocate a single record for reading - avoids per-read allocation
     let mut record = bam::Record::new();
@@ -1180,13 +1188,20 @@ pub fn unified_make_reads(
                 if record.is_unmapped() || record.is_secondary() || record.is_supplementary() {
                     continue;
                 }
-                // Also check proper_pair like bam_remapper.rs:374 does
-                if !record.is_proper_pair() {
+                // Enforce proper paired records with exactly one of R1/R2 mate bits set
+                if !record.is_paired()
+                    || !record.is_proper_pair()
+                    || (record.is_first_in_template() == record.is_last_in_template())
+                {
                     continue;
                 }
 
                 // Try to complete a pair without allocating the qname
                 let qname = record.qname();
+                if corrupt_qnames.contains(qname) || completed_qnames.contains(qname) {
+                    corrupt_qnames.insert(qname.to_vec());
+                    continue;
+                }
                 let record_variants = if enable_timing {
                     let t_overlap = Instant::now();
                     let v = match check_overlaps(&record, &mut querents_by_tid, &store) {
@@ -1203,6 +1218,11 @@ pub fn unified_make_reads(
                 };
 
                 if let Some(mate) = pair_buffer.remove(qname) {
+                    if record.is_first_in_template() == mate.record.is_first_in_template() {
+                        corrupt_qnames.insert(qname.to_vec());
+                        continue;
+                    }
+                    completed_qnames.insert(qname.to_vec());
                     // Pair complete - process it
                     stats.pairs_processed += 1;
 
@@ -1492,6 +1512,8 @@ fn process_chromosome(
     // Per-chromosome pair buffer
     let mut pair_buffer: FxHashMap<Vec<u8>, BufferedMate> = FxHashMap::default();
     pair_buffer.reserve(100_000); // Smaller per-chromosome
+    let mut corrupt_qnames: rustc_hash::FxHashSet<Vec<u8>> = rustc_hash::FxHashSet::default();
+    let mut completed_qnames: rustc_hash::FxHashSet<Vec<u8>> = rustc_hash::FxHashSet::default();
 
     // Pre-allocated record for reading
     let mut record = bam::Record::new();
@@ -1507,12 +1529,19 @@ fn process_chromosome(
                 if record.is_unmapped() || record.is_secondary() || record.is_supplementary() {
                     continue;
                 }
-                if !record.is_proper_pair() {
+                if !record.is_paired()
+                    || !record.is_proper_pair()
+                    || (record.is_first_in_template() == record.is_last_in_template())
+                {
                     continue;
                 }
 
                 // Try to complete a pair without allocating the qname
                 let qname = record.qname();
+                if corrupt_qnames.contains(qname) || completed_qnames.contains(qname) {
+                    corrupt_qnames.insert(qname.to_vec());
+                    continue;
+                }
                 let record_variants = if enable_timing {
                     let t_overlap = Instant::now();
                     let v = match check_overlaps(&record, &mut querents_by_tid, store) {
@@ -1529,6 +1558,11 @@ fn process_chromosome(
                 };
 
                 if let Some(mate) = pair_buffer.remove(qname) {
+                    if record.is_first_in_template() == mate.record.is_first_in_template() {
+                        corrupt_qnames.insert(qname.to_vec());
+                        continue;
+                    }
+                    completed_qnames.insert(qname.to_vec());
                     // Pair complete
                     stats.pairs_processed += 1;
 

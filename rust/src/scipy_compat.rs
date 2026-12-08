@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Positive-domain beta-binomial arithmetic from SciPy 1.13.1.
 //!
 //! Sources: scipy/special/special/cephes/{gamma,beta,polevl}.h and
@@ -70,16 +71,17 @@ const MAXGAM: f64 = 171.624376956302725;
 const CEPHES_EULER_GAMMA: f64 = 0.5772156649015329;
 
 /// Reproduce the measured reference compiler's contraction policy. The pinned
-/// manylinux x86_64 SciPy wheel evaluates Cephes operations separately, whereas
-/// the macOS arm64 reference contracts these expressions. This is independent
-/// of the dataset and preserves the original arithmetic on other targets.
+/// manylinux SciPy 1.13.1 wheels (x86_64 and aarch64) evaluate Cephes operations
+/// separately without FMA contraction, whereas the macOS arm64 reference
+/// contracts these expressions. This is independent of the dataset and
+/// preserves the original arithmetic on both target families.
 #[inline]
 fn cephes_mul_add(a: f64, b: f64, c: f64) -> f64 {
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(target_os = "linux")]
     {
         a * b + c
     }
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    #[cfg(not(target_os = "linux"))]
     {
         a.mul_add(b, c)
     }
@@ -227,6 +229,27 @@ fn betaln_positive(mut a: f64, mut b: f64) -> f64 {
     y.abs().ln()
 }
 
+/// Batched positive-domain primitive shared with Python inference. This keeps
+/// special-function arithmetic independent of the installed SciPy release.
+pub(crate) fn betaln_batch(left: &[f64], right: &[f64]) -> Result<Vec<f64>> {
+    if left.len() != right.len() {
+        bail!("betaln operands must have matching lengths");
+    }
+    left.iter()
+        .zip(right)
+        .map(|(&a, &b)| {
+            if !a.is_finite() || !b.is_finite() || a <= 0.0 || b <= 0.0 {
+                bail!("betaln operands must be finite and positive");
+            }
+            let value = betaln_positive(a, b);
+            if !value.is_finite() {
+                bail!("betaln result exceeds the supported finite range");
+            }
+            Ok(value)
+        })
+        .collect()
+}
+
 /// NumPy 1.26.4 contiguous float64 pairwise reduction (128-value blocks).
 /// Source: numpy/core/src/umath/loops_utils.h.src; see NUMPY-LICENSE.txt.
 pub(crate) fn numpy_sum(values: &[f64]) -> f64 {
@@ -272,12 +295,120 @@ pub(crate) fn betabinom_logpmf(k: u32, n: u32, alpha: f64, beta: f64) -> Result<
     Ok(combiln + betaln_positive(k + alpha, n - k + beta) - betaln_positive(alpha, beta))
 }
 
+/// Numeric dispatch used by the archived UInt16 CSV reader in SciPy 1.13.1.
+///
+/// Array counts select float32 for floor/log and the combinatorial beta term.
+/// Scalar observations promote k to signed integer before floor, so only the
+/// log(n+1) term is float32. Shape-dependent terms remain float64 in both cases.
+/// Count storage stays wide; callers select this path only for a whole input
+/// whose adjusted counts and n+1 are representable without UInt16 overflow.
+pub(crate) fn betabinom_logpmf_csv(
+    k: u32,
+    n: u32,
+    alpha: f64,
+    beta: f64,
+    scalar_observation: bool,
+) -> Result<f64> {
+    if !alpha.is_finite() || !beta.is_finite() || alpha <= 0.0 || beta <= 0.0 {
+        bail!("beta-binomial shape parameters must be finite and positive");
+    }
+    if k > n {
+        return Ok(f64::NEG_INFINITY);
+    }
+    let k = f64::from(k);
+    let n = f64::from(n);
+    let log_depth = ((n + 1.0) as f32).ln();
+    let combinatorial_beta = betaln_positive(n - k + 1.0, k + 1.0);
+    let combiln = if scalar_observation {
+        -f64::from(log_depth) - combinatorial_beta
+    } else {
+        f64::from(-log_depth - combinatorial_beta as f32)
+    };
+    Ok(combiln + betaln_positive(k + alpha, n - k + beta) - betaln_positive(alpha, beta))
+}
+
+/// Cancellation-free `ln(Gamma(x + c) / Gamma(x))` for positive real `x` and `c >= 0`,
+/// switching to `ln1p`-minus-`u` Stirling expansion when `x > 1e6` and `c <= 1e-3 * x`
+/// so `M = alpha + beta > 10^7` (`rho -> 0`) never suffers `lgamma(M + n) - lgamma(M)` loss.
+#[inline]
+fn ln_pochhammer_cont(x: f64, c: f64) -> f64 {
+    if c == 0.0 {
+        return 0.0;
+    }
+    if x > 1.0e6 && c <= 1.0e-3 * x {
+        let u = c / x;
+        // ln(1 + u) - u = -u^2 * (1/2 - u/3 + u^2/4 - u^3/5 + u^4/6) for |u| <= 1e-3 (< 1e-21 err):
+        let ln1p_minus_u = -(u * u) * (0.5 - u * ((1.0 / 3.0) - u * (0.25 - u * (0.2 - u / 6.0))));
+        let stir_corr = -c / (12.0 * x * (x + c));
+        return c * x.ln() + (c - 0.5) * u.ln_1p() + x * ln1p_minus_u + stir_corr;
+    }
+    lgamma_positive(x + c) - lgamma_positive(x)
+}
+
+/// Continuous-support Beta-Binomial log-PMF (`k >= 0, n >= k, alpha > 0, beta > 0`) for
+/// opt-in capture-offset Beta-Binomial inference with null-aligned continuous pseudocounts
+/// and cancellation-free Pochhammer evaluation when `alpha + beta > 10^7`.
+pub(crate) fn betabinom_logpmf_cont(k: f64, n: f64, alpha: f64, beta: f64) -> Result<f64> {
+    if !alpha.is_finite() || !beta.is_finite() || alpha <= 0.0 || beta <= 0.0 {
+        bail!("beta-binomial shape parameters must be finite and positive");
+    }
+    if !k.is_finite() || !n.is_finite() || k < 0.0 || k > n {
+        return Ok(f64::NEG_INFINITY);
+    }
+    if n == 0.0 {
+        return Ok(0.0);
+    }
+    let combiln = -(n + 1.0).ln() - betaln_positive(n - k + 1.0, k + 1.0);
+    let m_tot = alpha + beta;
+    if m_tot > 1.0e7 {
+        let ratio_ln = ln_pochhammer_cont(alpha, k) + ln_pochhammer_cont(beta, n - k)
+            - ln_pochhammer_cont(m_tot, n);
+        Ok(combiln + ratio_ln)
+    } else {
+        Ok(combiln + betaln_positive(k + alpha, n - k + beta) - betaln_positive(alpha, beta))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn close(actual: f64, expected: f64) {
         assert!((actual - expected).abs() <= 5e-14 * expected.abs().max(1.0));
+    }
+
+    #[test]
+    fn scipy_1131_original_csv_scalar_and_array_dispatch() {
+        // Independently measured from the untouched UInt16 input path in
+        // NumPy 1.26.4 / SciPy 1.13.1 on both Linux manylinux (no FMA) and
+        // macOS arm64 (FMA), not rounded wide-kernel expectations.
+        let cases = if cfg!(target_os = "linux") {
+            [
+                (0, 10, -5.8465224200188715, -5.8465224833716256),
+                (4, 10, -1.6725316728504964, -1.6725316159166894),
+                (100, 200, -3.8688931555174086, -3.8688917017021787),
+                (1000, 2000, -6.104445073875123, -6.104395820466035),
+                (65530, 65534, -120.11274213265426, -120.11274131227549),
+            ]
+        } else {
+            [
+                (0, 10, -5.8465224200188715, -5.8465224833716256),
+                (4, 10, -1.6725316728504964, -1.6725316159166894),
+                (100, 200, -3.8688931555174086, -3.8688917017021787),
+                (1000, 2000, -6.104445073873304, -6.1043958204642159),
+                (65530, 65534, -120.11274213277068, -120.1127413123919),
+            ]
+        };
+        let shape = 0.5 * (1.0 - 0.03) / 0.03;
+        for (k, n, array, scalar) in cases {
+            for (is_scalar, expected) in [(false, array), (true, scalar)] {
+                let actual = betabinom_logpmf_csv(k, n, shape, shape, is_scalar).unwrap();
+                assert!(
+                    (actual - expected).abs() < 1e-10,
+                    "k={k}, n={n}, scalar={is_scalar}: {actual} != {expected}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -357,7 +488,7 @@ mod tests {
             y
         );
         // Independently measured SciPy 1.13.1 values in both reference builds.
-        let expected = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        let expected = if cfg!(target_os = "linux") {
             (19621650968466.156, 132624.78469324368)
         } else {
             (19621650968466.152, 132624.78469324365)

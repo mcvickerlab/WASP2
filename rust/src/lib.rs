@@ -4,9 +4,20 @@
     non_local_definitions
 )]
 
-use pyo3::exceptions::PyRuntimeError;
+use pyo3::exceptions::{PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyModule;
+
+// Production indel combinatorics and repeat-completion modules
+mod active_dag;
+mod combinatorics_cli;
+mod combinatorics_types;
+mod competitor_filter;
+mod experimental_fastio;
+mod fast_kernels;
+mod patch_matcher;
+mod repeat_completion;
+mod stage8_ablations;
 
 // Modules
 mod analysis;
@@ -120,7 +131,7 @@ fn parse_intersect_bed(py: Python, intersect_bed: &str) -> PyResult<Py<PyAny>> {
 /// print(f"Processed {pairs} pairs, generated {haps} haplotypes")
 /// ```
 #[pyfunction]
-#[pyo3(signature = (bam_path, intersect_bed, chrom, out_r1, out_r2, max_seqs=64))]
+#[pyo3(signature = (bam_path, intersect_bed, chrom, out_r1, out_r2, max_seqs=64, insert_qual=30))]
 fn remap_chromosome(
     bam_path: &str,
     intersect_bed: &str,
@@ -128,10 +139,17 @@ fn remap_chromosome(
     out_r1: &str,
     out_r2: &str,
     max_seqs: usize,
+    insert_qual: u8,
 ) -> PyResult<(usize, usize)> {
+    if insert_qual > 60 {
+        return Err(PyValueError::new_err(
+            "insert_qual must be between 0 and 60",
+        ));
+    }
     let config = bam_remapper::RemapConfig {
         max_seqs,
         is_phased: true,
+        insert_qual,
     };
 
     // Parse intersection file
@@ -167,7 +185,7 @@ fn remap_chromosome(
 /// # Returns
 /// (pairs_processed, haplotypes_generated)
 #[pyfunction]
-#[pyo3(signature = (bam_path, intersect_bed, out_r1, out_r2, max_seqs=64, parallel=true, num_threads=0))]
+#[pyo3(signature = (bam_path, intersect_bed, out_r1, out_r2, max_seqs=64, parallel=true, num_threads=0, insert_qual=30))]
 fn remap_all_chromosomes(
     bam_path: &str,
     intersect_bed: &str,
@@ -176,10 +194,17 @@ fn remap_all_chromosomes(
     max_seqs: usize,
     parallel: bool,
     num_threads: usize,
+    insert_qual: u8,
 ) -> PyResult<(usize, usize)> {
+    if insert_qual > 60 {
+        return Err(PyValueError::new_err(
+            "insert_qual must be between 0 and 60",
+        ));
+    }
     let config = bam_remapper::RemapConfig {
         max_seqs,
         is_phased: true,
+        insert_qual,
     };
 
     // Parse intersect file ONCE, grouped by chromosome
@@ -232,6 +257,82 @@ fn remap_all_chromosomes(
         stats.pairs_processed, stats.haplotypes_generated
     );
 
+    Ok((stats.pairs_processed, stats.haplotypes_generated))
+}
+
+#[pyfunction]
+#[pyo3(signature = (bam_path, intersect_bed, out_fq, max_seqs=64, parallel=true, num_threads=0, insert_qual=30))]
+fn remap_all_chromosomes_single(
+    bam_path: &str,
+    intersect_bed: &str,
+    out_fq: &str,
+    max_seqs: usize,
+    parallel: bool,
+    num_threads: usize,
+    insert_qual: u8,
+) -> PyResult<(usize, usize)> {
+    if insert_qual > 60 {
+        return Err(PyValueError::new_err(
+            "insert_qual must be between 0 and 60",
+        ));
+    }
+    let config = bam_remapper::RemapConfig {
+        max_seqs,
+        is_phased: true,
+        insert_qual,
+    };
+
+    let variants_by_chrom = bam_remapper::parse_intersect_bed_by_chrom(intersect_bed)
+        .map_err(|e| PyRuntimeError::new_err(format!("Failed to parse intersect BED: {e}")))?;
+
+    let stats = if parallel {
+        bam_remapper::process_and_write_parallel_single(
+            bam_path,
+            &variants_by_chrom,
+            &config,
+            out_fq,
+            num_threads,
+        )
+        .map_err(|e| {
+            PyRuntimeError::new_err(format!("Failed to process single-end chromosomes: {e}"))
+        })?
+    } else {
+        let (haplotypes, stats) = bam_remapper::process_all_chromosomes_sequential_single(
+            bam_path,
+            &variants_by_chrom,
+            &config,
+        )
+        .map_err(|e| {
+            PyRuntimeError::new_err(format!("Failed to process single-end chromosomes: {e}"))
+        })?;
+        bam_remapper::write_fastq_single(&haplotypes, out_fq)
+            .map_err(|e| PyRuntimeError::new_err(format!("Failed to write FASTQ: {e}")))?;
+        stats
+    };
+
+    Ok((stats.pairs_processed, stats.haplotypes_generated))
+}
+
+#[pyfunction]
+#[pyo3(signature = (bam_path, intersect_bed, chrom, out_fq, num_samples, max_seqs=64))]
+fn remap_chromosome_multi_single(
+    bam_path: &str,
+    intersect_bed: &str,
+    chrom: &str,
+    out_fq: &str,
+    num_samples: usize,
+    max_seqs: usize,
+) -> PyResult<(usize, usize)> {
+    let variants = multi_sample::parse_intersect_bed_multi(intersect_bed, num_samples)
+        .map_err(|e| PyRuntimeError::new_err(format!("Failed to parse multi-sample BED: {e}")))?;
+    let stats = multi_sample::swap_alleles_for_chrom_multi_single(
+        bam_path, &variants, chrom, out_fq, max_seqs,
+    )
+    .map_err(|e| {
+        PyRuntimeError::new_err(format!(
+            "Failed to remap multi-sample single-end reads: {e}"
+        ))
+    })?;
     Ok((stats.pairs_processed, stats.haplotypes_generated))
 }
 
@@ -456,12 +557,47 @@ fn read_analysis_variants(
         variants.push(analysis::VariantCounts {
             chrom,
             pos,
+            ref_allele: Some(ref_allele.to_string()),
+            alt_allele: Some(alt_allele.to_string()),
             ref_count,
             alt_count,
             region,
             gt,
             raw_gt: gt_idx.map(|idx| fields[idx].to_string()),
         });
+    }
+    // When `region_col` is `None`, disambiguate co-localized distinct alleles
+    // (e.g., an SNV and an indel at identical `(chrom, pos)`) with
+    // `"{chrom}_{pos}_{ref}_{alt}"` while keeping legacy `"{chrom}_{pos}"`
+    // everywhere `(chrom, pos)` has a single `(ref, alt)` pair.
+    if region_idx.is_none() {
+        let mut alleles_by_pos: std::collections::HashMap<
+            (String, u32),
+            std::collections::HashSet<(String, String)>,
+        > = std::collections::HashMap::new();
+        for v in &variants {
+            alleles_by_pos
+                .entry((v.chrom.clone(), v.pos))
+                .or_default()
+                .insert((
+                    v.ref_allele.clone().unwrap_or_default(),
+                    v.alt_allele.clone().unwrap_or_default(),
+                ));
+        }
+        for v in &mut variants {
+            if alleles_by_pos
+                .get(&(v.chrom.clone(), v.pos))
+                .is_some_and(|s| s.len() > 1)
+            {
+                v.region = format!(
+                    "{}_{}_{}_{}",
+                    v.chrom,
+                    v.pos,
+                    v.ref_allele.as_deref().unwrap_or(""),
+                    v.alt_allele.as_deref().unwrap_or("")
+                );
+            }
+        }
     }
     Ok(variants)
 }
@@ -492,7 +628,7 @@ fn results_to_py<'py>(
 }
 
 #[pyfunction]
-#[pyo3(signature = (tsv_path, min_count=10, pseudocount=1, method="single", phased=false, region_col=None))]
+#[pyo3(signature = (tsv_path, min_count=10, pseudocount=1, method="single", phased=false, region_col=None, numeric_policy="original-csv"))]
 fn analyze_imbalance(
     py: Python,
     tsv_path: &str,
@@ -501,12 +637,16 @@ fn analyze_imbalance(
     method: &str,
     phased: bool,
     region_col: Option<String>,
+    numeric_policy: &str,
 ) -> PyResult<Py<PyAny>> {
     let config = analysis::AnalysisConfig {
         min_count,
         pseudocount,
         method: parse_analysis_method(method)?,
         phased,
+        numeric_policy: numeric_policy
+            .parse()
+            .map_err(|e| PyValueError::new_err(format!("{e}")))?,
     };
     let variants = read_analysis_variants(tsv_path, region_col.as_deref())?;
     let output = analysis::analyze_imbalance_detailed(variants, &config)
@@ -514,9 +654,102 @@ fn analyze_imbalance(
     Ok(results_to_py(py, output.results)?.unbind().into_any())
 }
 
+/// Experimental opt-in offset Beta-Binomial imbalance analyzer.
+#[pyfunction]
+#[pyo3(signature = (tsv_path, offset_rows, min_count=10, pseudocount=1, method="single", phased=false, region_col=None))]
+fn analyze_imbalance_with_offset_py(
+    py: Python,
+    tsv_path: &str,
+    offset_rows: Vec<(String, u32, String, String, f64, f64)>,
+    min_count: u32,
+    pseudocount: u32,
+    method: &str,
+    phased: bool,
+    region_col: Option<String>,
+) -> PyResult<Py<PyAny>> {
+    use pyo3::types::{PyDict, PyList};
+    use std::collections::HashMap;
+
+    let config = analysis::AnalysisConfig {
+        min_count,
+        pseudocount,
+        method: parse_analysis_method(method)?,
+        phased,
+        numeric_policy: analysis::NumericPolicy::Wide,
+    };
+    let variants = read_analysis_variants(tsv_path, region_col.as_deref())?;
+    let mut off_map: HashMap<(String, u32, String, String), (f64, f64)> =
+        HashMap::with_capacity(offset_rows.len());
+    for (ch, pos, r, a, eta, se) in offset_rows {
+        off_map.insert((ch, pos, r, a), (eta, se));
+    }
+    let mut offsets = Vec::with_capacity(variants.len());
+    for v in &variants {
+        let key = (
+            v.chrom.clone(),
+            v.pos,
+            v.ref_allele.clone().unwrap_or_default(),
+            v.alt_allele.clone().unwrap_or_default(),
+        );
+        let (eta, se) = off_map.get(&key).copied().unwrap_or((1.0, 0.0));
+        offsets.push((eta, se));
+    }
+    let results = analysis::analyze_imbalance_with_offset(variants, offsets, &config)
+        .map_err(|e| PyRuntimeError::new_err(format!("Offset analysis failed: {e}")))?;
+    let py_list = PyList::empty(py);
+    for item in results {
+        let r = item.base;
+        let py_dict = PyDict::new(py);
+        py_dict.set_item("region", r.region)?;
+        py_dict.set_item("ref_count", r.ref_count)?;
+        py_dict.set_item("alt_count", r.alt_count)?;
+        py_dict.set_item("N", r.n)?;
+        py_dict.set_item("snp_count", r.snp_count)?;
+        py_dict.set_item("null_ll", r.null_ll)?;
+        py_dict.set_item("alt_ll", r.alt_ll)?;
+        py_dict.set_item("mu", r.mu)?;
+        py_dict.set_item("lrt", r.lrt)?;
+        py_dict.set_item("pval", r.pval)?;
+        py_dict.set_item("fdr_pval", r.fdr_pval)?;
+        py_dict.set_item("pval_marg", item.pval_marg)?;
+        py_dict.set_item("fdr_pval_marg", item.fdr_pval_marg)?;
+        py_dict.set_item("pval_sup", item.pval_sup)?;
+        py_dict.set_item("fdr_pval_sup", item.fdr_pval_sup)?;
+        py_list.append(py_dict)?;
+    }
+    Ok(py_list.unbind().into_any())
+}
+
+/// Parallel batch evaluator for simulation & calibration studies:
+/// `batch = [(ref_count, alt_count, eta, se_log_eta), ...]` -> `[(pval_plugin, pval_marg, pval_sup, theta_alt_hat), ...]`.
+#[pyfunction]
+#[pyo3(signature = (batch, rho=0.02, pseudocount=1.0))]
+fn evaluate_offset_betabinom_batch_py(
+    py: Python,
+    batch: Vec<(u32, u32, f64, f64)>,
+    rho: f64,
+    pseudocount: f64,
+) -> PyResult<Vec<(f64, f64, f64, f64)>> {
+    use rayon::prelude::*;
+    py.detach(|| {
+        batch
+            .into_par_iter()
+            .map(|(r, a, eta, se)| {
+                analysis::evaluate_offset_betabinom_single(r, a, eta, se, rho, pseudocount)
+            })
+            .collect::<anyhow::Result<Vec<_>>>()
+    })
+    .map_err(|e| PyRuntimeError::new_err(format!("Offset batch evaluation failed: {e}")))
+}
+
+#[pyfunction]
+fn bh_fdr_adjust_py(pvals: Vec<f64>) -> Vec<f64> {
+    analysis::fdr_correction(&pvals)
+}
+
 /// Fit balanced-null dispersion without testing allelic effects.
 #[pyfunction]
-#[pyo3(signature = (tsv_path, min_count=10, pseudocount=1, method="single", phased=false, region_col=None))]
+#[pyo3(signature = (tsv_path, min_count=10, pseudocount=1, method="single", phased=false, region_col=None, numeric_policy="original-csv"))]
 fn fit_imbalance_dispersion(
     py: Python,
     tsv_path: &str,
@@ -525,6 +758,7 @@ fn fit_imbalance_dispersion(
     method: &str,
     phased: bool,
     region_col: Option<String>,
+    numeric_policy: &str,
 ) -> PyResult<Py<PyAny>> {
     use pyo3::types::PyDict;
 
@@ -534,6 +768,9 @@ fn fit_imbalance_dispersion(
         pseudocount,
         method: analysis_method,
         phased,
+        numeric_policy: numeric_policy
+            .parse()
+            .map_err(|e| PyValueError::new_err(format!("{e}")))?,
     };
     let variants = read_analysis_variants(tsv_path, region_col.as_deref())?;
     let fit = analysis::fit_imbalance_dispersion(variants, &config)
@@ -563,6 +800,7 @@ fn fit_imbalance_dispersion(
             .map(|standardization| standardization.1),
     )?;
     result.set_item("n_observations", fit.n_observations)?;
+    result.set_item("numeric_policy", fit.numeric_policy.as_str())?;
     Ok(result.unbind().into_any())
 }
 
@@ -571,7 +809,7 @@ fn fit_imbalance_dispersion(
 /// Supplying `rho` (single) or all four linear parameters runs a fixed-nuisance
 /// test. Omitting them retains the legacy fit-and-test behavior.
 #[pyfunction]
-#[pyo3(signature = (tsv_path, min_count=10, pseudocount=1, phased=false, region_col=None, method="single", rho=None, linear_d1=None, linear_d2=None, linear_depth_center=None, linear_depth_scale=None, exact_snv=None))]
+#[pyo3(signature = (tsv_path, min_count=10, pseudocount=1, phased=false, region_col=None, method="single", rho=None, linear_d1=None, linear_d2=None, linear_depth_center=None, linear_depth_scale=None, exact_snv=None, numeric_policy="original-csv"))]
 #[allow(clippy::too_many_arguments)]
 fn analyze_imbalance_run(
     py: Python,
@@ -587,6 +825,7 @@ fn analyze_imbalance_run(
     linear_depth_center: Option<f64>,
     linear_depth_scale: Option<f64>,
     exact_snv: Option<bool>,
+    numeric_policy: &str,
 ) -> PyResult<Py<PyAny>> {
     use pyo3::types::PyDict;
 
@@ -611,6 +850,9 @@ fn analyze_imbalance_run(
         pseudocount,
         method: analysis_method,
         phased,
+        numeric_policy: numeric_policy
+            .parse()
+            .map_err(|e| PyValueError::new_err(format!("{e}")))?,
     };
     let variants = read_analysis_variants(tsv_path, region_col.as_deref())?;
     let output = match fixed_parameters {
@@ -637,6 +879,7 @@ fn analyze_imbalance_run(
     result.set_item("n_observations", output.n_observations)?;
     result.set_item("requested_phased", phased)?;
     result.set_item("effective_phased", output.effective_phased)?;
+    result.set_item("numeric_policy", output.numeric_policy.as_str())?;
     result.set_item(
         "nuisance_source",
         if fixed_nuisance { "fixed" } else { "fitted" },
@@ -853,6 +1096,11 @@ fn unified_make_reads_py(
     remap_names_path: Option<String>,
     pair_buffer_reserve: usize,
 ) -> PyResult<Py<PyAny>> {
+    if indel_mode {
+        return Err(PyValueError::new_err(
+            "Legacy unified_make_reads does not support indel_mode; use --variants indel|joint.",
+        ));
+    }
     let config = unified_pipeline::UnifiedConfig {
         read_threads: threads,
         max_seqs,
@@ -869,6 +1117,43 @@ fn unified_make_reads_py(
     let stats = unified_pipeline::unified_make_reads(bam_path, bed_path, out_r1, out_r2, &config)
         .map_err(|e| PyRuntimeError::new_err(format!("Unified pipeline failed: {e}")))?;
 
+    stats_to_pydict(py, &stats)
+}
+
+/// Internal unit-test-only binding for legacy trim-combo invariant checks in `tests/regression/`.
+#[pyfunction]
+#[pyo3(signature = (bam_path, bed_path, out_r1, out_r2, max_seqs=64, threads=8, channel_buffer=50000, compression_threads=1, compress_output=true, indel_mode=false, max_indel_size=50, keep_no_flip_names_path=None, remap_names_path=None, pair_buffer_reserve=100000))]
+fn _internal_legacy_unified_make_reads_test_only_py(
+    py: Python,
+    bam_path: &str,
+    bed_path: &str,
+    out_r1: &str,
+    out_r2: &str,
+    max_seqs: usize,
+    threads: usize,
+    channel_buffer: usize,
+    compression_threads: usize,
+    compress_output: bool,
+    indel_mode: bool,
+    max_indel_size: usize,
+    keep_no_flip_names_path: Option<String>,
+    remap_names_path: Option<String>,
+    pair_buffer_reserve: usize,
+) -> PyResult<Py<PyAny>> {
+    let config = unified_pipeline::UnifiedConfig {
+        read_threads: threads,
+        max_seqs,
+        pair_buffer_reserve,
+        channel_buffer,
+        compression_threads,
+        compress_output,
+        indel_mode,
+        max_indel_size,
+        keep_no_flip_names_path,
+        remap_names_path,
+    };
+    let stats = unified_pipeline::unified_make_reads(bam_path, bed_path, out_r1, out_r2, &config)
+        .map_err(|e| PyRuntimeError::new_err(format!("Unified pipeline failed: {e}")))?;
     stats_to_pydict(py, &stats)
 }
 
@@ -994,6 +1279,63 @@ fn unified_make_reads_parallel_py(
 /// )
 /// print(f"Wrote {count} het variants")
 /// ```
+fn is_canonical_single_acgt(s: &str) -> Option<u8> {
+    if s.len() != 1 {
+        return None;
+    }
+    let b = s.as_bytes()[0].to_ascii_uppercase();
+    matches!(b, b'A' | b'C' | b'G' | b'T').then_some(b)
+}
+
+fn filter_bed_to_canonical_acgt_snps(bed_path: &str, biallelic_only: bool) -> PyResult<usize> {
+    let raw = std::fs::read_to_string(bed_path)
+        .map_err(|e| PyRuntimeError::new_err(format!("Failed to read BED output: {e}")))?;
+    let mut kept = String::with_capacity(raw.len());
+    let mut kept_rows = 0usize;
+    let mut dropped_any = false;
+    for line in raw.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('\t').collect();
+        if cols.len() < 5 {
+            dropped_any = true;
+            continue;
+        }
+        let Some(ref_b) = is_canonical_single_acgt(cols[3]) else {
+            dropped_any = true;
+            continue;
+        };
+        let alts: Vec<&str> = cols[4].split(',').collect();
+        if alts.is_empty() || (biallelic_only && alts.len() != 1) {
+            dropped_any = true;
+            continue;
+        }
+        let mut all_valid = true;
+        for alt_s in alts {
+            match is_canonical_single_acgt(alt_s) {
+                Some(alt_b) if alt_b != ref_b => {}
+                _ => {
+                    all_valid = false;
+                    break;
+                }
+            }
+        }
+        if all_valid {
+            kept.push_str(line);
+            kept.push('\n');
+            kept_rows += 1;
+        } else {
+            dropped_any = true;
+        }
+    }
+    if dropped_any {
+        std::fs::write(bed_path, kept.as_bytes())
+            .map_err(|e| PyRuntimeError::new_err(format!("Failed to rewrite filtered BED: {e}")))?;
+    }
+    Ok(kept_rows)
+}
+
 #[pyfunction]
 #[pyo3(signature = (vcf_path, bed_path, samples=None, het_only=true, include_indels=false, max_indel_len=10, include_genotypes=true, biallelic_only=true))]
 fn vcf_to_bed_py(
@@ -1015,8 +1357,14 @@ fn vcf_to_bed_py(
         biallelic_only,
     };
 
+    if include_indels {
+        return Err(PyValueError::new_err(
+            "Legacy vcf_to_bed does not support indels; use the indel combinatorics pipeline (--variants indel|joint).",
+        ));
+    }
     vcf_to_bed::vcf_to_bed(vcf_path, bed_path, &config)
-        .map_err(|e| PyRuntimeError::new_err(format!("VCF to BED failed: {e}")))
+        .map_err(|e| PyRuntimeError::new_err(format!("VCF to BED failed: {e}")))?;
+    filter_bed_to_canonical_acgt_snps(bed_path, biallelic_only)
 }
 
 // ============================================================================
@@ -1166,12 +1514,31 @@ fn sum_as_string(a: usize, b: usize) -> PyResult<String> {
 /// - remap_all_chromosomes: Parallel processing of all chromosomes (skeleton)
 /// - parse_intersect_bed_multi: Multi-sample intersection parsing (IMPLEMENTED)
 /// - analyze_imbalance: Fast beta-binomial analysis for AI detection (IMPLEMENTED)
+/// Internal numerical primitive for Python inference, not an analysis backend.
+/// Its non-underscore name survives Maturin's generated package star import.
+#[pyfunction]
+fn compat_betaln(left: Vec<f64>, right: Vec<f64>) -> PyResult<Vec<f64>> {
+    scipy_compat::betaln_batch(&left, &right)
+        .map_err(|error| PyValueError::new_err(error.to_string()))
+}
+
 #[pymodule]
 fn wasp2_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+    // Report the linked C library, independently of the Rust binding version.
+    let native_version = unsafe { rust_htslib::htslib::hts_version() };
+    if native_version.is_null() {
+        return Err(PyRuntimeError::new_err("HTSlib returned no version"));
+    }
+    // SAFETY: HTSlib returns a static, NUL-terminated version string.
+    let native_version = unsafe { std::ffi::CStr::from_ptr(native_version) }
+        .to_str()
+        .map_err(|error| PyRuntimeError::new_err(format!("Invalid HTSlib version: {error}")))?;
+    m.add("__htslib_version__", native_version)?;
 
     // Legacy test function
     m.add_function(wrap_pyfunction!(sum_as_string, m)?)?;
+    m.add_function(wrap_pyfunction!(compat_betaln, m)?)?;
 
     // Counting module (IMPLEMENTED)
     m.add_class::<BamCounter>()?;
@@ -1196,6 +1563,8 @@ fn wasp2_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(remap_chromosome, m)?)?;
     m.add_function(wrap_pyfunction!(remap_chromosome_multi, m)?)?;
     m.add_function(wrap_pyfunction!(remap_all_chromosomes, m)?)?;
+    m.add_function(wrap_pyfunction!(remap_all_chromosomes_single, m)?)?;
+    m.add_function(wrap_pyfunction!(remap_chromosome_multi_single, m)?)?;
 
     // Mapping filter (WASP remap filter)
     m.add_function(wrap_pyfunction!(filter_bam_wasp, m)?)?;
@@ -1211,17 +1580,84 @@ fn wasp2_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Parallel unified pipeline (3-8x speedup over sequential, requires BAM index)
     m.add_function(wrap_pyfunction!(unified_make_reads_parallel_py, m)?)?;
 
-    // Analysis module (beta-binomial allelic imbalance detection)
+    // Internal legacy test-only binding for trim invariants
+    m.add_function(wrap_pyfunction!(
+        _internal_legacy_unified_make_reads_test_only_py,
+        m
+    )?)?;
+
+    // Analysis module (beta-binomial allelic imbalance detection + capture-offset mode)
     m.add_function(wrap_pyfunction!(analyze_imbalance, m)?)?;
+    m.add_function(wrap_pyfunction!(analyze_imbalance_with_offset_py, m)?)?;
+    m.add_function(wrap_pyfunction!(evaluate_offset_betabinom_batch_py, m)?)?;
+    m.add_function(wrap_pyfunction!(bh_fdr_adjust_py, m)?)?;
     m.add_function(wrap_pyfunction!(fit_imbalance_dispersion, m)?)?;
     m.add_function(wrap_pyfunction!(analyze_imbalance_run, m)?)?;
+
+    // Production indel combinatorics, focal-patch supplement, and repeat-completion bindings
+    m.add_function(wrap_pyfunction!(
+        experimental_fastio::fast_extract_fastq_subset_py,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
+        combinatorics_cli::prepare_combinatorics_queries_batch_py,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
+        combinatorics_cli::evaluate_combinatorics_remap_batch_py,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
+        combinatorics_cli::merge_and_clamp_decoy_intervals_py,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
+        combinatorics_cli::fast_extract_uncaptured_fastq_for_supplement_py,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
+        bam_counter::harvest_combinatorics_bam_tags_py,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
+        stage8_ablations::fit_shrunk_empirical_isize_log_pmf_py,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
+        patch_matcher::match_focal_patch_v2_csr_batch_py,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
+        competitor_filter::fetch_fasta_windows_batch_py,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
+        competitor_filter::merge_and_fetch_decoy_windows_py,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
+        competitor_filter::merge_sorted_bams_and_index_py,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
+        competitor_filter::sort_and_merge_small_bams_py,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
+        competitor_filter::fast_single_pass_patch_v2_and_candidates_py,
+        m
+    )?)?;
+    m.add_function(wrap_pyfunction!(
+        repeat_completion::certify_repeat_incomplete_batch_py,
+        m
+    )?)?;
 
     Ok(())
 }
 
 /// Explicit binding exposing expected_sidecar argument (CIGAR-aware expected positions)
 #[pyfunction]
-#[pyo3(signature = (to_remap_bam, remapped_bam, remap_keep_bam, keep_read_file=None, threads=1, same_locus_slop=0, expected_sidecar=None))]
+#[pyo3(signature = (to_remap_bam, remapped_bam, remap_keep_bam, keep_read_file=None, threads=1, same_locus_slop=0, expected_sidecar=None, is_paired=None))]
 fn filter_bam_wasp_with_sidecar(
     to_remap_bam: String,
     remapped_bam: String,
@@ -1230,6 +1666,7 @@ fn filter_bam_wasp_with_sidecar(
     threads: usize,
     same_locus_slop: i64,
     expected_sidecar: Option<String>,
+    is_paired: Option<bool>,
 ) -> PyResult<(u64, u64, u64)> {
     mapping_filter::filter_bam_wasp(
         to_remap_bam,
@@ -1239,6 +1676,7 @@ fn filter_bam_wasp_with_sidecar(
         threads,
         same_locus_slop,
         expected_sidecar,
+        is_paired,
     )
 }
 

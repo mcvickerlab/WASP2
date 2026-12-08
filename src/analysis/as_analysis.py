@@ -50,6 +50,96 @@ def clamp_rho(rho: float | NDArray[np.float64]) -> float | NDArray[np.float64]:
     return np.clip(rho, RHO_EPSILON, 1.0 - RHO_EPSILON)
 
 
+def prepare_inference_counts(
+    ref_counts: NDArray[np.integer[Any]],
+    alt_counts: NDArray[np.integer[Any]],
+    pseudocount: int = 0,
+) -> tuple[NDArray[np.unsignedinteger[Any]], NDArray[np.unsignedinteger[Any]]]:
+    """Use archived SciPy count precision only when every intermediate fits.
+
+    Accumulation remains wide. The original UInt16 inputs select a different
+    SciPy arithmetic path, which is retained for its valid numerical domain.
+    Larger counts use UInt64 without reproducing the archive's overflow.
+    """
+    if not isinstance(pseudocount, (int, np.integer)) or pseudocount < 0:
+        raise ValueError("Pseudocount must be a nonnegative integer")
+    pseudocount = int(pseudocount)
+    ref = np.asarray(ref_counts)
+    alt = np.asarray(alt_counts)
+    if ref.shape != alt.shape or ref.dtype.kind not in "ui" or alt.dtype.kind not in "ui":
+        raise ValueError("Reference and alternate counts must be matching integer arrays")
+    if np.any(ref < 0) or np.any(alt < 0):
+        raise ValueError("Allele counts must be nonnegative")
+    ref = ref.astype(np.uint64, copy=False)
+    alt = alt.astype(np.uint64, copy=False)
+    maximum = int(np.iinfo(np.uint64).max)
+    if (
+        pseudocount > maximum
+        or np.any(ref > maximum - pseudocount)
+        or np.any(alt > maximum - pseudocount)
+    ):
+        raise OverflowError("Pseudocount exceeds UInt64 count capacity")
+    ref = ref + np.uint64(pseudocount)
+    alt = alt + np.uint64(pseudocount)
+    if np.any(ref > np.uint64(maximum) - alt):
+        raise OverflowError("Total allele count exceeds UInt64 capacity")
+    total = ref + alt
+    if np.any(total == maximum):
+        raise OverflowError("N + 1 exceeds UInt64 count capacity")
+    # SciPy's beta-binomial arithmetic also evaluates N + 1.
+    if np.all(total < np.iinfo(np.uint16).max):
+        return ref.astype(np.uint16), total.astype(np.uint16)
+    return ref, total
+
+
+def beta_binomial_logpmf(k: Any, n: Any, alpha: Any, beta: Any) -> Any:
+    """Preserve the finite archived CSV/SC numerical input contract.
+
+    NumPy 2 changes UInt16 minus the zero-dimensional default location to Int64
+    in scipy.stats.logpmf. Explicit intermediate dtypes preserve NumPy 1.26.4 /
+    SciPy 1.13.1 arithmetic without tying production inference to installed
+    SciPy argument-promotion rules. Wide count inputs retain SciPy's wide path.
+    """
+    ref, depth = np.asarray(k), np.asarray(n)
+    shape_a, shape_b = np.asarray(alpha, dtype=np.float64), np.asarray(beta, dtype=np.float64)
+    if not (
+        ref.dtype == np.uint16
+        and depth.dtype == np.uint16
+        and np.all(depth < np.iinfo(np.uint16).max)
+        and np.all(ref <= depth)
+        and np.all(np.isfinite(shape_a) & (shape_a > 0))
+        and np.all(np.isfinite(shape_b) & (shape_b > 0))
+    ):
+        return betabinom.logpmf(k, n, alpha, beta)
+    from wasp2_rust import compat_betaln
+
+    scalar = ref.ndim == 0
+    ref, depth, shape_a, shape_b = np.broadcast_arrays(ref, depth, shape_a, shape_b)
+    wide_ref, wide_depth = ref.astype(np.float64), depth.astype(np.float64)
+    left = np.concatenate(
+        [
+            (wide_depth - wide_ref + 1).reshape(-1),
+            (wide_ref + shape_a).reshape(-1),
+            shape_a.reshape(-1),
+        ]
+    )
+    right = np.concatenate(
+        [
+            (wide_ref + 1).reshape(-1),
+            (wide_depth - wide_ref + shape_b).reshape(-1),
+            shape_b.reshape(-1),
+        ]
+    )
+    values = np.asarray(compat_betaln(left.tolist(), right.tolist()), dtype=np.float64)
+    combinatorial_beta, numerator_beta, denominator_beta = values.reshape((3, *ref.shape))
+    log_depth = np.log((depth.astype(np.uint32) + 1).astype(np.float32))
+    if scalar:
+        combinatorial = -log_depth.astype(np.float64) - combinatorial_beta
+    else:
+        combinatorial = (-log_depth - combinatorial_beta.astype(np.float32)).astype(np.float64)
+    return combinatorial + numerator_beta - denominator_beta
+
+
 def opt_linear(
     disp_params: NDArray[np.float64],
     ref_counts: NDArray[np.integer[Any]],
@@ -72,7 +162,7 @@ def opt_linear(
     rho = clamp_rho(expit(exp_in))
 
     ll = -np.sum(
-        betabinom.logpmf(ref_counts, n_array, (0.5 * (1 - rho) / rho), (0.5 * (1 - rho) / rho))
+        beta_binomial_logpmf(ref_counts, n_array, (0.5 * (1 - rho) / rho), (0.5 * (1 - rho) / rho))
     )  # If alpha is beta
 
     return float(ll)
@@ -105,9 +195,9 @@ def opt_prob(
     beta = (1 - prob) * (1 - rho) / rho
 
     if log is True:
-        ll = -1 * betabinom.logpmf(k, n, alpha, beta)
+        ll = -1 * beta_binomial_logpmf(k, n, alpha, beta)
     else:
-        ll = betabinom.pmf(k, n, alpha, beta)
+        ll = np.exp(beta_binomial_logpmf(k, n, alpha, beta))
 
     return cast(float | NDArray[np.float64], ll)
 
@@ -289,7 +379,7 @@ def single_model(df: pd.DataFrame, region_col: str, phased: bool = False) -> pd.
         rho_safe = float(clamp_rho(rho))
         return float(
             -np.sum(
-                betabinom.logpmf(
+                beta_binomial_logpmf(
                     ref_data,
                     n_data,
                     (0.5 * (1 - rho_safe) / rho_safe),
@@ -325,7 +415,7 @@ def single_model(df: pd.DataFrame, region_col: str, phased: bool = False) -> pd.
         progress.add_task("Optimizing imbalance likelihood", total=None)
         null_test = group_df.apply(
             lambda x: np.sum(
-                betabinom.logpmf(
+                beta_binomial_logpmf(
                     x["ref_count"].to_numpy(),
                     x["N"].to_numpy(),
                     (0.5 * (1 - disp) / disp),
@@ -389,7 +479,7 @@ def linear_model(df: pd.DataFrame, region_col: str, phased: bool = False) -> pd.
         progress.add_task("Optimizing imbalance likelihood", total=None)
         null_test = group_df.apply(
             lambda x: np.sum(
-                betabinom.logpmf(
+                beta_binomial_logpmf(
                     x["ref_count"].to_numpy(),
                     x["N"].to_numpy(),
                     (0.5 * (1 - x["disp"].to_numpy()) / x["disp"].to_numpy()),

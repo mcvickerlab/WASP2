@@ -387,17 +387,19 @@ def _load_counts(
         raise ValueError("SNV positions must be one-based")
     invalid_alleles = (
         frame["ref"].eq(frame["alt"])
-        | frame["ref"].str.len().ne(1)
-        | frame["alt"].str.len().ne(1)
+        | ~frame["ref"].str.fullmatch(r"[ACGTacgt]+")
+        | ~frame["alt"].str.fullmatch(r"[ACGTacgt]+")
         | frame["alt"].str.contains(",", regex=False)
     )
     if invalid_alleles.any():
-        raise ValueError("Donor-local analysis requires biallelic SNV observations")
+        raise ValueError("Donor-local analysis requires biallelic ACGT variant observations")
 
-    site_identity = ["donor_id", "chrom", "pos"]
+    frame["_is_indel"] = (frame["ref"].str.len() != 1) | (frame["alt"].str.len() != 1)
+    site_identity = ["donor_id", "chrom", "pos", "_is_indel"]
     allele_conflict = _first_conflicting_group(frame, site_identity, ["ref", "alt"])
+    frame = frame.drop(columns=["_is_indel"])
     if allele_conflict is not None:
-        donor_id, chrom, pos = allele_conflict
+        donor_id, chrom, pos, _is_ind = allele_conflict
         raise ValueError(f"Conflicting alleles for donor/SNV {donor_id} {chrom}:{pos}")
 
     if has_snv_id:
@@ -489,11 +491,15 @@ def _fit_metadata(
 ) -> dict[str, FitMetadataValue]:
     metadata: dict[str, FitMetadataValue] = {}
     for name, value in raw_fit.items():
-        if name != "fit_status" and name != "optimizer" and not name.startswith("optimizer_"):
+        if name not in {"fit_status", "optimizer", "numeric_policy"} and not name.startswith(
+            "optimizer_"
+        ):
             continue
         if value is None:
             continue
         if isinstance(value, str):
+            if name == "numeric_policy" and value not in {"original-csv", "wide"}:
+                raise RuntimeError("Rust returned an invalid numeric_policy")
             if not value or any(character in value for character in "\t\r\n"):
                 raise RuntimeError(f"Rust returned an invalid {name}")
             metadata[name] = value
@@ -740,6 +746,8 @@ def _call_analyzer_with_fit(
         "linear_depth_center": fit.linear_depth_center,
         "linear_depth_scale": fit.linear_depth_scale,
     }
+    if "numeric_policy" in fit.payload:
+        explicit_kwargs["numeric_policy"] = fit.payload["numeric_policy"]
     if _is_known_pyo3_api(analyzer):
         raw_run = analyzer(str(path), **explicit_kwargs)
     else:
@@ -763,6 +771,11 @@ def _call_analyzer_with_fit(
         raise RuntimeError("Rust donor-analysis API changed the fixed dispersion parameters")
     if raw_run.get("nuisance_source") not in {None, "fixed"}:
         raise RuntimeError("Rust donor-analysis API refitted the supplied dispersion parameters")
+    if (
+        "numeric_policy" in fit.payload
+        and raw_run.get("numeric_policy") != fit.payload["numeric_policy"]
+    ):
+        raise RuntimeError("Rust donor-analysis API changed the supplied numeric policy")
     run = {**raw_run, "dispersion_fit": fit.payload}
     if not isinstance(run, Mapping):
         raise RuntimeError("Rust donor-analysis API returned an invalid payload")
@@ -855,7 +868,12 @@ def _format_donor_results(
             expected_alt_count=("alt_count", "sum"),
             expected_snp_count=("pos", "size"),
         )
-        annotations["region"] = annotations["chrom"] + "_" + annotations["pos"].astype(str)
+        base_reg = annotations["chrom"] + "_" + annotations["pos"].astype(str)
+        dup_pos = annotations.duplicated(subset=["chrom", "pos"], keep=False)
+        annotations["region"] = base_reg.where(
+            ~dup_pos,
+            base_reg + "_" + annotations["ref"].astype(str) + "_" + annotations["alt"].astype(str),
+        )
         results = annotations.merge(results, on="region", how="inner", validate="one_to_one")
         if len(results) != len(annotations):
             raise RuntimeError(f"Rust omitted eligible SNV results for donor {donor_id}")

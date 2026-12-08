@@ -1,0 +1,255 @@
+name: Maintenance
+
+on:
+  schedule:
+    - cron: '17 3 * * *'
+    - cron: '41 4 * * 1'
+    - cron: '29 5 1 * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: read
+  security-events: write
+  packages: read
+
+concurrency:
+  group: maintenance-${{ github.event.schedule || 'manual' }}
+  cancel-in-progress: false
+
+jobs:
+  resolve:
+    name: Resolve immutable development and approved stable targets
+    runs-on: ubuntu-latest
+    outputs:
+      targets: ${{ steps.targets.outputs.targets }}
+      stable_version: ${{ steps.targets.outputs.stable_version }}
+      stable_qualification: ${{ steps.targets.outputs.stable_qualification }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: targets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/maintenance_targets.py
+
+  stable-qualification:
+    name: Published stable source qualification
+    needs: resolve
+    if: needs.resolve.outputs.stable_version != ''
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require declared source maintenance compatibility
+        env:
+          QUALIFICATION: ${{ needs.resolve.outputs.stable_qualification }}
+          VERSION: ${{ needs.resolve.outputs.stable_version }}
+        run: |
+          if test "$QUALIFICATION" != supported; then
+            echo "WASP2 $VERSION does not support the current source validation contract. Public installation and released-image checks remain independent."
+            exit 1
+          fi
+
+  core:
+    needs: resolve
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.resolve.outputs.targets) }}
+    uses: ./.github/workflows/ci.yml
+    with:
+      source_ref: ${{ matrix.sha }}
+
+  package:
+    needs: resolve
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.resolve.outputs.targets) }}
+    uses: ./.github/workflows/build.yml
+    with:
+      source_ref: ${{ matrix.sha }}
+
+  docs:
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    needs: resolve
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.resolve.outputs.targets) }}
+    uses: ./.github/workflows/docs.yml
+    with:
+      source_ref: ${{ matrix.sha }}
+
+  security:
+    needs: resolve
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.resolve.outputs.targets) }}
+    uses: ./.github/workflows/security.yml
+    with:
+      source_ref: ${{ matrix.sha }}
+
+  codeql:
+    needs: resolve
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.resolve.outputs.targets) }}
+    uses: ./.github/workflows/codeql.yml
+    with:
+      source_ref: ${{ matrix.sha }}
+      source_git_ref: ${{ matrix.ref }}
+
+  ecosystem:
+    needs: resolve
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.resolve.outputs.targets) }}
+    uses: ./.github/workflows/ecosystem.yml
+    with:
+      source_ref: ${{ matrix.sha }}
+
+  containers:
+    needs: resolve
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.resolve.outputs.targets) }}
+    uses: ./.github/workflows/docker.yml
+    with:
+      source_ref: ${{ matrix.sha }}
+
+  released-image:
+    needs: resolve
+    if: needs.resolve.outputs.stable_version != '' && (github.event_name == 'workflow_dispatch' || github.event.schedule == '41 4 * * 1')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+      - name: Resolve approved released image digest
+        id: image
+        env:
+          VERSION: ${{ needs.resolve.outputs.stable_version }}
+        run: |
+          IMAGE="ghcr.io/mcvickerlab/wasp2:${VERSION}"
+          DIGEST=$(docker buildx imagetools inspect "$IMAGE" --format '{{json .Manifest.Digest}}' | tr -d '\"')
+          test -n "$DIGEST"
+          echo "reference=ghcr.io/mcvickerlab/wasp2@${DIGEST}" >> "$GITHUB_OUTPUT"
+      - uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25
+        with:
+          image-ref: ${{ steps.image.outputs.reference }}
+          version: v0.76.0
+          format: json
+          output: released-image-scan.json
+          severity: CRITICAL,HIGH
+          exit-code: '1'
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: always()
+        with:
+          name: released-image-scan
+          path: released-image-scan.json
+          if-no-files-found: error
+
+  native-updates:
+    if: github.event_name == 'workflow_dispatch' || github.event.schedule == '41 4 * * 1'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Review upstream releases and source checksums
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 scripts/native_updates.py > native-update-proposals.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: native-update-proposals
+          path: native-update-proposals.json
+          if-no-files-found: error
+
+  public-python-installations:
+    name: Public installation (${{ matrix.channel }})
+    needs: resolve
+    if: needs.resolve.outputs.stable_version != '' && (github.event_name == 'workflow_dispatch' || github.event.schedule == '29 5 1 * *')
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        channel: [pypi, bioconda]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: '3.11'
+      - name: Install the published PyPI wheel in a fresh environment
+        if: matrix.channel == 'pypi'
+        env:
+          VERSION: ${{ needs.resolve.outputs.stable_version }}
+        run: |
+          python -m venv .public-install
+          .public-install/bin/python -m pip install --only-binary=wasp2 "wasp2==$VERSION"
+          echo "$GITHUB_WORKSPACE/.public-install/bin" >> "$GITHUB_PATH"
+      - uses: mamba-org/setup-micromamba@f457c30a868e4760d3a6fcea5f25dc655b8edf39
+        if: matrix.channel == 'bioconda'
+        with:
+          environment-name: public-install
+          create-args: >-
+            python=3.11 wasp2=${{ needs.resolve.outputs.stable_version }}
+            -c conda-forge -c bioconda --strict-channel-priority
+          cache-environment: false
+      - name: Verify public package, native extension and commands
+        shell: bash -el {0}
+        env:
+          EXPECTED_WASP2_VERSION: ${{ needs.resolve.outputs.stable_version }}
+          CHANNEL: ${{ matrix.channel }}
+        run: |
+          if test "$CHANNEL" = pypi; then
+            .public-install/bin/python scripts/public_install_check.py
+          else
+            python scripts/public_install_check.py
+          fi
+
+  public-container-installation:
+    needs: resolve
+    if: needs.resolve.outputs.stable_version != '' && (github.event_name == 'workflow_dispatch' || github.event.schedule == '29 5 1 * *')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069
+      - name: Pull and verify the public release by digest
+        env:
+          VERSION: ${{ needs.resolve.outputs.stable_version }}
+        run: |
+          IMAGE="ghcr.io/mcvickerlab/wasp2:${VERSION}"
+          DIGEST=$(docker buildx imagetools inspect "$IMAGE" --format '{{json .Manifest.Digest}}' | tr -d '\"')
+          test -n "$DIGEST"
+          IMAGE="ghcr.io/mcvickerlab/wasp2@${DIGEST}"
+          docker pull "$IMAGE"
+          docker run --rm -e EXPECTED_WASP2_VERSION="$VERSION" \
+            -v "$GITHUB_WORKSPACE/scripts/public_install_check.py:/verify.py:ro" \
+            "$IMAGE" python /verify.py
+
+  report-failure:
+    name: Report configured scheduled failures
+    if: always() && github.event_name == 'schedule' && vars.WASP2_MAINTENANCE_ISSUES_ENABLED == 'true' && contains(needs.*.result, 'failure')
+    needs: [resolve, stable-qualification, core, package, docs, security, codeql, ecosystem, containers, released-image, native-updates, public-python-installations, public-container-installation]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      issues: write
+    concurrency:
+      group: maintenance-failure-report
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Create or update one maintenance issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          WASP2_MAINTENANCE_ISSUES_ENABLED: ${{ vars.WASP2_MAINTENANCE_ISSUES_ENABLED }}
+          MAINTENANCE_RESULTS: ${{ toJSON(needs) }}
+        run: python3 scripts/maintenance_failure.py

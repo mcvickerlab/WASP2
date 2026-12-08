@@ -379,6 +379,8 @@ if CYVCF2_AVAILABLE:
             samples: list[str] | None = None,
             het_only: bool = True,
             include_genotypes: bool = True,
+            include_indels: bool = False,
+            max_indel_len: int = 10,
             biallelic_only: bool = True,
         ) -> Path:
             r"""Export variants to BED format file.
@@ -395,6 +397,8 @@ if CYVCF2_AVAILABLE:
                 samples: Optional list of sample IDs to include
                 het_only: If True, only export heterozygous variants
                 include_genotypes: If True, include genotype column(s)
+                include_indels: Include indels as well as SNPs
+                max_indel_len: Maximum absolute allele-length difference
                 biallelic_only: If True (default), restrict to biallelic SNVs (-m2 -M2)
 
             Returns:
@@ -419,9 +423,19 @@ if CYVCF2_AVAILABLE:
                 "view",
                 str(self.path),
                 "-v",
-                "snps",  # SNPs only
+                "snps,indels" if include_indels else "snps",
                 "-Ou",  # uncompressed BCF output
             ]
+
+            if include_indels:
+                if max_indel_len < 0:
+                    raise ValueError("max_indel_len must be non-negative")
+                view_cmd.extend(
+                    [
+                        "-i",
+                        f"abs(strlen(REF)-strlen(ALT))<={max_indel_len}",
+                    ]
+                )
 
             # biallelic_only adds -m2 -M2 (restrict to biallelic SNVs); flag-driven, default True.
             if biallelic_only:

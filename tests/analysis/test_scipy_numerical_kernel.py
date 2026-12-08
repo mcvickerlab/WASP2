@@ -25,6 +25,7 @@ REFERENCE = json.loads(
 
 @pytest.mark.rust
 @pytest.mark.parametrize("case", REFERENCE["cases"], ids=lambda case: case["name"])
+@pytest.mark.historical_reference
 def test_fixed_real_atac_matches_native_python_and_frozen_mac(tmp_path, case):
     import wasp2_rust
 
@@ -32,6 +33,7 @@ def test_fixed_real_atac_matches_native_python_and_frozen_mac(tmp_path, case):
     pd.DataFrame(case["counts"]).to_csv(counts_file, sep="\t", index=False)
     output = wasp2_rust.analyze_imbalance_run(
         str(counts_file),
+        numeric_policy="wide",
         method=case["method"],
         phased=case["phased"],
         pseudocount=case["pseudocount"],
@@ -75,6 +77,7 @@ def test_fixed_dispersion_null_logpmf_matches_scipy(tmp_path, rho, ref_count, to
     ).to_csv(counts_file, sep="\t", index=False)
     output = wasp2_rust.analyze_imbalance_run(
         str(counts_file),
+        numeric_policy="wide",
         method="single",
         phased=False,
         pseudocount=0,
@@ -111,6 +114,7 @@ def test_many_high_depth_unphased_observations_remain_finite(tmp_path):
     rho = 0.1
     output = wasp2_rust.analyze_imbalance_run(
         str(counts_file),
+        numeric_policy="wide",
         method="single",
         phased=False,
         pseudocount=0,
@@ -182,7 +186,13 @@ def test_likelihood_precision_against_independent_decimal(tmp_path, ref_count, t
         }
     ).to_csv(path, sep="\t", index=False)
     result = wasp2_rust.analyze_imbalance_run(
-        str(path), method="single", min_count=0, pseudocount=0, region_col="region", rho=rho
+        str(path),
+        method="single",
+        min_count=0,
+        pseudocount=0,
+        region_col="region",
+        rho=rho,
+        numeric_policy="wide",
     )["results"][0]
     assert result["null_ll"] == pytest.approx(expected, abs=1e-12, rel=1e-12)
     if 2 * ref_count == total:
@@ -220,10 +230,7 @@ def test_unphased_anchor_symmetry_is_conditional(first_ref, symmetric):
         assert abs(values[0] - values[1]) > 1.0
 
 
-@pytest.mark.skipif(
-    (np.__version__, scipy.__version__) != ("1.26.4", "1.13.1"),
-    reason="Historical dtype dispatch reproduction uses pinned NumPy/SciPy",
-)
+@pytest.mark.historical_reference
 def test_untouched_archive_balanced_precision_defect_is_reported(tmp_path):
     from scripts.compare_archive_analysis import load_archive
 
@@ -284,3 +291,171 @@ def test_wide_bulk_counts_preserve_raw_outputs_and_fitting_depth(
         np.uint64(ref_count + pc), np.uint64(ref_count + alt_count + 2 * pc), shape, shape
     )
     assert result["null_ll"] == pytest.approx(expected_null, abs=1e-9, rel=1e-9)
+
+
+@pytest.mark.rust
+@pytest.mark.parametrize(
+    "ref,total,expected",
+    [
+        (0, 10, -5.8465224200188715),
+        (4, 10, -1.6725316728504964),
+        (100, 200, -3.8688931555174086),
+        (1000, 2000, -6.104445073873304),
+    ],
+)
+def test_original_csv_fixed_null_preserves_uint16_dispatch(tmp_path, ref, total, expected):
+    import wasp2_rust
+
+    path = tmp_path / "counts.tsv"
+    pd.DataFrame(
+        [
+            {
+                "chrom": "chr1",
+                "pos": 1,
+                "ref": "A",
+                "alt": "G",
+                "ref_count": ref,
+                "alt_count": total - ref,
+                "region": "r",
+            }
+        ]
+    ).to_csv(path, sep="\t", index=False)
+    rho = 0.03
+    result = wasp2_rust.analyze_imbalance_run(
+        str(path), region_col="region", rho=rho, pseudocount=0
+    )
+    # Independently frozen UInt16 array results from the pinned archive runtime.
+    assert result["numeric_policy"] == "original-csv"
+    assert abs(result["results"][0]["null_ll"] - expected) < 1e-10
+
+
+@pytest.mark.rust
+@pytest.mark.parametrize(
+    "total,pc,policy",
+    [(65534, 0, "original-csv"), (65535, 0, "wide"), (65533, 1, "wide"), (100000, 0, "wide")],
+)
+def test_original_csv_policy_selects_one_safe_contract_for_entire_run(tmp_path, total, pc, policy):
+    import wasp2_rust
+
+    path = tmp_path / "counts.tsv"
+    pd.DataFrame(
+        [
+            {
+                "chrom": "chr1",
+                "pos": pos,
+                "ref": "A",
+                "alt": "G",
+                "ref_count": r,
+                "alt_count": n - r,
+                "region": str(pos),
+            }
+            for pos, r, n in [(1, 4, 10), (2, total // 2, total)]
+        ]
+    ).to_csv(path, sep="\t", index=False)
+    result = wasp2_rust.analyze_imbalance_run(
+        str(path), region_col="region", rho=0.03, pseudocount=pc
+    )
+    assert result["numeric_policy"] == policy
+    low = next(row for row in result["results"] if row["region"] == "1")
+    shape = 0.5 * (1 - 0.03) / 0.03
+    expected = (
+        -1.6725316728504964  # Independently measured historical UInt16 kernel.
+        if policy == "original-csv"
+        else betabinom.logpmf(
+            np.array([4 + pc], dtype=np.uint64),
+            np.array([10 + 2 * pc], dtype=np.uint64),
+            shape,
+            shape,
+        )[0]
+    )
+    assert abs(low["null_ll"] - expected) < 1e-10
+
+
+def test_python_uint16_kernel_has_explicit_historical_array_scalar_dispatch():
+    import sys
+
+    from analysis.as_analysis import beta_binomial_logpmf
+
+    # Measured independently with NumPy 1.26.4 / SciPy 1.13.1 on both Linux
+    # manylinux (non-contracted Cephes) and macOS arm64 (FMA-contracted Cephes).
+    # Re-running the archived source under NumPy 2 changes k-loc promotion.
+    ref = np.array([0, 4, 100, 1000, 65530], dtype=np.uint16)
+    depth = np.array([10, 10, 200, 2000, 65534], dtype=np.uint16)
+    if sys.platform == "linux":
+        arrays = np.array(
+            [
+                -5.8465224200188715,
+                -1.6725316728504964,
+                -3.8688931555174086,
+                -6.104445073875123,
+                -120.11274213265426,
+            ]
+        )
+        scalars = np.array(
+            [
+                -5.8465224833716256,
+                -1.6725316159166894,
+                -3.8688917017021787,
+                -6.104395820466035,
+                -120.11274131227549,
+            ]
+        )
+    else:
+        arrays = np.array(
+            [
+                -5.8465224200188715,
+                -1.6725316728504964,
+                -3.8688931555174086,
+                -6.104445073873304,
+                -120.11274213277068,
+            ]
+        )
+        scalars = np.array(
+            [
+                -5.8465224833716256,
+                -1.6725316159166894,
+                -3.8688917017021787,
+                -6.1043958204642159,
+                -120.1127413123919,
+            ]
+        )
+    shape = 0.5 * (1 - 0.03) / 0.03
+    observed = beta_binomial_logpmf(ref, depth, shape, shape)
+    scalar = np.array(
+        [beta_binomial_logpmf(k, n, shape, shape) for k, n in zip(ref, depth, strict=True)]
+    )
+    np.testing.assert_allclose(observed, arrays, rtol=0, atol=1e-10)
+    np.testing.assert_allclose(scalar, scalars, rtol=0, atol=1e-10)
+
+
+def test_python_wide_kernel_retains_installed_scipy_mathematical_path():
+    from analysis.as_analysis import beta_binomial_logpmf
+
+    ref = np.array([0, 1000, 40000, 100000], dtype=np.uint64)
+    depth = np.array([10, 2000, 80000, 100000], dtype=np.uint64)
+    shape = 0.5 * (1 - 0.03) / 0.03
+    np.testing.assert_array_equal(
+        beta_binomial_logpmf(ref, depth, shape, shape), betabinom.logpmf(ref, depth, shape, shape)
+    )
+
+
+@pytest.mark.rust
+def test_internal_native_logbeta_batch_retains_order_and_domain_checks():
+    import wasp2_rust
+
+    np.testing.assert_allclose(
+        wasp2_rust.compat_betaln([1.0, 2.0, 0.5], [1.0, 3.0, 0.5]),
+        [0.0, -np.log(12.0), np.log(np.pi)],
+        rtol=0,
+        atol=1e-14,
+    )
+    assert wasp2_rust.compat_betaln([], []) == []
+    for left, right in [
+        ([1.0], []),
+        ([0.0], [1.0]),
+        ([float("nan")], [1.0]),
+        ([1.0], [float("inf")]),
+        ([-1.0], [1.0]),
+    ]:
+        with pytest.raises(ValueError):
+            wasp2_rust.compat_betaln(left, right)
