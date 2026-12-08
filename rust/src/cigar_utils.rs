@@ -325,6 +325,56 @@ pub fn apply_cigar_aware_substitution(
     Ok((new_seq, new_qual))
 }
 
+/// Extract contiguous 0-based inclusive `[block_start, block_end]` reference intervals
+/// consumed by a read alignment while splitting at `Cigar::RefSkip` (`N`, spliced introns).
+///
+/// Matches `bedtools intersect -split` exon-block semantics:
+/// - `M`, `=`, `X`, and `D` advance reference coordinates within the current exon block.
+/// - `I`, `S`, `H`, and `P` consume 0 reference bases without breaking the exon block.
+/// - `N` (`Cigar::RefSkip`) closes the current exon block and skips the intron.
+pub fn exon_ref_blocks(read: &bam::Record) -> smallvec::SmallVec<[(i32, i32); 4]> {
+    use rust_htslib::bam::record::Cigar;
+
+    let mut blocks: smallvec::SmallVec<[(i32, i32); 4]> = smallvec::SmallVec::new();
+    let mut cur_ref: i64 = read.pos();
+    if cur_ref < 0 {
+        return blocks;
+    }
+    let mut block_start: Option<i64> = None;
+
+    for op in read.cigar().iter() {
+        match op {
+            Cigar::Match(len) | Cigar::Equal(len) | Cigar::Diff(len) | Cigar::Del(len) => {
+                let l = *len as i64;
+                if l > 0 {
+                    if block_start.is_none() {
+                        block_start = Some(cur_ref);
+                    }
+                    cur_ref += l;
+                }
+            }
+            Cigar::RefSkip(len) => {
+                let l = *len as i64;
+                if let Some(bs) = block_start.take() {
+                    if cur_ref > bs {
+                        blocks.push((bs as i32, (cur_ref - 1) as i32));
+                    }
+                }
+                cur_ref += l;
+            }
+            Cigar::Ins(_) | Cigar::SoftClip(_) | Cigar::HardClip(_) | Cigar::Pad(_) => {}
+        }
+    }
+
+    if let Some(bs) = block_start {
+        if cur_ref > bs {
+            blocks.push((bs as i32, (cur_ref - 1) as i32));
+        }
+    }
+
+    blocks
+}
+
 /// Check if any variants in a list are indels (different ref/alt lengths)
 pub fn has_indels(variants: &[(i64, i64, &str, &str)]) -> bool {
     variants

@@ -14,12 +14,11 @@
 //! - Total: ~1.3GB
 
 use anyhow::{Context, Result};
-use coitrees::{COITreeSortedQuerent, GenericInterval, SortedQuerent};
+use coitrees::{COITreeSortedQuerent, GenericInterval, IntervalTree, SortedQuerent};
 use crossbeam_channel::{bounded, Receiver, Sender};
 use flate2::Compression;
 use gzp::{deflate::Gzip, ZBuilder};
 use itoa::Buffer as ItoaBuffer;
-use rust_htslib::bam::ext::BamRecordExtensions;
 use rust_htslib::{bam, bam::Read as BamRead};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -311,11 +310,11 @@ fn expected_start_upstream_only(
 fn build_querents_by_tid<'a>(
     header: &bam::HeaderView,
     trees: &'a FxHashMap<String, coitrees::COITree<u32, u32>>,
-) -> Vec<Option<COITreeSortedQuerent<'a, u32, u32>>> {
+) -> Vec<Option<(&'a coitrees::COITree<u32, u32>, COITreeSortedQuerent<'a, u32, u32>)>> {
     (0..header.target_count())
         .map(|tid| {
             let name = std::str::from_utf8(header.tid2name(tid)).unwrap_or("unknown");
-            trees.get(name).map(SortedQuerent::new)
+            trees.get(name).map(|t| (t, SortedQuerent::new(t)))
         })
         .collect()
 }
@@ -374,7 +373,10 @@ struct BufferedMate {
 /// - Found: All overlapping variants (baseline traversal order)
 fn check_overlaps(
     read: &bam::Record,
-    querents_by_tid: &mut [Option<COITreeSortedQuerent<'_, u32, u32>>],
+    querents_by_tid: &mut [Option<(
+        &coitrees::COITree<u32, u32>,
+        COITreeSortedQuerent<'_, u32, u32>,
+    )>],
     store: &VariantStore,
 ) -> CheckOverlapResult {
     let tid = read.tid();
@@ -382,23 +384,38 @@ fn check_overlaps(
         return CheckOverlapResult::NoOverlaps;
     }
 
-    let querent = match querents_by_tid
+    let (tree, querent) = match querents_by_tid
         .get_mut(tid as usize)
         .and_then(|q| q.as_mut())
     {
-        Some(q) => q,
+        Some(pair) => pair,
         None => return CheckOverlapResult::NoOverlaps,
     };
 
-    let read_start = read.pos() as i32;
-    let read_end = read.reference_end() as i32 - 1;
+    let blocks = crate::cigar_utils::exon_ref_blocks(read);
+    if blocks.is_empty() {
+        return CheckOverlapResult::NoOverlaps;
+    }
 
     let mut overlapping: Overlaps = SmallVec::new();
-    querent.query(read_start, read_end, |node| {
+    let (b0_start, b0_end) = blocks[0];
+    querent.query(b0_start, b0_end, |node| {
         let variant_idx = interval_index(node);
         let variant = &store.variants[variant_idx as usize];
         overlapping.push((variant_idx, variant.start, variant.stop));
     });
+
+    if blocks.len() > 1 {
+        for &(bk_start, bk_end) in &blocks[1..] {
+            tree.query(bk_start, bk_end, |node| {
+                let variant_idx = interval_index(node);
+                if !overlapping.iter().any(|&(idx, _, _)| idx == variant_idx) {
+                    let variant = &store.variants[variant_idx as usize];
+                    overlapping.push((variant_idx, variant.start, variant.stop));
+                }
+            });
+        }
+    }
 
     if overlapping.is_empty() {
         return CheckOverlapResult::NoOverlaps;
