@@ -372,30 +372,53 @@ def test_original_csv_policy_selects_one_safe_contract_for_entire_run(tmp_path, 
 
 
 def test_python_uint16_kernel_has_explicit_historical_array_scalar_dispatch():
+    import sys
+
     from analysis.as_analysis import beta_binomial_logpmf
 
-    # Measured independently with NumPy 1.26.4 / SciPy 1.13.1. Re-running the
-    # archived source under NumPy 2 changes k-loc promotion and is a new oracle.
+    # Measured independently with NumPy 1.26.4 / SciPy 1.13.1 on both Linux
+    # manylinux (non-contracted Cephes) and macOS arm64 (FMA-contracted Cephes).
+    # Re-running the archived source under NumPy 2 changes k-loc promotion.
     ref = np.array([0, 4, 100, 1000, 65530], dtype=np.uint16)
     depth = np.array([10, 10, 200, 2000, 65534], dtype=np.uint16)
-    arrays = np.array(
-        [
-            -5.8465224200188715,
-            -1.6725316728504964,
-            -3.8688931555174086,
-            -6.104445073873304,
-            -120.11274213277068,
-        ]
-    )
-    scalars = np.array(
-        [
-            -5.8465224833716256,
-            -1.6725316159166894,
-            -3.8688917017021787,
-            -6.1043958204642159,
-            -120.1127413123919,
-        ]
-    )
+    if sys.platform == "linux":
+        arrays = np.array(
+            [
+                -5.8465224200188715,
+                -1.6725316728504964,
+                -3.8688931555174086,
+                -6.104445073875123,
+                -120.11274213265426,
+            ]
+        )
+        scalars = np.array(
+            [
+                -5.8465224833716256,
+                -1.6725316159166894,
+                -3.8688917017021787,
+                -6.104395820466035,
+                -120.11274131227549,
+            ]
+        )
+    else:
+        arrays = np.array(
+            [
+                -5.8465224200188715,
+                -1.6725316728504964,
+                -3.8688931555174086,
+                -6.104445073873304,
+                -120.11274213277068,
+            ]
+        )
+        scalars = np.array(
+            [
+                -5.8465224833716256,
+                -1.6725316159166894,
+                -3.8688917017021787,
+                -6.1043958204642159,
+                -120.1127413123919,
+            ]
+        )
     shape = 0.5 * (1 - 0.03) / 0.03
     observed = beta_binomial_logpmf(ref, depth, shape, shape)
     scalar = np.array(

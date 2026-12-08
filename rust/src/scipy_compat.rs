@@ -71,16 +71,17 @@ const MAXGAM: f64 = 171.624376956302725;
 const CEPHES_EULER_GAMMA: f64 = 0.5772156649015329;
 
 /// Reproduce the measured reference compiler's contraction policy. The pinned
-/// manylinux x86_64 SciPy wheel evaluates Cephes operations separately, whereas
-/// the macOS arm64 reference contracts these expressions. This is independent
-/// of the dataset and preserves the original arithmetic on other targets.
+/// manylinux SciPy 1.13.1 wheels (x86_64 and aarch64) evaluate Cephes operations
+/// separately without FMA contraction, whereas the macOS arm64 reference
+/// contracts these expressions. This is independent of the dataset and
+/// preserves the original arithmetic on both target families.
 #[inline]
 fn cephes_mul_add(a: f64, b: f64, c: f64) -> f64 {
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(target_os = "linux")]
     {
         a * b + c
     }
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+    #[cfg(not(target_os = "linux"))]
     {
         a.mul_add(b, c)
     }
@@ -380,14 +381,25 @@ mod tests {
     #[test]
     fn scipy_1131_original_csv_scalar_and_array_dispatch() {
         // Independently measured from the untouched UInt16 input path in
-        // NumPy 1.26.4 / SciPy 1.13.1, not rounded wide-kernel expectations.
-        let cases = [
-            (0, 10, -5.8465224200188715, -5.8465224833716256),
-            (4, 10, -1.6725316728504964, -1.6725316159166894),
-            (100, 200, -3.8688931555174086, -3.8688917017021787),
-            (1000, 2000, -6.104445073873304, -6.1043958204642159),
-            (65530, 65534, -120.11274213277068, -120.1127413123919),
-        ];
+        // NumPy 1.26.4 / SciPy 1.13.1 on both Linux manylinux (no FMA) and
+        // macOS arm64 (FMA), not rounded wide-kernel expectations.
+        let cases = if cfg!(target_os = "linux") {
+            [
+                (0, 10, -5.8465224200188715, -5.8465224833716256),
+                (4, 10, -1.6725316728504964, -1.6725316159166894),
+                (100, 200, -3.8688931555174086, -3.8688917017021787),
+                (1000, 2000, -6.104445073875123, -6.104395820466035),
+                (65530, 65534, -120.11274213265426, -120.11274131227549),
+            ]
+        } else {
+            [
+                (0, 10, -5.8465224200188715, -5.8465224833716256),
+                (4, 10, -1.6725316728504964, -1.6725316159166894),
+                (100, 200, -3.8688931555174086, -3.8688917017021787),
+                (1000, 2000, -6.104445073873304, -6.1043958204642159),
+                (65530, 65534, -120.11274213277068, -120.1127413123919),
+            ]
+        };
         let shape = 0.5 * (1.0 - 0.03) / 0.03;
         for (k, n, array, scalar) in cases {
             for (is_scalar, expected) in [(false, array), (true, scalar)] {
@@ -477,7 +489,7 @@ mod tests {
             y
         );
         // Independently measured SciPy 1.13.1 values in both reference builds.
-        let expected = if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        let expected = if cfg!(target_os = "linux") {
             (19621650968466.156, 132624.78469324368)
         } else {
             (19621650968466.152, 132624.78469324365)
