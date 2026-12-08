@@ -44,7 +44,8 @@ class WaspDataFiles:
         # Autoparse args
         if self.is_paired is None:
             with AlignmentFile(str(self.bam_file), "r") as bam:
-                self.is_paired = next(bam.head(1)).is_paired
+                first_rec = next(bam.head(1), None)
+                self.is_paired = bool(first_rec.is_paired) if first_rec is not None else True
 
         self.samples = normalize_names(self.samples)
         if self.samples is None:

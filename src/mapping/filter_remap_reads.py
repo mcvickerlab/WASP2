@@ -23,18 +23,11 @@ def filt_remapped_reads(
     keep_read_file: str | None = None,
     threads: int = 1,
     same_locus_slop: int = 0,
+    is_paired: bool | None = None,
 ) -> None:
     """Filter remapped reads using WASP algorithm.
 
     Uses Rust acceleration.
-
-    Args:
-        to_remap_bam: Original BAM with reads to remap
-        remapped_bam: Remapped BAM with swapped alleles
-        filt_out_bam: Output filtered BAM
-        keep_read_file: Optional file to write kept read names
-        threads: Number of threads for BAM I/O
-        same_locus_slop: Tolerance (bp) for same locus test (for indels)
     """
     filter_bam_wasp(
         to_remap_bam,
@@ -43,6 +36,7 @@ def filt_remapped_reads(
         keep_read_file=keep_read_file,
         threads=threads,
         same_locus_slop=same_locus_slop,
+        is_paired=is_paired,
     )
 
 

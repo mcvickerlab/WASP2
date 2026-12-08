@@ -257,8 +257,12 @@ pub fn intersect_bam_with_store(
         let read_start = read.pos();
         let read_end = read.reference_end();
 
-        // Determine mate number and strand for output
-        let mate = if read.is_first_in_template() { 1 } else { 2 };
+        // Determine mate number and strand for output (single-end unpaired reads use mate=1)
+        let mate = if !read.is_paired() || read.is_first_in_template() {
+            1
+        } else {
+            2
+        };
         let strand = if read.is_reverse() { '-' } else { '+' };
         let mapq = read.mapq();
         let read_name = String::from_utf8_lossy(read.qname());
@@ -531,7 +535,11 @@ pub fn intersect_bam_with_store_multi(
         }
         let read_start = read.pos();
         let read_end = read.reference_end();
-        let mate = if read.is_first_in_template() { 1 } else { 2 };
+        let mate = if !read.is_paired() || read.is_first_in_template() {
+            1
+        } else {
+            2
+        };
         let strand = if read.is_reverse() { '-' } else { '+' };
         let mapq = read.mapq();
         let read_name = String::from_utf8_lossy(read.qname());

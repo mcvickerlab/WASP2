@@ -249,6 +249,80 @@ fn remap_all_chromosomes(
     Ok((stats.pairs_processed, stats.haplotypes_generated))
 }
 
+#[pyfunction]
+#[pyo3(signature = (bam_path, intersect_bed, out_fq, max_seqs=64, parallel=true, num_threads=0, insert_qual=30))]
+fn remap_all_chromosomes_single(
+    bam_path: &str,
+    intersect_bed: &str,
+    out_fq: &str,
+    max_seqs: usize,
+    parallel: bool,
+    num_threads: usize,
+    insert_qual: u8,
+) -> PyResult<(usize, usize)> {
+    if insert_qual > 60 {
+        return Err(PyValueError::new_err(
+            "insert_qual must be between 0 and 60",
+        ));
+    }
+    let config = bam_remapper::RemapConfig {
+        max_seqs,
+        is_phased: true,
+        insert_qual,
+    };
+
+    let variants_by_chrom = bam_remapper::parse_intersect_bed_by_chrom(intersect_bed)
+        .map_err(|e| PyRuntimeError::new_err(format!("Failed to parse intersect BED: {e}")))?;
+
+    let stats = if parallel {
+        bam_remapper::process_and_write_parallel_single(
+            bam_path,
+            &variants_by_chrom,
+            &config,
+            out_fq,
+            num_threads,
+        )
+        .map_err(|e| {
+            PyRuntimeError::new_err(format!("Failed to process single-end chromosomes: {e}"))
+        })?
+    } else {
+        let (haplotypes, stats) = bam_remapper::process_all_chromosomes_sequential_single(
+            bam_path,
+            &variants_by_chrom,
+            &config,
+        )
+        .map_err(|e| {
+            PyRuntimeError::new_err(format!("Failed to process single-end chromosomes: {e}"))
+        })?;
+        bam_remapper::write_fastq_single(&haplotypes, out_fq)
+            .map_err(|e| PyRuntimeError::new_err(format!("Failed to write FASTQ: {e}")))?;
+        stats
+    };
+
+    Ok((stats.pairs_processed, stats.haplotypes_generated))
+}
+
+#[pyfunction]
+#[pyo3(signature = (bam_path, intersect_bed, chrom, out_fq, num_samples, max_seqs=64))]
+fn remap_chromosome_multi_single(
+    bam_path: &str,
+    intersect_bed: &str,
+    chrom: &str,
+    out_fq: &str,
+    num_samples: usize,
+    max_seqs: usize,
+) -> PyResult<(usize, usize)> {
+    let variants = multi_sample::parse_intersect_bed_multi(intersect_bed, num_samples)
+        .map_err(|e| PyRuntimeError::new_err(format!("Failed to parse multi-sample BED: {e}")))?;
+    let stats = multi_sample::swap_alleles_for_chrom_multi_single(
+        bam_path, &variants, chrom, out_fq, max_seqs,
+    )
+    .map_err(|e| {
+        PyRuntimeError::new_err(format!("Failed to remap multi-sample single-end reads: {e}"))
+    })?;
+    Ok((stats.pairs_processed, stats.haplotypes_generated))
+}
+
 // ============================================================================
 // PyO3 Bindings for Analysis
 // ============================================================================
@@ -1243,6 +1317,8 @@ fn wasp2_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(remap_chromosome, m)?)?;
     m.add_function(wrap_pyfunction!(remap_chromosome_multi, m)?)?;
     m.add_function(wrap_pyfunction!(remap_all_chromosomes, m)?)?;
+    m.add_function(wrap_pyfunction!(remap_all_chromosomes_single, m)?)?;
+    m.add_function(wrap_pyfunction!(remap_chromosome_multi_single, m)?)?;
 
     // Mapping filter (WASP remap filter)
     m.add_function(wrap_pyfunction!(filter_bam_wasp, m)?)?;
@@ -1268,7 +1344,7 @@ fn wasp2_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
 /// Explicit binding exposing expected_sidecar argument (CIGAR-aware expected positions)
 #[pyfunction]
-#[pyo3(signature = (to_remap_bam, remapped_bam, remap_keep_bam, keep_read_file=None, threads=1, same_locus_slop=0, expected_sidecar=None))]
+#[pyo3(signature = (to_remap_bam, remapped_bam, remap_keep_bam, keep_read_file=None, threads=1, same_locus_slop=0, expected_sidecar=None, is_paired=None))]
 fn filter_bam_wasp_with_sidecar(
     to_remap_bam: String,
     remapped_bam: String,
@@ -1277,6 +1353,7 @@ fn filter_bam_wasp_with_sidecar(
     threads: usize,
     same_locus_slop: i64,
     expected_sidecar: Option<String>,
+    is_paired: Option<bool>,
 ) -> PyResult<(u64, u64, u64)> {
     mapping_filter::filter_bam_wasp(
         to_remap_bam,
@@ -1286,6 +1363,7 @@ fn filter_bam_wasp_with_sidecar(
         threads,
         same_locus_slop,
         expected_sidecar,
+        is_paired,
     )
 }
 

@@ -234,6 +234,12 @@ fn phase3_split_bam(
     while let Some(result) = bam.read(&mut record) {
         result?;
 
+        if !config.is_paired
+            && (record.is_unmapped() || record.is_secondary() || record.is_supplementary())
+        {
+            continue;
+        }
+
         // For paired-end: if THIS read's name is in the set, BOTH mates go to remap
         // This ensures pairs stay together
         if remap_names.contains(record.qname()) {

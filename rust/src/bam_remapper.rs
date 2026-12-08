@@ -1730,6 +1730,268 @@ pub fn process_all_chromosomes_sequential(
 }
 
 // ============================================================================
+// Single-End Remapping Pipeline (Commit A4)
+// ============================================================================
+
+#[inline]
+fn is_valid_single_primary(read: &bam::Record) -> bool {
+    !read.is_unmapped()
+        && !read.is_paired()
+        && !read.is_secondary()
+        && !read.is_supplementary()
+}
+
+pub fn swap_alleles_for_chrom_single(
+    bam_path: &str,
+    variants: &FxHashMap<Vec<u8>, Vec<VariantSpan>>,
+    chrom: &str,
+    config: &RemapConfig,
+) -> Result<(Vec<HaplotypeRead>, RemapStats)> {
+    use rustc_hash::FxHashSet;
+
+    let mut bam = bam::IndexedReader::from_path(bam_path).context("Failed to open BAM file")?;
+    bam.set_threads(2).ok();
+
+    let mut results: Vec<HaplotypeRead> = Vec::new();
+    let mut stats = RemapStats::default();
+
+    let header = bam.header().clone();
+    let tid = header
+        .tid(chrom.as_bytes())
+        .ok_or_else(|| anyhow::anyhow!("Chromosome {chrom} not found in BAM"))?;
+    bam.fetch(tid as i32)
+        .context("Failed to fetch chromosome")?;
+
+    let mut seen_qnames: FxHashSet<Vec<u8>> = FxHashSet::default();
+    let mut corrupt_qnames: FxHashSet<Vec<u8>> = FxHashSet::default();
+    let mut pending_results: FxHashMap<Vec<u8>, Vec<HaplotypeRead>> = FxHashMap::default();
+
+    for result in bam.records() {
+        let read = result.context("Failed to read BAM record")?;
+        if read.is_secondary() || read.is_supplementary() {
+            stats.reads_discarded += 1;
+            continue;
+        }
+        if !is_valid_single_primary(&read) {
+            stats.reads_discarded += 1;
+            continue;
+        }
+
+        let qname_slice = read.qname();
+        if corrupt_qnames.contains(qname_slice) {
+            stats.reads_discarded += 1;
+            continue;
+        }
+        if seen_qnames.contains(qname_slice) {
+            if let Some(prev) = pending_results.remove(qname_slice) {
+                stats.haplotypes_generated = stats.haplotypes_generated.saturating_sub(prev.len());
+                stats.pairs_processed = stats.pairs_processed.saturating_sub(1);
+            }
+            corrupt_qnames.insert(qname_slice.to_vec());
+            stats.reads_discarded += 2;
+            continue;
+        }
+
+        let read_name = qname_slice.to_vec();
+        seen_qnames.insert(read_name.clone());
+        stats.pairs_processed += 1;
+
+        if let Some(read_haps) = process_single_read(&read, variants, config, &mut stats)? {
+            pending_results.insert(read_name, read_haps);
+        }
+    }
+
+    for (_qn, haps) in pending_results {
+        results.extend(haps);
+    }
+
+    Ok((results, stats))
+}
+
+fn process_single_read(
+    read: &bam::Record,
+    variants: &FxHashMap<Vec<u8>, Vec<VariantSpan>>,
+    config: &RemapConfig,
+    stats: &mut RemapStats,
+) -> Result<Option<Vec<HaplotypeRead>>> {
+    let read_name = read.qname();
+    let read_variants = match variants.get(read_name) {
+        Some(v) if !v.is_empty() => v,
+        _ => return Ok(None),
+    };
+
+    stats.pairs_with_variants += 1;
+    let r_variants: Vec<&VariantSpan> = read_variants.iter().collect();
+
+    let haps = match generate_haplotype_seqs(read, &r_variants, config)? {
+        Some(h) => h,
+        None => return Ok(None),
+    };
+
+    let original_seq = read.seq().as_bytes();
+    let changed: Vec<(usize, (Vec<u8>, Vec<u8>))> = haps
+        .into_iter()
+        .enumerate()
+        .filter(|(_, (seq, _))| seq != &original_seq)
+        .take(config.max_seqs)
+        .collect();
+
+    let total_seqs = changed.len();
+    if total_seqs == 0 {
+        return Ok(None);
+    }
+
+    let r_pos = read.pos() as u32;
+    let mut out = Vec::with_capacity(total_seqs);
+    for (write_idx, (hap_idx, (mut seq_out, mut qual_out))) in changed.into_iter().enumerate() {
+        stats.haplotypes_generated += 1;
+        let seq_num = write_idx + 1;
+        // Single-end WASP name omits /1 or /2 so aligners preserve the full suffix in QNAME
+        let wasp_name = generate_wasp_name(read_name, r_pos, 0, seq_num, total_seqs);
+        if read.is_reverse() {
+            reverse_complement_in_place(&mut seq_out);
+            qual_out.reverse();
+        }
+        out.push(HaplotypeRead {
+            name: wasp_name,
+            sequence: seq_out,
+            quals: qual_out,
+            original_pos: (r_pos, 0),
+            haplotype: (hap_idx + 1) as u8,
+        });
+    }
+
+    Ok(Some(out))
+}
+
+pub fn write_fastq_single<P: AsRef<Path>>(
+    haplotypes: &[HaplotypeRead],
+    out_path: P,
+) -> Result<usize> {
+    use std::io::Write as IoWrite;
+    let mut file = std::io::BufWriter::with_capacity(
+        1024 * 1024,
+        File::create(out_path.as_ref()).context("Failed to create single-end FASTQ")?,
+    );
+    let mut qual_buf: Vec<u8> = Vec::with_capacity(256);
+    for hap in haplotypes {
+        qual_buf.clear();
+        qual_buf.extend(hap.quals.iter().map(|&q| q.saturating_add(33)));
+        file.write_all(b"@")?;
+        file.write_all(&hap.name)?;
+        file.write_all(b"\n")?;
+        file.write_all(&hap.sequence)?;
+        file.write_all(b"\n+\n")?;
+        file.write_all(&qual_buf)?;
+        file.write_all(b"\n")?;
+    }
+    file.flush().context("Failed to flush single-end FASTQ")?;
+    Ok(haplotypes.len())
+}
+
+pub fn process_all_chromosomes_sequential_single(
+    bam_path: &str,
+    variants_by_chrom: &FxHashMap<String, FxHashMap<Vec<u8>, Vec<VariantSpan>>>,
+    config: &RemapConfig,
+) -> Result<(Vec<HaplotypeRead>, RemapStats)> {
+    let mut all_haplotypes: Vec<HaplotypeRead> = Vec::new();
+    let mut combined_stats = RemapStats::default();
+    for (chrom, chrom_variants) in variants_by_chrom.iter() {
+        let (haps, stats) =
+            swap_alleles_for_chrom_single(bam_path, chrom_variants, chrom, config)?;
+        all_haplotypes.extend(haps);
+        combined_stats.pairs_processed += stats.pairs_processed;
+        combined_stats.pairs_with_variants += stats.pairs_with_variants;
+        combined_stats.haplotypes_generated += stats.haplotypes_generated;
+        combined_stats.reads_discarded += stats.reads_discarded;
+    }
+    Ok((all_haplotypes, combined_stats))
+}
+
+pub fn process_and_write_parallel_single<P: AsRef<std::path::Path>>(
+    bam_path: &str,
+    variants_by_chrom: &FxHashMap<String, FxHashMap<Vec<u8>, Vec<VariantSpan>>>,
+    config: &RemapConfig,
+    out_path: P,
+    num_threads: usize,
+) -> Result<RemapStats> {
+    use crossbeam_channel::{bounded, Sender};
+    use rayon::prelude::*;
+    use std::io::Write as IoWrite;
+    use std::thread;
+
+    if num_threads > 0 {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(num_threads)
+            .build_global()
+            .ok();
+    }
+
+    let chromosomes: Vec<&String> = variants_by_chrom.keys().collect();
+    if chromosomes.is_empty() {
+        std::fs::File::create(out_path.as_ref())?;
+        return Ok(RemapStats::default());
+    }
+
+    let (tx, rx): (Sender<HaplotypeRead>, _) = bounded(1000);
+    let out_path_buf = out_path.as_ref().to_path_buf();
+
+    let writer_handle = thread::spawn(move || -> Result<usize> {
+        let mut out_file = std::io::BufWriter::with_capacity(
+            1024 * 1024,
+            std::fs::File::create(&out_path_buf).context("Failed to create single-end FASTQ")?,
+        );
+        let mut count = 0usize;
+        let mut qual_buf: Vec<u8> = Vec::with_capacity(256);
+        for hap in rx {
+            qual_buf.clear();
+            qual_buf.extend(hap.quals.iter().map(|&q| q.saturating_add(33)));
+            out_file.write_all(b"@")?;
+            out_file.write_all(&hap.name)?;
+            out_file.write_all(b"\n")?;
+            out_file.write_all(&hap.sequence)?;
+            out_file.write_all(b"\n+\n")?;
+            out_file.write_all(&qual_buf)?;
+            out_file.write_all(b"\n")?;
+            count += 1;
+        }
+        out_file.flush()?;
+        Ok(count)
+    });
+
+    let results: Vec<Result<RemapStats>> = chromosomes
+        .par_iter()
+        .map(|chrom| {
+            let chrom_variants = variants_by_chrom.get(*chrom).unwrap();
+            let tx = tx.clone();
+            let (haps, stats) =
+                swap_alleles_for_chrom_single(bam_path, chrom_variants, chrom, config)?;
+            for hap in haps {
+                if tx.send(hap).is_err() {
+                    return Err(anyhow::anyhow!("Single-end writer thread failed"));
+                }
+            }
+            Ok(stats)
+        })
+        .collect();
+
+    drop(tx);
+    let _written = writer_handle
+        .join()
+        .map_err(|_| anyhow::anyhow!("Single-end writer thread panicked"))??;
+
+    let mut combined = RemapStats::default();
+    for res in results {
+        let st = res?;
+        combined.pairs_processed += st.pairs_processed;
+        combined.pairs_with_variants += st.pairs_with_variants;
+        combined.haplotypes_generated += st.haplotypes_generated;
+        combined.reads_discarded += st.reads_discarded;
+    }
+    Ok(combined)
+}
+
+// ============================================================================
 // Helper Functions
 // ============================================================================
 

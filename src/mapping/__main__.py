@@ -104,17 +104,14 @@ def make_reads(
         bool | None,
         typer.Option(
             "--paired/--single",
-            help="Reads are paired or single. Will autoparse by default (SINGLE END NOT SUPPORTED YET)",
+            help="Reads are paired-end or single-end. Auto-detected from BAM by default.",
         ),
     ] = None,
     is_phased: Annotated[
         bool | None,
         typer.Option(
             "--phased/--unphased",
-            help=(
-                "If variant file is phased/unphased. Will autoparse by default "
-                "(PHASED STRONGLY RECOMMENDED-SINGLE END NOT SUPPORTED YET)"
-            ),
+            help="If variant file is phased/unphased. Auto-detected by default (phased recommended).",
         ),
     ] = None,
     include_indels: Annotated[

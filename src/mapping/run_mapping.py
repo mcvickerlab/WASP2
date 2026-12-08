@@ -286,20 +286,15 @@ def run_make_remap_reads(
     )
 
     # Create Checks for not integrated options
-    if not wasp_files.is_paired:
-        raise ValueError("Single-End not Implemented")
-
     if not wasp_files.is_phased:
         raise ValueError("Unphased not Implemented")
 
     if wasp_files.samples is None:
         raise ValueError("Zero samples not supported yet")
 
-    # Type narrowing: help mypy understand the types after the above checks
-    # - is_paired is True, so remap_fq2 is str (not None)
-    # - samples is List[str] (normalized in WaspDataFiles, not None)
     assert isinstance(wasp_files.samples, list), "samples should be normalized to list"
-    assert wasp_files.remap_fq2 is not None, "remap_fq2 should be set when is_paired is True"
+    if wasp_files.is_paired:
+        assert wasp_files.remap_fq2 is not None, "remap_fq2 should be set when is_paired is True"
 
     Path(str(wasp_files.out_dir)).mkdir(parents=True, exist_ok=True)
 
@@ -340,6 +335,7 @@ def run_make_remap_reads(
         include_indels=include_indels,
         insert_qual=insert_qual,
         max_seqs=max_seqs,
+        is_paired=bool(wasp_files.is_paired),
     )
 
     # Record split Figure 1E non-overlap vs. overlap candidate telemetry in wasp_data_files.json
@@ -438,6 +434,8 @@ def check_filt_input(func: Callable[..., Any]) -> Callable[..., Any]:
             # Set json inputs to bams
             kwargs["to_remap_bam"] = json_dict["to_remap_bam"]
             kwargs["keep_bam"] = json_dict["keep_bam"]
+            if "is_paired" in json_dict and kwargs.get("is_paired") is None:
+                kwargs["is_paired"] = json_dict["is_paired"]
 
         elif not bam_input:
             raise ValueError("Must provide either wasp_data_json OR BOTH to_remap_bam + keep_bam")
@@ -475,6 +473,7 @@ def run_wasp_filt(
     threads: int = 1,
     use_rust: bool = True,
     same_locus_slop: int = 0,
+    is_paired: bool | None = None,
     _wasp_data_json_path: str | None = None,
 ) -> None:
     """
@@ -513,6 +512,7 @@ def run_wasp_filt(
                 keep_read_file=remap_keep_file,
                 threads=threads,
                 same_locus_slop=same_locus_slop,
+                is_paired=is_paired,
             )
             _record_post_filter_split_telemetry(
                 keep_bam=keep_bam,
@@ -530,6 +530,7 @@ def run_wasp_filt(
             keep_read_file=remap_keep_file,
             threads=threads,
             same_locus_slop=same_locus_slop,
+            is_paired=is_paired,
         )
         _record_post_filter_split_telemetry(
             keep_bam=keep_bam,

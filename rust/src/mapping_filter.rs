@@ -96,6 +96,265 @@ fn original_identities(
     Ok((pairs, refs))
 }
 
+#[derive(Default)]
+struct OriginalSingle {
+    tid: Option<i32>,
+    read_group: Option<Vec<u8>>,
+    seen: bool,
+    ambiguous: bool,
+}
+
+fn detect_bam_is_paired(path: &str) -> PyResult<bool> {
+    let mut reader = bam::Reader::from_path(path).map_err(|e| {
+        pyo3::exceptions::PyIOError::new_err(format!("Failed to open to_remap BAM: {e}"))
+    })?;
+    let mut rec = bam::Record::new();
+    while let Some(res) = reader.read(&mut rec) {
+        let () = res.map_err(|e| {
+            pyo3::exceptions::PyIOError::new_err(format!("Failed to read to_remap BAM: {e}"))
+        })?;
+        if rec.is_secondary() || rec.is_supplementary() {
+            continue;
+        }
+        return Ok(rec.is_paired());
+    }
+    Ok(true)
+}
+
+fn original_single_identities(
+    path: &str,
+    threads: usize,
+) -> PyResult<(
+    FxHashMap<Vec<u8>, OriginalSingle>,
+    FxHashMap<Vec<u8>, (i32, u64)>,
+)> {
+    let mut reader = bam::Reader::from_path(path).map_err(|e| {
+        pyo3::exceptions::PyIOError::new_err(format!("Failed to open to_remap BAM: {e}"))
+    })?;
+    if threads > 1 {
+        let _ = reader.set_threads(threads);
+    }
+    let refs = reference_dictionary(reader.header())?;
+    let target_count = reader.header().target_count() as i32;
+    let mut singles: FxHashMap<Vec<u8>, OriginalSingle> = FxHashMap::default();
+    for record in reader.records() {
+        let record = record.map_err(|e| {
+            pyo3::exceptions::PyIOError::new_err(format!("Failed to read to_remap BAM: {e}"))
+        })?;
+        if record.is_secondary() || record.is_supplementary() {
+            continue;
+        }
+        let entry = singles.entry(record.qname().to_vec()).or_default();
+        let rg = match record.aux(b"RG") {
+            Ok(bam::record::Aux::String(value)) => Some(value.as_bytes().to_vec()),
+            Err(rust_htslib::errors::Error::BamAuxTagNotFound) => None,
+            _ => {
+                entry.ambiguous = true;
+                None
+            }
+        };
+        if entry.seen && entry.read_group != rg {
+            entry.ambiguous = true;
+        }
+        if !entry.seen {
+            entry.read_group = rg;
+            entry.seen = true;
+        }
+        if record.is_unmapped()
+            || record.is_paired()
+            || record.tid() < 0
+            || record.tid() >= target_count
+        {
+            entry.ambiguous = true;
+            continue;
+        }
+        if entry.tid.replace(record.tid()).is_some() {
+            entry.ambiguous = true;
+        }
+    }
+    Ok((singles, refs))
+}
+
+fn filter_bam_wasp_single(
+    to_remap_bam: String,
+    remapped_bam: String,
+    remap_keep_bam: String,
+    keep_read_file: Option<String>,
+    threads: usize,
+    same_locus_slop: i64,
+    expected_map: Option<FxHashMap<Vec<u8>, (i64, i64)>>,
+) -> PyResult<(u64, u64, u64)> {
+    let (original_singles, original_refs) = original_single_identities(&to_remap_bam, threads)?;
+
+    let mut keep_set: FxHashSet<Vec<u8>> = FxHashSet::default();
+    let mut pos_map: FxHashMap<Vec<u8>, (i64, i64)> = FxHashMap::default(); // (pos1, slop)
+    let mut remaining: FxHashMap<Vec<u8>, i64> = FxHashMap::default();
+    let mut seen_copies: FxHashSet<Vec<u8>> = FxHashSet::default();
+    let mut removed_moved: u64 = 0;
+
+    let mut remapped_reader = bam::Reader::from_path(&remapped_bam).map_err(|e| {
+        PyErr::new::<pyo3::exceptions::PyIOError, _>(format!("Failed to open remapped BAM: {e}"))
+    })?;
+    if threads > 1 {
+        let _ = remapped_reader.set_threads(threads);
+    }
+
+    let remapped_refs = reference_dictionary(remapped_reader.header())?;
+    let mut canonical_tids = vec![None; remapped_reader.header().target_count() as usize];
+    for (name, (tid, length)) in remapped_refs {
+        if let Some(&(original_tid, original_length)) = original_refs.get(&name) {
+            if length == original_length {
+                canonical_tids[tid as usize] = Some(original_tid);
+            }
+        }
+    }
+    let canonical_tid = |tid: i32| -> Option<i32> {
+        usize::try_from(tid)
+            .ok()
+            .and_then(|idx| canonical_tids.get(idx))
+            .copied()
+            .flatten()
+    };
+
+    for rec_res in remapped_reader.records() {
+        let rec = match rec_res {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        if rec.is_secondary() || rec.is_supplementary() {
+            continue;
+        }
+        if rec.is_unmapped() || rec.is_paired() {
+            continue;
+        }
+
+        let qname = rec.qname();
+        let wasp_info = match parse_wasp_name(qname) {
+            Some(info) => info,
+            None => continue,
+        };
+        let name = wasp_info.orig_name;
+        let total = wasp_info.total_seqs;
+        if total <= 0 {
+            continue;
+        }
+
+        // Duplicate primary alignment for the exact same swapped child QNAME fails closed
+        if !seen_copies.insert(qname.to_vec()) {
+            if keep_set.remove(name) {
+                removed_moved += 1;
+            }
+            continue;
+        }
+
+        let dyn_slop = if same_locus_slop > 0 {
+            same_locus_slop
+        } else {
+            wasp_info.delta1
+        }
+        .max(0);
+
+        if !pos_map.contains_key(name) {
+            let owned = name.to_vec();
+            pos_map.insert(owned.clone(), (wasp_info.pos1, dyn_slop));
+            remaining.insert(owned.clone(), total);
+            keep_set.insert(owned);
+        } else if !keep_set.contains(name) {
+            continue;
+        }
+
+        if let Some(rem) = remaining.get_mut(name) {
+            *rem -= 1;
+        }
+
+        let contig_matches = original_singles.get(name).is_some_and(|orig| {
+            !orig.ambiguous && orig.tid.is_some() && canonical_tid(rec.tid()) == orig.tid
+        });
+        if !contig_matches {
+            keep_set.remove(name);
+            removed_moved += 1;
+            continue;
+        }
+
+        let rec_pos = rec.pos();
+        if let Some(&(exp_pos1, slop)) = pos_map.get(name) {
+            let matches = expected_map
+                .as_ref()
+                .and_then(|m| m.get(qname))
+                .map(|(e1, _)| rec_pos == *e1)
+                .unwrap_or_else(|| (rec_pos - exp_pos1).abs() <= slop);
+            if !matches {
+                keep_set.remove(name);
+                removed_moved += 1;
+                continue;
+            }
+        }
+    }
+
+    let missing_count = remaining.values().filter(|&&count| count != 0).count() as u64;
+    if missing_count > 0 {
+        for (name, &count) in &remaining {
+            if count != 0 {
+                keep_set.remove(name);
+            }
+        }
+    }
+
+    if let Some(path) = keep_read_file.as_ref() {
+        let mut file = std::fs::File::create(path).map_err(|e| {
+            PyErr::new::<pyo3::exceptions::PyIOError, _>(format!(
+                "Failed to create keep_read_file: {e}"
+            ))
+        })?;
+        for name in keep_set.iter() {
+            use std::io::Write;
+            file.write_all(name)
+                .and_then(|_| file.write_all(b"\n"))
+                .map_err(|e| {
+                    PyErr::new::<pyo3::exceptions::PyIOError, _>(format!(
+                        "Failed to write keep_read_file: {e}"
+                    ))
+                })?;
+        }
+    }
+
+    let mut to_reader = bam::Reader::from_path(&to_remap_bam).map_err(|e| {
+        PyErr::new::<pyo3::exceptions::PyIOError, _>(format!("Failed to open to_remap BAM: {e}"))
+    })?;
+    if threads > 1 {
+        let _ = to_reader.set_threads(threads);
+    }
+    let header = bam::Header::from_template(to_reader.header());
+    let mut writer =
+        Writer::from_path(&remap_keep_bam, &header, bam::Format::Bam).map_err(|e| {
+            PyErr::new::<pyo3::exceptions::PyIOError, _>(format!(
+                "Failed to create remap_keep_bam: {e}"
+            ))
+        })?;
+    if threads > 1 {
+        let _ = writer.set_threads(threads);
+    }
+
+    let mut kept_written: u64 = 0;
+    for rec_res in to_reader.records() {
+        let rec = match rec_res {
+            Ok(r) => r,
+            Err(_) => continue,
+        };
+        if rec.is_secondary() || rec.is_supplementary() {
+            continue;
+        }
+        if keep_set.contains(rec.qname()) {
+            writer.write(&rec).map_err(|e| {
+                PyErr::new::<pyo3::exceptions::PyIOError, _>(format!("Write failed: {e}"))
+            })?;
+            kept_written += 1;
+        }
+    }
+
+    Ok((kept_written, removed_moved, missing_count))
+}
+
 fn eligible_remapped_read(read: &bam::Record) -> bool {
     !read.is_unmapped()
         && read.is_proper_pair()
@@ -223,7 +482,7 @@ fn positions_match(rec_pos: i64, mate_pos: i64, exp_pos1: i64, exp_pos2: i64, sl
 /// - Writes a filtered BAM from the original `to_remap_bam` containing only kept read names
 /// Returns (kept_reads, removed_moved, removed_missing)
 #[pyfunction]
-#[pyo3(signature = (to_remap_bam, remapped_bam, remap_keep_bam, keep_read_file=None, threads=1, same_locus_slop=0, expected_sidecar=None))]
+#[pyo3(signature = (to_remap_bam, remapped_bam, remap_keep_bam, keep_read_file=None, threads=1, same_locus_slop=0, expected_sidecar=None, is_paired=None))]
 pub fn filter_bam_wasp(
     to_remap_bam: String,
     remapped_bam: String,
@@ -232,6 +491,7 @@ pub fn filter_bam_wasp(
     threads: usize,
     same_locus_slop: i64,
     expected_sidecar: Option<String>,
+    is_paired: Option<bool>,
 ) -> PyResult<(u64, u64, u64)> {
     // Allow env override when Python binding lacks expected_sidecar kwarg
     let expected_sidecar = expected_sidecar.or_else(|| {
@@ -293,6 +553,22 @@ pub fn filter_bam_wasp(
         } else {
             None
         };
+
+    let effective_paired = match is_paired {
+        Some(flag) => flag,
+        None => detect_bam_is_paired(&to_remap_bam)?,
+    };
+    if !effective_paired {
+        return filter_bam_wasp_single(
+            to_remap_bam,
+            remapped_bam,
+            remap_keep_bam,
+            keep_read_file,
+            threads,
+            same_locus_slop,
+            expected_map,
+        );
+    }
 
     let (original_pairs, original_refs) = original_identities(&to_remap_bam, threads)?;
 
@@ -593,6 +869,7 @@ mod tests {
                 None,
                 1,
                 0,
+                None,
                 None,
             )
             .unwrap();

@@ -790,6 +790,140 @@ fn process_read_pair_multi<W: Write>(
     Ok(())
 }
 
+/// Remap single-end reads for a chromosome with multi-sample support (Commit A4)
+pub fn swap_alleles_for_chrom_multi_single(
+    bam_path: &str,
+    variants: &MultiSampleVariants,
+    chrom: &str,
+    out_fq: &str,
+    max_seqs: usize,
+) -> Result<MultiSampleRemapStats> {
+    use rustc_hash::FxHashSet;
+
+    let mut bam = bam::IndexedReader::from_path(bam_path).context("Failed to open BAM file")?;
+    bam.set_threads(2).ok();
+
+    let mut stats = MultiSampleRemapStats::default();
+    let header = bam.header().clone();
+    let tid = match header.tid(chrom.as_bytes()) {
+        Some(t) => t,
+        None => return Ok(stats),
+    };
+    bam.fetch(tid as i32)
+        .context("Failed to fetch chromosome")?;
+
+    let fq_file = std::fs::File::create(out_fq).context("Failed to create single-end FASTQ")?;
+    let mut fq_writer = BufWriter::with_capacity(1024 * 1024, fq_file);
+
+    let mut seen_qnames: FxHashSet<Vec<u8>> = FxHashSet::default();
+    let mut corrupt_qnames: FxHashSet<Vec<u8>> = FxHashSet::default();
+    let mut staged: FxHashMap<Vec<u8>, Vec<(String, Vec<u8>, Vec<u8>, bool)>> = FxHashMap::default();
+
+    for result in bam.records() {
+        let read = result.context("Failed to read BAM record")?;
+        if read.is_secondary() || read.is_supplementary() {
+            stats.reads_discarded += 1;
+            continue;
+        }
+        if read.is_unmapped() || read.is_paired() {
+            stats.reads_discarded += 1;
+            continue;
+        }
+        let qname_slice = read.qname();
+        if corrupt_qnames.contains(qname_slice) {
+            stats.reads_discarded += 1;
+            continue;
+        }
+        if seen_qnames.contains(qname_slice) {
+            if let Some(prev) = staged.remove(qname_slice) {
+                stats.haplotypes_generated = stats.haplotypes_generated.saturating_sub(prev.len());
+                stats.pairs_processed = stats.pairs_processed.saturating_sub(1);
+            }
+            corrupt_qnames.insert(qname_slice.to_vec());
+            stats.reads_discarded += 2;
+            continue;
+        }
+        let read_name = qname_slice.to_vec();
+        seen_qnames.insert(read_name.clone());
+        stats.pairs_processed += 1;
+
+        let read_variants = match variants.get(qname_slice) {
+            Some(v) if !v.is_empty() => v,
+            _ => continue,
+        };
+        stats.pairs_with_variants += 1;
+
+        let all_variants: Vec<&VariantSpanMulti> = read_variants.iter().collect();
+        let columns = generate_unique_haplotype_columns(&all_variants);
+        let orig_seq = read.seq().as_bytes();
+        let (left, right) = cigar_utils::build_ref2query_maps(&read);
+        let mut sorted = all_variants.clone();
+        sorted.sort_by_key(|v| v.vcf_start);
+
+        let mut haps_to_write = Vec::new();
+        let mut aborted = false;
+        for (column, _) in columns.into_iter().take(max_seqs) {
+            let alleles: Vec<String> = sorted
+                .iter()
+                .map(|variant| {
+                    let pair = &variant.sample_alleles[column / 2];
+                    if column % 2 == 0 {
+                        pair.0.clone()
+                    } else {
+                        pair.1.clone()
+                    }
+                })
+                .collect();
+            match apply_allele_substitutions_cigar_aware(
+                &orig_seq,
+                read.qual(),
+                &sorted,
+                &alleles,
+                &left,
+                &right,
+            ) {
+                Ok((h_seq, h_qual)) => {
+                    if h_seq != orig_seq {
+                        haps_to_write.push((h_seq, h_qual));
+                    }
+                }
+                Err(_) => {
+                    aborted = true;
+                    break;
+                }
+            }
+        }
+        if aborted || haps_to_write.is_empty() {
+            continue;
+        }
+
+        let r_pos = read.pos() as u32;
+        let write_total = haps_to_write.len();
+        let is_rev = read.is_reverse();
+        let mut entries = Vec::with_capacity(write_total);
+        for (idx, (h_seq, h_qual)) in haps_to_write.into_iter().enumerate() {
+            stats.haplotypes_generated += 1;
+            let new_name = format!(
+                "{}_WASP_{}_0_{}_{}",
+                String::from_utf8_lossy(&read_name),
+                r_pos,
+                idx + 1,
+                write_total
+            );
+            entries.push((new_name, h_seq, h_qual, is_rev));
+        }
+        staged.insert(read_name, entries);
+    }
+
+    for (_qn, entries) in staged {
+        for (new_name, h_seq, h_qual, is_rev) in entries {
+            write_oriented_fastq_record(&mut fq_writer, &new_name, &h_seq, &h_qual, is_rev)?;
+        }
+    }
+    fq_writer.flush()?;
+    Ok(stats)
+}
+
 fn write_oriented_fastq_record<W: Write>(
     writer: &mut BufWriter<W>,
     name: &str,
