@@ -193,6 +193,19 @@ merge code, or publish artifacts. Maintenance failures require review; additiona
 agent tooling must use scoped credentials and cannot inherit publication access.
 The maintenance workflow does not configure an autonomous fixer.
 
+Legacy CPU Compatibility and Native HTSlib Auditing
+---------------------------------------------------
+
+On older x86-64 HPC compute nodes lacking AVX2/BMI2/FMA instructions, install
+the optional ``legacy-cpu`` extra (``pip install "wasp2[legacy-cpu]"``) so
+``polars-lts-cpu`` is used instead of the AVX2-requiring default Polars build.
+Run ``python scripts/check_cpu_and_polars_compat.py`` on target compute nodes
+to verify CPU ISA and Polars compatibility before batch execution.
+
+To audit the exact linked C HTSlib versions embedded across ``wasp2_rust``,
+``pysam``, ``cyvcf2``, and CLI binaries (``samtools``, ``bcftools``), run
+``python scripts/audit_linked_native_htslib.py``.
+
 See `CONTRIBUTING.md <https://github.com/mcvickerlab/WASP2/blob/dev/CONTRIBUTING.md>`_
 for contribution details. Report problems using the
 `issue forms <https://github.com/mcvickerlab/WASP2/issues/new/choose>`_.

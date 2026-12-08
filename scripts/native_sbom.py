@@ -47,7 +47,7 @@ def _source_components(manifest: Path) -> list[dict]:
         name = record.get("name")
         if (
             not isinstance(name, str)
-            or name not in {"htslib", "samtools", "bcftools"}
+            or name not in {"htslib", "samtools", "bcftools", "bowtie2"}
             or name in names
         ):
             raise ValueError("native manifest has an unexpected or duplicate component")
@@ -58,7 +58,10 @@ def _source_components(manifest: Path) -> list[dict]:
         url = record.get("url")
         if not isinstance(url, str) or urlsplit(url).scheme != "https" or not urlsplit(url).netloc:
             raise ValueError(f"{name}: source URL must be HTTPS")
-        component = _component(name, record.get("version"), "source", "source manifest")
+        if name == "bowtie2":
+            component = _component(name, record.get("version"), "upstream-binary", "distribution manifest")
+        else:
+            component = _component(name, record.get("version"), "source", "source manifest")
         component["externalReferences"] = [
             {
                 "type": "distribution",
@@ -67,7 +70,7 @@ def _source_components(manifest: Path) -> list[dict]:
             }
         ]
         components.append(component)
-    if names != {"htslib", "samtools", "bcftools"}:
+    if not {"htslib", "samtools", "bcftools"}.issubset(names):
         raise ValueError("native manifest must inventory htslib, samtools, and bcftools")
     return components
 

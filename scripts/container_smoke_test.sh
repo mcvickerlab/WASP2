@@ -182,6 +182,16 @@ for tool in samtools bcftools bedtools bwa; do
 done
 echo ""
 
+# Check the installed image's Bowtie2 loader and release.
+if [[ -f /opt/wasp2/native-sources.json ]]; then
+    python - <<'PYBOWTIE'
+import subprocess
+for tool in ("bowtie2", "bowtie2-build"):
+    output = subprocess.check_output([tool, "--version"], text=True)
+    assert output.splitlines()[0].split()[-1] == "2.5.5", output
+PYBOWTIE
+fi
+
 # Exercise the original ATAC failure: reordered columns, nonnumeric region IDs,
 # and both phase orientations. Compare phased and unphased CLI runs to catch
 # silently ignored --phased as well as positional parsing and ignored grouping.
@@ -307,6 +317,21 @@ for key in ("remap_fq1", "remap_fq2"):
     assert len({r.name for r in records}) == len(records)
 print("  PASS: nonempty paired swapped FASTQs and remap BAM")
 PYMAPPING
+if [[ -f /opt/wasp2/native-sources.json ]]; then
+    bowtie2-build --quiet "$TMP_DIR/reference.fa" "$TMP_DIR/bt2-smoke"
+    bowtie2 --end-to-end --very-sensitive --seed 17 --no-mixed --no-discordant -k 2 \
+        -x "$TMP_DIR/bt2-smoke" -1 "$TMP_DIR/mapping_swapped_alleles_r1.fq" \
+        -2 "$TMP_DIR/mapping_swapped_alleles_r2.fq" | samtools view -b -o "$TMP_DIR/bt2-remapped.bam"
+    python - "$TMP_DIR/bt2-remapped.bam" <<'PYBOWTIEMAP'
+import sys
+import pysam
+with pysam.AlignmentFile(sys.argv[1]) as bam:
+    primary = [r for r in bam if not r.is_secondary and not r.is_supplementary]
+assert len(primary) == 2 and primary[0].query_name == primary[1].query_name
+assert all(r.is_proper_pair and not r.is_unmapped and r.reference_name == "chr_smoke" for r in primary)
+assert {(r.is_read1, r.is_reverse, r.reference_start) for r in primary} == {(True, False, 250), (False, True, 450)}
+PYBOWTIEMAP
+fi
 bwa index "$TMP_DIR/reference.fa"
 bwa mem -I 300,10,350,250 "$TMP_DIR/reference.fa" "$TMP_DIR/mapping_swapped_alleles_r1.fq" \
     "$TMP_DIR/mapping_swapped_alleles_r2.fq" | samtools sort -o "$TMP_DIR/remapped.bam"

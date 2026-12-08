@@ -73,6 +73,8 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
     libbz2-dev liblzma-dev zlib1g-dev libcurl4-openssl-dev libssl-dev \
     libdeflate-dev libncurses-dev libgsl-dev \
     && rm -rf /var/lib/apt/lists/*
+COPY scripts/install_bowtie2_release.py /tmp/install_bowtie2_release.py
+RUN python3 /tmp/install_bowtie2_release.py /opt/wasp2/bowtie2
 COPY scripts/build_hts_tools.sh /tmp/build_hts_tools.sh
 RUN bash /tmp/build_hts_tools.sh
 
@@ -124,7 +126,8 @@ RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
 
 COPY --from=hts-tools-builder /opt/wasp2/hts-tools/ /opt/wasp2/hts-tools/
 COPY --from=hts-tools-builder /opt/wasp2/native-sources.json /opt/wasp2/native-sources.json
-ENV PATH="/opt/wasp2/hts-tools/bin:${PATH}"
+COPY --from=hts-tools-builder /opt/wasp2/bowtie2/ /opt/wasp2/bowtie2/
+ENV PATH="/opt/wasp2/bowtie2/bin:/opt/wasp2/hts-tools/bin:${PATH}"
 RUN printf '%s\n' /opt/wasp2/hts-tools/lib > /etc/ld.so.conf.d/wasp2-hts.conf \
     && ldconfig
 

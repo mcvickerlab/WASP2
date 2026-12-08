@@ -105,6 +105,11 @@ plink = [
 cyvcf2 = [
     "cyvcf2>=0.31.0",
 ]
+# Optional compatibility extra for older x86_64 CPUs lacking AVX2/BMI2 (e.g., Intel Ivy Bridge
+# SGE compute nodes; replaces GitHub PR #117 cleanly without breaking default modern builds).
+legacy-cpu = [
+    "polars-lts-cpu>=1.0.0,<2.0",
+]
 
 [project.scripts]
 wasp2-count = "counting.__main__:app"

@@ -73,6 +73,9 @@ components = [
     }
     for name, checksum in zip(("htslib", "samtools", "bcftools"), checksums, strict=True)
 ]
+bowtie2 = Path("/opt/wasp2/bowtie2/distribution.json")
+if bowtie2.is_file():
+    components.append(json.loads(bowtie2.read_text()))
 Path("/opt/wasp2/native-sources.json").write_text(
     json.dumps({"components": components}, indent=2) + "\n"
 )
