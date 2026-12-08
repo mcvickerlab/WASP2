@@ -174,7 +174,10 @@ def sha256_file(path: str | Path) -> str:
                 _LARGE_FILE_SHA256_CACHE[key] = cached_hex
                 return cached_hex
         with p.open("rb") as handle:
-            digest = hashlib.file_digest(handle, "sha256").hexdigest()
+            hasher = hashlib.sha256()
+            for chunk in iter(lambda: handle.read(1 << 20), b""):
+                hasher.update(chunk)
+            digest = hasher.hexdigest()
         _LARGE_FILE_SHA256_CACHE[key] = digest
         try:
             sidecar.write_text(digest, encoding="ascii")
@@ -182,7 +185,10 @@ def sha256_file(path: str | Path) -> str:
             pass
         return digest
     with p.open("rb") as handle:
-        return hashlib.file_digest(handle, "sha256").hexdigest()
+        hasher = hashlib.sha256()
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            hasher.update(chunk)
+        return hasher.hexdigest()
 
 
 def normalize_variant_mode(variants_mode: str | None) -> str:
