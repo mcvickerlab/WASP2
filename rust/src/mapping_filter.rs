@@ -6,6 +6,94 @@ use std::io::{BufRead, BufReader};
 /// Mate identity is retained so duplicate alignments cannot complete a pair.
 struct BufferedRead {
     first_in_template: bool,
+    tid: i32,
+    pos: i64,
+    mtid: i32,
+    mpos: i64,
+}
+
+#[derive(Default)]
+struct OriginalPair {
+    tids: [Option<i32>; 2],
+    read_group: Option<Vec<u8>>,
+    seen: bool,
+    ambiguous: bool,
+}
+
+/// Reference IDs are local to a BAM header. Reject ambiguous dictionaries rather
+/// than choosing one occurrence of a reference name.
+fn reference_dictionary(header: &bam::HeaderView) -> PyResult<FxHashMap<Vec<u8>, (i32, u64)>> {
+    let mut refs = FxHashMap::default();
+    for (tid, name) in header.target_names().iter().enumerate() {
+        let length = header.target_len(tid as u32).unwrap_or(0);
+        if name.is_empty()
+            || length == 0
+            || refs.insert(name.to_vec(), (tid as i32, length)).is_some()
+        {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "BAM reference names must be unique and have positive lengths",
+            ));
+        }
+    }
+    Ok(refs)
+}
+
+/// The remapped QNAME does not encode RG, so colliding original QNAMEs cannot
+/// safely be disambiguated. Store only compact original-header IDs per mate.
+fn original_identities(
+    path: &str,
+    threads: usize,
+) -> PyResult<(
+    FxHashMap<Vec<u8>, OriginalPair>,
+    FxHashMap<Vec<u8>, (i32, u64)>,
+)> {
+    let mut reader = bam::Reader::from_path(path).map_err(|e| {
+        pyo3::exceptions::PyIOError::new_err(format!("Failed to open to_remap BAM: {e}"))
+    })?;
+    if threads > 1 {
+        let _ = reader.set_threads(threads);
+    }
+    let refs = reference_dictionary(reader.header())?;
+    let target_count = reader.header().target_count() as i32;
+    let mut pairs: FxHashMap<Vec<u8>, OriginalPair> = FxHashMap::default();
+    for record in reader.records() {
+        let record = record.map_err(|e| {
+            pyo3::exceptions::PyIOError::new_err(format!("Failed to read to_remap BAM: {e}"))
+        })?;
+        if record.is_secondary() || record.is_supplementary() {
+            continue;
+        }
+        let pair = pairs.entry(record.qname().to_vec()).or_default();
+        let rg = match record.aux(b"RG") {
+            Ok(bam::record::Aux::String(value)) => Some(value.as_bytes().to_vec()),
+            Err(rust_htslib::errors::Error::BamAuxTagNotFound) => None,
+            _ => {
+                pair.ambiguous = true;
+                None
+            }
+        };
+        if pair.seen && pair.read_group != rg {
+            pair.ambiguous = true;
+        }
+        if !pair.seen {
+            pair.read_group = rg;
+            pair.seen = true;
+        }
+        if record.is_unmapped()
+            || !record.is_paired()
+            || record.is_first_in_template() == record.is_last_in_template()
+            || record.tid() < 0
+            || record.tid() >= target_count
+        {
+            pair.ambiguous = true;
+            continue;
+        }
+        let mate = usize::from(!record.is_first_in_template());
+        if pair.tids[mate].replace(record.tid()).is_some() {
+            pair.ambiguous = true;
+        }
+    }
+    Ok((pairs, refs))
 }
 
 fn eligible_remapped_read(read: &bam::Record) -> bool {
@@ -206,6 +294,8 @@ pub fn filter_bam_wasp(
             None
         };
 
+    let (original_pairs, original_refs) = original_identities(&to_remap_bam, threads)?;
+
     // Track expected positions and remaining remapped copies
     let mut keep_set: FxHashSet<Vec<u8>> = FxHashSet::default();
     let mut pos_map: FxHashMap<Vec<u8>, ExpectedPos> = FxHashMap::default();
@@ -223,6 +313,23 @@ pub fn filter_bam_wasp(
     if threads > 1 {
         let _ = remapped_reader.set_threads(threads);
     }
+
+    let remapped_refs = reference_dictionary(remapped_reader.header())?;
+    let mut canonical_tids = vec![None; remapped_reader.header().target_count() as usize];
+    for (name, (tid, length)) in remapped_refs {
+        if let Some(&(original_tid, original_length)) = original_refs.get(&name) {
+            if length == original_length {
+                canonical_tids[tid as usize] = Some(original_tid);
+            }
+        }
+    }
+    let canonical_tid = |tid: i32| -> Option<i32> {
+        usize::try_from(tid)
+            .ok()
+            .and_then(|idx| canonical_tids.get(idx))
+            .copied()
+            .flatten()
+    };
 
     for rec_res in remapped_reader.records() {
         let rec = match rec_res {
@@ -259,7 +366,6 @@ pub fn filter_bam_wasp(
 
         // Buffer records until both mates arrive (like Python's paired_read_gen)
         let rec_pos = rec.pos();
-        let mate_pos = rec.mpos();
 
         if let Some(first) = read_buffer.get(qname) {
             if first.first_in_template == rec.is_first_in_template() {
@@ -270,13 +376,17 @@ pub fn filter_bam_wasp(
                 qname.to_vec(),
                 BufferedRead {
                     first_in_template: rec.is_first_in_template(),
+                    tid: rec.tid(),
+                    pos: rec.pos(),
+                    mtid: rec.mtid(),
+                    mpos: rec.mpos(),
                 },
             );
             continue;
         }
 
         // Second mate arrived - now we have a complete pair, process it
-        let _first_read = read_buffer.remove(qname).unwrap();
+        let first_read = read_buffer.remove(qname).unwrap();
         completed_copies.insert(qname.to_vec());
 
         // Initialize tracking for this original read name if not seen
@@ -301,6 +411,27 @@ pub fn filter_bam_wasp(
         if let Some(rem) = remaining.get_mut(name) {
             *rem -= 1;
         }
+
+        // Compare each actual alignment against its original mate's reference.
+        // Never trust RNEXT/PNEXT as a substitute for the buffered alignment.
+        let contigs_match = original_pairs.get(name).is_some_and(|original| {
+            !original.ambiguous
+                && original.tids.iter().all(Option::is_some)
+                && canonical_tid(first_read.tid)
+                    == original.tids[usize::from(!first_read.first_in_template)]
+                && canonical_tid(rec.tid())
+                    == original.tids[usize::from(!rec.is_first_in_template())]
+        });
+        let reciprocal = first_read.mtid == rec.tid()
+            && rec.mtid() == first_read.tid
+            && first_read.mpos == rec.pos()
+            && rec.mpos() == first_read.pos;
+        if !contigs_match || !reciprocal {
+            keep_set.remove(name);
+            removed_moved += 1;
+            continue;
+        }
+        let mate_pos = first_read.pos;
 
         // Check if the remapped position matches original coordinates (mate order agnostic)
         // For indels, allow slop tolerance to handle micro-homology shifts
