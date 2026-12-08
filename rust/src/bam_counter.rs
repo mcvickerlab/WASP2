@@ -1,9 +1,39 @@
+#![forbid(unsafe_code)]
 use pyo3::prelude::*;
 use pyo3::types::{PyList, PyTuple};
 use rayon::prelude::*;
-use rust_htslib::{bam, bam::ext::BamRecordExtensions, bam::Read as BamRead};
+use rust_htslib::{
+    bam,
+    bam::ext::BamRecordExtensions,
+    bam::record::{Aux, Cigar},
+    bam::Read as BamRead,
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::path::Path;
+
+#[inline]
+pub(crate) fn record_ws_is_zero(record: &bam::Record) -> bool {
+    matches!(
+        record.aux(b"WS"),
+        Ok(Aux::I8(0) | Aux::U8(0) | Aux::I16(0) | Aux::U16(0) | Aux::I32(0) | Aux::U32(0))
+    )
+}
+
+#[inline]
+pub(crate) fn extract_wi_wa_call<'a>(record: &'a bam::Record, target_lid: &str) -> Option<&'a str> {
+    let Ok(Aux::String(wi_s)) = record.aux(b"WI") else {
+        return None;
+    };
+    let Ok(Aux::String(wa_s)) = record.aux(b"WA") else {
+        return None;
+    };
+    for (lid, call_s) in wi_s.split(',').zip(wa_s.split(',')) {
+        if lid == target_lid && (call_s == "REF" || call_s == "ALT") {
+            return Some(call_s);
+        }
+    }
+    None
+}
 
 /// BAM allele counter preserving archived Python SNP encounter order.
 #[pyclass]
@@ -110,15 +140,8 @@ impl BamCounter {
 
         // Process chromosomes in parallel if threads > 1
         if threads > 1 {
-            // Set thread pool size
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .build()
-                .map_err(|e| {
-                    PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                        "Failed to create thread pool: {e}"
-                    ))
-                })?
+            crate::combinatorics_cli::shared_rayon_pool(threads)
+                .map_err(PyErr::new::<pyo3::exceptions::PyRuntimeError, _>)?
                 .install(|| {
                     // Process chromosomes in parallel
                     let partial_results: Result<Vec<_>, _> = grouped
@@ -175,6 +198,8 @@ impl BamCounter {
         let mut bam = bam::IndexedReader::from_path(&self.bam_path).map_err(|e| {
             PyErr::new::<pyo3::exceptions::PyIOError, _>(format!("Failed to open BAM: {e}"))
         })?;
+        let has_comb_provenance = std::str::from_utf8(bam.header().as_bytes())
+            .is_ok_and(|h| h.contains("wasp2_combinatorics_provenance:"));
 
         let mut seen_reads: FxHashSet<Vec<u8>> = FxHashSet::default();
         let total_variants: usize = regions.len();
@@ -246,6 +271,38 @@ impl BamCounter {
                 continue;
             }
 
+            // Native `WI`/`WA` combinatorics tag fast path:
+            if matches!(record.aux(b"WI"), Ok(Aux::String(_))) {
+                let mut best_cert: Option<(usize, &str)> = None;
+                for (enc_idx, region) in regions.iter() {
+                    let lid = format!(
+                        "{}:{}:{}:{}",
+                        chrom, region.pos, region.ref_allele, region.alt_allele
+                    );
+                    if let Some(call_s) = extract_wi_wa_call(&record, &lid) {
+                        if best_cert.is_none_or(|(b_idx, _)| *enc_idx < b_idx) {
+                            best_cert = Some((*enc_idx, call_s));
+                        }
+                    }
+                }
+                if let Some((enc_idx, call_s)) = best_cert {
+                    let entry_counts = counts.entry(enc_idx).or_insert((0, 0, 0));
+                    if call_s == "REF" {
+                        entry_counts.0 += 1;
+                    } else {
+                        entry_counts.1 += 1;
+                    }
+                    seen_reads.insert(qname);
+                }
+                continue;
+            }
+            if record_ws_is_zero(&record) {
+                continue;
+            }
+            if has_comb_provenance && regions.iter().all(|(_, r)| !r.is_snp()) {
+                continue;
+            }
+
             // Find earliest-overlap SNP by encounter index
             let mut best: Option<(usize, &Region, usize, u32)> = None; // (encounter_idx, region, qpos, pos1)
             for pair in record.aligned_pairs() {
@@ -257,6 +314,9 @@ impl BamCounter {
                 let pos1 = (rpos as u32).saturating_add(1);
                 if let Some(list) = pos_map.get(&pos1) {
                     for (enc_idx, region) in list {
+                        if has_comb_provenance && !region.is_snp() {
+                            continue;
+                        }
                         if let Some((best_idx, _, _, _)) = best {
                             if *enc_idx >= best_idx {
                                 continue;
@@ -404,6 +464,22 @@ impl BamCounter {
                 let record = record.map_err(|e| {
                     PyErr::new::<pyo3::exceptions::PyIOError, _>(format!("Failed to read BAM: {e}"))
                 })?;
+                if record_ws_is_zero(&record) {
+                    let lid = format!(
+                        "{}:{}:{}:{}",
+                        chrom, region.pos, region.ref_allele, region.alt_allele
+                    );
+                    if let Some(call_s) = extract_wi_wa_call(&record, &lid) {
+                        if seen_reads.insert(record.qname().to_vec()) {
+                            if call_s == "REF" {
+                                site_counts.0 += 1;
+                            } else {
+                                site_counts.1 += 1;
+                            }
+                        }
+                    }
+                    continue;
+                }
                 // Python consumes the name before looking for an aligned base,
                 // even when the fetched record has a deletion or reference skip here.
                 if !seen_reads.insert(record.qname().to_vec()) {
@@ -515,9 +591,257 @@ fn parse_debug_sites() -> FxHashMap<(String, u32), usize> {
     }
     map
 }
+
+/// Pure-Rust streaming `<wasp_filt.bam>` harvester for `wasp2-count count-variants --variants {indel, joint}`.
+/// Preserves 100% bit-identical semantics to `combinatorics_indels.py` lines 2154-2197:
+/// 1. Extracts `(locus_id, qname, call, is_1a)` from `WI`/`WA`/`WC` tags on primary mapped records,
+/// 2. Extracts `(locus_id, qname, call)` for pure-SNV sites (`WS != 0`) via direct CIGAR `M/=/X` walk.
+#[pyfunction]
+#[pyo3(signature = (bam_path, valid_target_lids, pure_snvs, is_joint=false, threads=1))]
+pub fn harvest_combinatorics_bam_tags_py(
+    py: Python<'_>,
+    bam_path: &str,
+    valid_target_lids: Vec<String>,
+    pure_snvs: Vec<(String, u32, String, String, String)>,
+    is_joint: bool,
+    threads: usize,
+) -> PyResult<(
+    Vec<(String, String, String, bool)>,
+    Vec<(String, String, String)>,
+)> {
+    let valid_set: FxHashSet<String> = valid_target_lids.into_iter().collect();
+    let bam_s = bam_path.to_string();
+
+    py.detach(|| -> PyResult<_> {
+        let mut reader = bam::Reader::from_path(&bam_s).map_err(|e| {
+            PyErr::new::<pyo3::exceptions::PyIOError, _>(format!("Failed to open BAM {bam_s}: {e}"))
+        })?;
+        let bgzf_t = threads.clamp(1, 4);
+        if bgzf_t > 1 {
+            let _ = reader.set_threads(bgzf_t);
+        }
+
+        // Map `(tid, pos1)` -> `(locus_id, ref_byte, alt_byte)` for O(1) CIGAR run lookups:
+        let mut snvs_by_tid: FxHashMap<i32, FxHashMap<u32, (String, u8, u8)>> =
+            FxHashMap::default();
+        if is_joint && !pure_snvs.is_empty() {
+            let hdr = reader.header().clone();
+            for (ch, pos1, lid, ref_s, alt_s) in pure_snvs {
+                if let Some(tid_u32) = hdr.tid(ch.as_bytes()) {
+                    if let (Some(&rb), Some(&ab)) =
+                        (ref_s.as_bytes().first(), alt_s.as_bytes().first())
+                    {
+                        snvs_by_tid.entry(tid_u32 as i32).or_default().insert(
+                            pos1,
+                            (lid, rb.to_ascii_uppercase(), ab.to_ascii_uppercase()),
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut certified: FxHashMap<(String, String), (bool, bool)> = FxHashMap::default(); // (is_alt, is_1a)
+        let mut pure_snv_calls: FxHashMap<(String, String), bool> = FxHashMap::default(); // is_alt
+        let mut record = bam::Record::new();
+
+        while let Some(res) = reader.read(&mut record) {
+            let () = res.map_err(|e| {
+                PyErr::new::<pyo3::exceptions::PyIOError, _>(format!("Failed reading BAM: {e}"))
+            })?;
+            if record.is_unmapped() || record.is_secondary() || record.is_supplementary() {
+                continue;
+            }
+            let qn_bytes = record.qname();
+            if qn_bytes.is_empty() {
+                continue;
+            }
+            let Ok(qn_str) = std::str::from_utf8(qn_bytes) else {
+                continue;
+            };
+
+            if let (Ok(Aux::String(wi_s)), Ok(Aux::String(wa_s))) =
+                (record.aux(b"WI"), record.aux(b"WA"))
+            {
+                if let Ok(Aux::String(wc_s)) = record.aux(b"WC") {
+                    for ((lid, call_s), c1a_s) in
+                        wi_s.split(',').zip(wa_s.split(',')).zip(wc_s.split(','))
+                    {
+                        if (call_s == "REF" || call_s == "ALT") && valid_set.contains(lid) {
+                            let is_alt = call_s == "ALT";
+                            let is_1a = c1a_s == "1";
+                            let key = (lid.to_string(), qn_str.to_string());
+                            certified
+                                .entry(key)
+                                .and_modify(|e| e.1 = e.1 || is_1a)
+                                .or_insert((is_alt, is_1a));
+                        }
+                    }
+                } else {
+                    for (lid, call_s) in wi_s.split(',').zip(wa_s.split(',')) {
+                        if (call_s == "REF" || call_s == "ALT") && valid_set.contains(lid) {
+                            let is_alt = call_s == "ALT";
+                            let key = (lid.to_string(), qn_str.to_string());
+                            certified.entry(key).or_insert((is_alt, false));
+                        }
+                    }
+                }
+            }
+
+            if is_joint && !record_ws_is_zero(&record) && record.tid() >= 0 && record.seq_len() > 0 {
+                if let Some(tid_map) = snvs_by_tid.get(&record.tid()) {
+                    let seq = record.seq();
+                    let mut qpos: usize = 0;
+                    let mut rpos0: u32 = record.pos().max(0) as u32;
+                    for op in record.cigar().iter() {
+                        match *op {
+                            Cigar::Match(len) | Cigar::Equal(len) | Cigar::Diff(len) => {
+                                for step in 0..len {
+                                    let pos1 = rpos0 + step + 1;
+                                    if let Some((lid, rb, ab)) = tid_map.get(&pos1) {
+                                        let key = (lid.clone(), qn_str.to_string());
+                                        if !pure_snv_calls.contains_key(&key) {
+                                            let base = seq[qpos + step as usize].to_ascii_uppercase();
+                                            if base == *rb {
+                                                pure_snv_calls.insert(key, false);
+                                            } else if base == *ab {
+                                                pure_snv_calls.insert(key, true);
+                                            }
+                                        }
+                                    }
+                                }
+                                qpos += len as usize;
+                                rpos0 += len;
+                            }
+                            Cigar::Ins(len) | Cigar::SoftClip(len) => {
+                                qpos += len as usize;
+                            }
+                            Cigar::Del(len) | Cigar::RefSkip(len) => {
+                                rpos0 += len;
+                            }
+                            Cigar::HardClip(_) | Cigar::Pad(_) => {}
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut cert_out: Vec<(String, String, String, bool)> = certified
+            .into_iter()
+            .map(|((lid, qn), (is_alt, is_1a))| {
+                (
+                    lid,
+                    qn,
+                    if is_alt { "ALT".to_string() } else { "REF".to_string() },
+                    is_1a,
+                )
+            })
+            .collect();
+        cert_out.sort_unstable();
+
+        let mut snv_out: Vec<(String, String, String)> = pure_snv_calls
+            .into_iter()
+            .map(|((lid, qn), is_alt)| {
+                (
+                    lid,
+                    qn,
+                    if is_alt { "ALT".to_string() } else { "REF".to_string() },
+                )
+            })
+            .collect();
+        snv_out.sort_unstable();
+
+        Ok((cert_out, snv_out))
+    })
+}
 #[cfg(test)]
 mod tests {
-    use super::{BamCounter, Region};
+    use super::{harvest_combinatorics_bam_tags_py, BamCounter, Region};
+
+    #[test]
+    fn wi_wa_and_ws0_tags_counted_accurately_in_bam_counter() {
+        use rust_htslib::bam::{
+            self,
+            record::{Aux, Cigar, CigarString},
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("wi_test.bam");
+        let mut header = bam::Header::new();
+        header.push_record(
+            bam::header::HeaderRecord::new(b"SQ")
+                .push_tag(b"SN", "chr1")
+                .push_tag(b"LN", 1000),
+        );
+        header.push_comment(b"wasp2_combinatorics_provenance:{\"schema\":\"wasp2.combinatorics.bundle.v1\"}");
+        {
+            let mut writer = bam::Writer::from_path(&path, &header, bam::Format::Bam).unwrap();
+            // Record 1: Indel-certified ALT read (`WI=chr1:101:A:ACGTACGT`, `WA=ALT`, `WS=0`) overlapping an uncertified SNP at 105:
+            let mut r1 = bam::Record::new();
+            r1.set(
+                b"frag_alt",
+                Some(&CigarString(vec![Cigar::Match(30)])),
+                &[b'A'; 30],
+                &[35; 30],
+            );
+            r1.set_tid(0);
+            r1.set_pos(95);
+            r1.set_flags(0);
+            r1.push_aux(b"WI", Aux::String("chr1:101:A:ACGTACGT"))
+                .unwrap();
+            r1.push_aux(b"WA", Aux::String("ALT")).unwrap();
+            r1.push_aux(b"WC", Aux::String("1")).unwrap();
+            r1.push_aux(b"WS", Aux::I32(0)).unwrap();
+            writer.write(&r1).unwrap();
+
+            // Record 2: Pure SNV read at 105 (`G` = ALT, no `WS` tag):
+            let mut seq2 = [b'A'; 30];
+            seq2[9] = b'G'; // pos0 = 95 + 9 = 104 -> pos1 = 105
+            let mut r2 = bam::Record::new();
+            r2.set(
+                b"frag_snv",
+                Some(&CigarString(vec![Cigar::Match(30)])),
+                &seq2,
+                &[35; 30],
+            );
+            r2.set_tid(0);
+            r2.set_pos(95);
+            r2.set_flags(0);
+            writer.write(&r2).unwrap();
+        }
+        bam::index::build(&path, None, bam::index::Type::Bai, 1).unwrap();
+        let counter = BamCounter {
+            bam_path: path.to_str().unwrap().into(),
+        };
+        // Indel counting via WI/WA:
+        let indel_res = counter
+            .count_alleles_impl(
+                &[Region {
+                    chrom: "chr1".into(),
+                    pos: 101,
+                    ref_allele: "A".into(),
+                    alt_allele: "ACGTACGT".into(),
+                }],
+                0,
+                1,
+            )
+            .unwrap();
+        assert_eq!(indel_res, vec![(0, 1, 0)]);
+
+        // Pure SNP counting skips `WS:i:0` uncertified cluster SNPs while counting `frag_snv`:
+        let snp_res = counter
+            .count_alleles_impl(
+                &[Region {
+                    chrom: "chr1".into(),
+                    pos: 105,
+                    ref_allele: "A".into(),
+                    alt_allele: "G".into(),
+                }],
+                0,
+                1,
+            )
+            .unwrap();
+        assert_eq!(snp_res, vec![(0, 1, 0)]);
+        let _ = harvest_combinatorics_bam_tags_py;
+    }
 
     #[test]
     fn groups_regions_by_chrom_preserving_order() {

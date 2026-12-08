@@ -4,6 +4,7 @@ from typing import Annotated
 import typer
 
 from wasp2.cli import create_version_callback, verbosity_callback
+from wasp2.combinatorics_indels import DEFAULT_MAX_INDEL_LEN, run_combinatorics_count_variants
 from wasp2.samples import normalize_names
 
 from .run_counting import run_count_variants
@@ -14,6 +15,23 @@ class AnalysisUnitChoice(str, Enum):
     snv = "snv"
     feature = "feature"
     peak = "peak"
+
+
+class VariantModeChoice(str, Enum):
+    snv = "snv"
+    indel = "indel"
+    joint = "joint"
+
+
+class AdmissionModeChoice(str, Enum):
+    expanded_1b = "expanded-1b"
+    common_support_1a = "common-support-1a"
+
+
+class DedupScopeChoice(str, Enum):
+    auto = "auto"
+    per_region = "per-region"
+    per_target = "per-target"
 
 
 def _get_counting_deps() -> dict[str, str]:
@@ -30,7 +48,7 @@ app = typer.Typer(
     pretty_exceptions_short=False,
     rich_markup_mode="rich",
     help="[bold]WASP2 Counting[/bold] - Count alleles at variant positions in BAM files.",
-    epilog="[dim]Example: wasp2-count sample.bam variants.vcf.gz -o counts.tsv[/dim]",
+    epilog="[dim]Example: wasp2-count count-variants sample_wasp_filt.bam variants.vcf.gz --variants joint --reference ref.fa -o counts.tsv[/dim]",
 )
 
 
@@ -88,7 +106,7 @@ def count_variants(
             "-r",
             help=(
                 "Only use variants overlapping regions in file. "
-                "Accepts BED, MACS2 .(narrow/broad)Peak, GTF, or GFF3 files. "
+                "Accepts BED, MACS2 .(narrow/broad)Peak, GTF, or GFF3 files."
             ),
         ),
     ] = None,
@@ -112,6 +130,83 @@ def count_variants(
                 "Directory for keeping intermediary files. "
                 "Defaults to removing intermediary files using temp directory"
             ),
+        ),
+    ] = None,
+    variant_mode: Annotated[
+        VariantModeChoice,
+        typer.Option(
+            "--variants",
+            help=(
+                "Variant class mode: 'snv' (default, fast SNV-only counter), "
+                "'indel' (1-20 bp phased indels from WI/WA/WC-certified BAM), or "
+                "'joint' (unified SNV + 1-20 bp indel counts)."
+            ),
+        ),
+    ] = VariantModeChoice.snv,
+    reference: Annotated[
+        str | None,
+        typer.Option(
+            "--reference",
+            help="Indexed reference FASTA (.fai required) for --variants indel or --variants joint.",
+        ),
+    ] = None,
+    admission_mode: Annotated[
+        AdmissionModeChoice,
+        typer.Option(
+            "--admission-mode",
+            help=(
+                "Primary count admission tier for --variants {indel, joint}: "
+                "'expanded-1b' (default, raw integer 1B counts; nested 1A always written to sidecar TSV) "
+                "or 'common-support-1a' (restricted nested 1A common-support subset)."
+            ),
+        ),
+    ] = AdmissionModeChoice.expanded_1b,
+    emit_capture_offset: Annotated[
+        str | None,
+        typer.Option(
+            "--emit-capture-offset",
+            help=(
+                "Optional path to a calibrated capture-offset JSON (or numeric eta > 0, or 'none') "
+                "to append eta_capture_offset, theta_adjusted_1b, and +-10% sensitivity intervals in the "
+                "companion `.indel_combinatorics_counts.tsv` sidecar (raw integer counts in `counts.tsv` stay untouched)."
+            ),
+        ),
+    ] = None,
+    emit_haplotype_inferred: Annotated[
+        bool,
+        typer.Option(
+            "--emit-haplotype-inferred/--no-emit-haplotype-inferred",
+            help=(
+                "Append optional `haplotype_inferred_only_{ref,alt}_count` and "
+                "`combined_direct_plus_inferred_{ref,alt}_count` columns (requires BAM from "
+                "`wasp2-map filter-remapped --emit-haplotype-inferred`; default direct counts untouched)."
+            ),
+        ),
+    ] = False,
+    max_indel_len: Annotated[
+        int | None,
+        typer.Option(
+            "--max-indel-len",
+            help="Maximum canonical indel length (1..=20 bp, default 20) in --variants {indel, joint}.",
+            min=1,
+        ),
+    ] = None,
+    dedup_scope: Annotated[
+        DedupScopeChoice,
+        typer.Option(
+            "--dedup-scope",
+            help=(
+                "Original-fragment deduplication scope in --variants {indel, joint}: "
+                "'auto' (default: 'per-region' when --region is given so 1 fragment contributes <=1 "
+                "count per region across SNPs+indels, else 'per-target'), 'per-region', or 'per-target'."
+            ),
+        ),
+    ] = DedupScopeChoice.auto,
+    mask_snvs_bed: Annotated[
+        str | None,
+        typer.Option(
+            "--mask-snvs-bed",
+            help="Optional 0-based BED of held-out validating SNPs matching Step 1 provenance.",
         ),
     ] = None,
     use_region_names: Annotated[
@@ -188,7 +283,8 @@ def count_variants(
         typer.Option(
             "--include-indels/--no-indels",
             help=(
-                "Include indels in addition to SNPs for variant processing. Default is SNPs only."
+                "Legacy flag: prefer `--variants {snv, indel, joint}`. "
+                "When passed with `--reference`, routes to `--variants joint`."
             ),
         ),
     ] = False,
@@ -203,6 +299,39 @@ def count_variants(
         ),
     ] = True,
 ) -> None:
+    effective_mode = variant_mode.value
+    if include_indels and effective_mode == "snv":
+        if reference is not None:
+            effective_mode = "joint"
+        else:
+            raise typer.BadParameter(
+                "Use `--variants joint --reference <ref.fa>` on a `wasp2-map filter-remapped` BAM "
+                "for unbiased combinatorics indel counting.",
+                param_hint="--include-indels",
+            )
+
+    if effective_mode in ("indel", "joint"):
+        try:
+            run_combinatorics_count_variants(
+                bam_file=bam,
+                variant_file=variants,
+                reference=reference,
+                variants_mode=effective_mode,
+                samples=samples,
+                region_file=region_file,
+                use_region_names=use_region_names,
+                out_file=out_file,
+                admission_mode=admission_mode.value,
+                emit_capture_offset=emit_capture_offset,
+                emit_haplotype_inferred=emit_haplotype_inferred,
+                max_indel_len=max_indel_len,
+                dedup_scope=dedup_scope.value,
+                mask_snvs_bed=mask_snvs_bed,
+            )
+        except (ValueError, FileNotFoundError) as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        return
+
     run_count_variants(
         bam_file=bam,
         variant_file=variants,
@@ -217,7 +346,7 @@ def count_variants(
         use_rust=use_rust,
         precomputed_vcf_bed=vcf_bed,
         precomputed_intersect=intersect_bed,
-        include_indels=include_indels,
+        include_indels=False,
         biallelic_only=biallelic_only,
     )
 
@@ -333,13 +462,42 @@ def count_variants_sc(
         typer.Option(
             "--biallelic-only/--include-multiallelic",
             help=(
-                "Keep only biallelic SNPs (required for single-cell counting). "
+                "Keep only biallelic variants (required for single-cell counting). "
                 "Multiallelic single-cell counting is not supported."
             ),
         ),
     ] = True,
+    variant_mode: Annotated[
+        VariantModeChoice,
+        typer.Option(
+            "--variants",
+            help=(
+                "Variant class mode: 'snv' (default), 'indel' (1-20 bp indels from WI/WA-certified BAM), "
+                "or 'joint' (unified SNV + 1-20 bp indel per-cell counting)."
+            ),
+        ),
+    ] = VariantModeChoice.snv,
+    include_indels: Annotated[
+        bool,
+        typer.Option(
+            "--indels/--snps-only",
+            help="Include biallelic indels (equivalent to --variants joint when --variants is 'snv').",
+        ),
+    ] = False,
+    max_indel_len: Annotated[
+        int,
+        typer.Option(
+            "--max-indel-len",
+            help="Maximum indel length (bp) when counting single-cell indels (default 20).",
+            min=1,
+        ),
+    ] = DEFAULT_MAX_INDEL_LEN,
 ) -> None:
     from .run_counting_sc import run_count_variants_sc
+
+    effective_mode = variant_mode.value
+    if include_indels and effective_mode == "snv":
+        effective_mode = "joint"
 
     run_count_variants_sc(
         bam_file=bam,
@@ -350,4 +508,7 @@ def count_variants_sc(
         out_file=out_file,
         temp_loc=temp_loc,
         biallelic_only=biallelic_only,
+        variants_mode=effective_mode,
+        include_indels=(effective_mode != "snv"),
+        max_indel_len=max_indel_len,
     )

@@ -181,7 +181,7 @@ def parse_intersect_region_new(
         infer_schema_length=0,
         new_columns=vcf_cols,
         schema_overrides=dict(zip(vcf_cols, vcf_schema)),
-    )
+    ).with_columns((pl.col("pos0") + 1).cast(pl.UInt32).alias("pos"))
 
     # Check how many region columns
     subset_cols = [vcf_cols[0], *vcf_cols[2:]]  # skip pos0

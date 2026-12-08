@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 use rayon::prelude::*;
@@ -6,6 +7,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::HashMap;
 use std::path::Path;
 
+use crate::bam_counter::{extract_wi_wa_call, record_ws_is_zero};
 use crate::cigar_utils::find_query_position;
 
 /// Per-cell (single-cell) BAM allele counter using rust-htslib with batched fetching.
@@ -195,14 +197,8 @@ impl BamCounterSC {
                 .map(|(counts, stats)| (chrom.clone(), counts, stats))
         };
         let partials: Vec<_> = if threads > 1 {
-            rayon::ThreadPoolBuilder::new()
-                .num_threads(threads)
-                .build()
-                .map_err(|e| {
-                    PyErr::new::<pyo3::exceptions::PyRuntimeError, _>(format!(
-                        "Failed to create thread pool: {e}"
-                    ))
-                })?
+            crate::combinatorics_cli::shared_rayon_pool(threads)
+                .map_err(PyErr::new::<pyo3::exceptions::PyRuntimeError, _>)?
                 .install(|| {
                     grouped
                         .par_iter()
@@ -308,11 +304,23 @@ impl BamCounterSC {
         // stable order from Python's snp_list). `_enc_idx` is unused now because
         // earliest-SNP assignment is implied by the SNP loop order itself.
         for (_enc_idx, region) in regions.iter() {
-            // region.pos is 1-based; fetch the 0-based half-open [pos-1, pos) window.
+            // region.pos is 1-based; fetch [pos-1, pos-1 + ref_len) for SNPs, and pad +-50 bp
+            // for indels so soft-clipped WI/WA-tagged combinatorics reads near the indel anchor
+            // are always captured and matched by exact `target_lid`.
             let start = (region.pos.saturating_sub(1)) as i64;
-            let end = region.pos as i64;
-            if let Err(e) = bam.fetch((chrom, start, end)) {
-                eprintln!("[WARN] Failed to fetch {chrom}:{start}-{end}: {e}. Skipping variant.");
+            let end = (start + (region.ref_allele.len().max(1) as i64)).max(region.pos as i64);
+            let target_lid = format!(
+                "{}:{}:{}:{}",
+                chrom, region.pos, region.ref_allele, region.alt_allele
+            );
+            let region_is_indel = region.ref_allele.len() != 1 || region.alt_allele.len() != 1;
+            let (fetch_start, fetch_end) = if region_is_indel {
+                (start.saturating_sub(50), end + 50)
+            } else {
+                (start, end)
+            };
+            if let Err(e) = bam.fetch((chrom, fetch_start, fetch_end)) {
+                eprintln!("[WARN] Failed to fetch {chrom}:{fetch_start}-{fetch_end}: {e}. Skipping variant.");
                 continue;
             }
 
@@ -330,7 +338,11 @@ impl BamCounterSC {
                         continue;
                     }
                 }
-                if record.is_unmapped() {
+                if record.is_unmapped()
+                    || record.is_secondary()
+                    || record.is_supplementary()
+                    || record.is_duplicate()
+                {
                     continue;
                 }
 
@@ -362,6 +374,23 @@ impl BamCounterSC {
                 };
                 if record.seq_len() == 0 {
                     stats.reads_skipped_no_sequence += 1;
+                    continue;
+                }
+
+                // Native `WI`/`WA` combinatorics tag path (handles indels + certified cluster SNVs per cell barcode):
+                if let Some(call_s) = extract_wi_wa_call(&record, &target_lid) {
+                    let entry = counts.entry((region.snp_idx, bc_idx)).or_insert((0, 0, 0));
+                    if call_s == "REF" {
+                        entry.0 += 1;
+                    } else {
+                        entry.1 += 1;
+                    }
+                    barcodes.insert(cb.to_string());
+                    stats.reads_counted += 1;
+                    seen.insert(record.qname().to_vec());
+                    continue;
+                }
+                if record_ws_is_zero(&record) || region_is_indel {
                     continue;
                 }
 
@@ -597,5 +626,65 @@ mod tests {
             alt_allele: "AG".into(),
         };
         assert!(!indel.is_snp());
+    }
+
+    #[test]
+    fn sc_counter_counts_wi_wa_indels_and_respects_ws0_guard() {
+        use rust_htslib::bam::{
+            self,
+            record::{Aux, Cigar, CigarString},
+        };
+        use std::collections::HashMap;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sc_indel.bam");
+        let mut header = bam::Header::new();
+        header.push_record(
+            bam::header::HeaderRecord::new(b"SQ")
+                .push_tag(b"SN", "chr1")
+                .push_tag(b"LN", 1000),
+        );
+        {
+            let mut writer = bam::Writer::from_path(&path, &header, bam::Format::Bam).unwrap();
+            let mut read = bam::Record::new();
+            read.set(
+                b"sc_frag_1",
+                Some(&CigarString(vec![Cigar::Match(30)])),
+                &[b'A'; 30],
+                &[35; 30],
+            );
+            read.set_tid(0);
+            read.set_pos(95);
+            read.set_flags(0);
+            read.push_aux(b"CB", Aux::String("AAACGAAC-1")).unwrap();
+            read.push_aux(b"WI", Aux::String("chr1:101:A:ATGCTAG")).unwrap();
+            read.push_aux(b"WA", Aux::String("ALT")).unwrap();
+            read.push_aux(b"WS", Aux::I32(0)).unwrap();
+            writer.write(&read).unwrap();
+        }
+        bam::index::build(&path, None, bam::index::Type::Bai, 1).unwrap();
+        let counter = BamCounterSC {
+            bam_path: path.to_str().unwrap().into(),
+        };
+        let regions = vec![
+            ScRegion {
+                snp_idx: 0,
+                chrom: "chr1".into(),
+                pos: 105,
+                ref_allele: "A".into(),
+                alt_allele: "G".into(),
+            },
+            ScRegion {
+                snp_idx: 1,
+                chrom: "chr1".into(),
+                pos: 101,
+                ref_allele: "A".into(),
+                alt_allele: "ATGCTAG".into(),
+            },
+        ];
+        let (coo, _qc) = counter
+            .count_bc_alleles_impl(&regions, &HashMap::from([("AAACGAAC-1".into(), 7)]), 0, 1)
+            .unwrap();
+        // Uncertified SNP at 105 is guarded by WS:i:0; indel at 101 is counted as ALT on bc_idx=7:
+        assert_eq!(coo, vec![(1, 7, 0, 1, 0)]);
     }
 }

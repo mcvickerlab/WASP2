@@ -1,3 +1,4 @@
+#![forbid(unsafe_code)]
 //! Positive-domain beta-binomial arithmetic from SciPy 1.13.1.
 //!
 //! Sources: scipy/special/special/cephes/{gamma,beta,polevl}.h and
@@ -323,6 +324,49 @@ pub(crate) fn betabinom_logpmf_csv(
         f64::from(-log_depth - combinatorial_beta as f32)
     };
     Ok(combiln + betaln_positive(k + alpha, n - k + beta) - betaln_positive(alpha, beta))
+}
+
+/// Cancellation-free `ln(Gamma(x + c) / Gamma(x))` for positive real `x` and `c >= 0`,
+/// switching to `ln1p`-minus-`u` Stirling expansion when `x > 1e6` and `c <= 1e-3 * x`
+/// so `M = alpha + beta > 10^7` (`rho -> 0`) never suffers `lgamma(M + n) - lgamma(M)` loss.
+#[inline]
+fn ln_pochhammer_cont(x: f64, c: f64) -> f64 {
+    if c == 0.0 {
+        return 0.0;
+    }
+    if x > 1.0e6 && c <= 1.0e-3 * x {
+        let u = c / x;
+        // ln(1 + u) - u = -u^2 * (1/2 - u/3 + u^2/4 - u^3/5 + u^4/6) for |u| <= 1e-3 (< 1e-21 err):
+        let ln1p_minus_u = -(u * u)
+            * (0.5 - u * ((1.0 / 3.0) - u * (0.25 - u * (0.2 - u / 6.0))));
+        let stir_corr = -c / (12.0 * x * (x + c));
+        return c * x.ln() + (c - 0.5) * u.ln_1p() + x * ln1p_minus_u + stir_corr;
+    }
+    lgamma_positive(x + c) - lgamma_positive(x)
+}
+
+/// Continuous-support Beta-Binomial log-PMF (`k >= 0, n >= k, alpha > 0, beta > 0`) for
+/// opt-in capture-offset Beta-Binomial inference with null-aligned continuous pseudocounts
+/// and cancellation-free Pochhammer evaluation when `alpha + beta > 10^7`.
+pub(crate) fn betabinom_logpmf_cont(k: f64, n: f64, alpha: f64, beta: f64) -> Result<f64> {
+    if !alpha.is_finite() || !beta.is_finite() || alpha <= 0.0 || beta <= 0.0 {
+        bail!("beta-binomial shape parameters must be finite and positive");
+    }
+    if !k.is_finite() || !n.is_finite() || k < 0.0 || k > n {
+        return Ok(f64::NEG_INFINITY);
+    }
+    if n == 0.0 {
+        return Ok(0.0);
+    }
+    let combiln = -(n + 1.0).ln() - betaln_positive(n - k + 1.0, k + 1.0);
+    let m_tot = alpha + beta;
+    if m_tot > 1.0e7 {
+        let ratio_ln = ln_pochhammer_cont(alpha, k) + ln_pochhammer_cont(beta, n - k)
+            - ln_pochhammer_cont(m_tot, n);
+        Ok(combiln + ratio_ln)
+    } else {
+        Ok(combiln + betaln_positive(k + alpha, n - k + beta) - betaln_positive(alpha, beta))
+    }
 }
 
 #[cfg(test)]

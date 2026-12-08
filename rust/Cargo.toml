@@ -13,7 +13,7 @@ name = "wasp2_rust"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-pyo3 = { version = "0.29", features = ["extension-module"] }
+pyo3 = { version = "0.29" }
 rust-htslib = { version = "1.0.2", default-features = false }
 rayon = "1.8"
 anyhow = "1.0"
@@ -40,5 +40,9 @@ tempfile = "3.25"
 [build-dependencies]
 pyo3-build-config = "0.29"
 
+[features]
+default = ["extension-module"]
+extension-module = ["pyo3/extension-module"]
+
 [profile.release]
-debug = true  # Enable debug symbols for profiling
+debug = false

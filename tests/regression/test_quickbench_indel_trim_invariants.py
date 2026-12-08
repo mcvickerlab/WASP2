@@ -43,18 +43,45 @@ def test_quickbench_indel_trim_invariants(tmp_path: Path) -> None:
     out_r1 = out_dir / "r1.fq"
     out_r2 = out_dir / "r2.fq"
 
-    wasp2_rust.unified_make_reads_py(
-        str(bam),
-        str(bed),
-        str(out_r1),
-        str(out_r2),
-        max_seqs=256,
-        threads=1,
-        compression_threads=1,
-        compress_output=False,
-        indel_mode=True,
-        max_indel_size=50,
-    )
+    if hasattr(wasp2_rust, "_internal_legacy_unified_make_reads_test_only_py"):
+        with pytest.raises(ValueError, match="does not support indel_mode"):
+            wasp2_rust.unified_make_reads_py(
+                str(bam),
+                str(bed),
+                str(out_r1),
+                str(out_r2),
+                max_seqs=256,
+                threads=1,
+                compression_threads=1,
+                compress_output=False,
+                indel_mode=True,
+                max_indel_size=50,
+            )
+        wasp2_rust._internal_legacy_unified_make_reads_test_only_py(
+            str(bam),
+            str(bed),
+            str(out_r1),
+            str(out_r2),
+            max_seqs=256,
+            threads=1,
+            compression_threads=1,
+            compress_output=False,
+            indel_mode=True,
+            max_indel_size=50,
+        )
+    else:
+        wasp2_rust.unified_make_reads_py(
+            str(bam),
+            str(bed),
+            str(out_r1),
+            str(out_r2),
+            max_seqs=256,
+            threads=1,
+            compression_threads=1,
+            compress_output=False,
+            indel_mode=True,
+            max_indel_size=50,
+        )
 
     with pysam.AlignmentFile(str(bam), "rb") as bf:
         recs = [r for r in bf.fetch(until_eof=True) if r.query_name == "pairI"]
