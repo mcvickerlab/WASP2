@@ -147,8 +147,9 @@ RUN --mount=type=cache,target=/root/.cache/pip \
     pip install --no-deps /tmp/pysam-*.whl \
     && for wheel in /tmp/wasp2-*.whl; do pip install "${wheel}[export]" || exit; done \
     && python3 -c 'import pysam.version as v; assert v.__htslib_version__ == "1.24.1" and v.__samtools_version__ == "1.24.1", (v.__htslib_version__, v.__samtools_version__)' \
-    # Runtime dependencies do not require setuptools or its vendored build helpers.
-    && pip uninstall -y setuptools \
+    # Runtime dependencies do not require pip, setuptools, or vendored build helpers
+    # (python -m venv still bootstraps pip on demand from stdlib ensurepip).
+    && python3 -m pip uninstall -y setuptools pip \
     && rm -rf /tmp/*.whl \
     && apt-get purge -y --auto-remove g++ zlib1g-dev \
     && rm -rf /var/lib/apt/lists/* \
