@@ -31,6 +31,7 @@ class WaspDataFiles:
         is_phased: bool | None = None,
         out_dir: str | Path | None = None,
         temp_loc: str | Path | None = None,
+        single_sample_snv: bool = False,
     ) -> None:
         # User input files
         self.bam_file = bam_file
@@ -52,7 +53,11 @@ class WaspDataFiles:
             self.is_phased = False  # No phasing without a sample selection.
 
         # Check if variant file is phased (only works for VCF/BCF, not PGEN)
-        if self.is_phased is None and self.samples and len(self.samples) > 1:
+        if (
+            self.is_phased is None
+            and self.samples
+            and (len(self.samples) > 1 or not single_sample_snv)
+        ):
             variant_path = Path(self.variant_file)
             suffix = variant_path.suffix.lower()
             if suffix in (".vcf", ".bcf") or str(variant_path).lower().endswith(".vcf.gz"):

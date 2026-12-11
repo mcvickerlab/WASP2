@@ -194,3 +194,14 @@ def test_reversed_haplotype_orientation_and_incompatible_observation_limit(tmp_p
         expected = {p for p in expected if p[0] != p[1]} if cap == 4 else set()
         assert got == expected
         assert meta["phase_telemetry"]["dropped_exceeded_max_seqs"] == int(cap == 3)
+
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_phased_block_inside_mixed_file_has_genomically_ordered_edits(tmp_path, paired):
+    # With this dense set the interval tree visits overlapping sites out of order.
+    # Every site on the fragment shares a block. A distant site has unknown phase.
+    sites = [(i, True, 12) for i in range(60, 170)] + [(200, False, None)]
+    meta = run(tmp_path, sites, paired=paired)
+    assert [seq for _, seq, _ in records(meta["remap_fq1"])] == ["C" * 24]
+    if paired:
+        assert [seq for _, seq, _ in records(meta["remap_fq2"])] == ["G" * 24]

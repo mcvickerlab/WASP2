@@ -291,9 +291,12 @@ def run_make_remap_reads(
         is_phased=is_phased,
         out_dir=out_dir,
         temp_loc=temp_loc,
+        single_sample_snv=not include_indels,
     )
 
     # Create Checks for not integrated options
+    if include_indels and not wasp_files.is_phased:
+        raise ValueError("Unphased indel mapping is unsupported")
     if wasp_files.samples and len(wasp_files.samples) > 1 and not wasp_files.is_phased:
         raise ValueError("Unphased multi-sample mapping is unsupported")
 
