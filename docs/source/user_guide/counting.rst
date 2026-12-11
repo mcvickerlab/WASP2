@@ -16,6 +16,12 @@ It provides three commands:
 Bulk Counting
 -------------
 
+For SNV-only bulk counting, each read name contributes at most once per
+chromosome. The first eligible base in variant traversal order counts as
+REF, ALT or OTHER. A skipped intron or deletion supplies no base, so a mate
+or a later SNV can still contribute. Including an earlier observable SNV
+can therefore change which site receives a fragment's vote.
+
 Basic usage:
 
 .. code-block:: bash

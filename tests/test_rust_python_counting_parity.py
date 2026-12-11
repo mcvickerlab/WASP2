@@ -211,6 +211,11 @@ def _write_counting_bam(tmp_path, scenario):
     elif scenario in {"deletion", "skip"}:
         gap = 2 if scenario == "deletion" else 3
         records = [("chr1", 99, "shared", "A" * 10, [(0, 1), (gap, 100), (0, 9)], 0)]
+    elif scenario == "mate_after_gap":
+        records = [
+            ("chr1", 99, "shared", "A" * 10, [(0, 1), (3, 9), (0, 9)], 65),
+            ("chr1", 100, "shared", "G" * 20, [(0, 20)], 129),
+        ]
     elif scenario == "repeated":
         records.append(("chr1", 100, "shared", "G" * 20, [(0, 20)], 0))
         records.append(("chr1", 200, "shared", "G" * 20, [(0, 20)], 0))
@@ -235,7 +240,12 @@ def _write_counting_bam(tmp_path, scenario):
             read.mapping_quality = 60
             read.cigar = cigar
             read.query_qualities = pysam.qualitystring_to_array("I" * len(sequence))
-            if flag & 1:
+            if scenario == "mates" and flag == 65:
+                read.query_qualities = pysam.qualitystring_to_array("!" + "I" * 19)
+            if scenario == "mate_after_gap" and flag & 1:
+                read.next_reference_id = 0
+                read.next_reference_start = 100 if flag == 65 else 99
+            elif flag & 1:
                 read.next_reference_id = 0
                 read.next_reference_start = 200 if flag == 65 else 100
             bam.write(read)
@@ -255,10 +265,34 @@ def test_archived_snp_priority(tmp_path, scenario, positions, threads):
     expected += [row[2:] for row in python_count_snp_alleles(bam_path, "chr2", [(101, "A", "G")])]
     regions = [("chr1", *snp) for snp in snps] + [("chr2", 101, "A", "G")]
     observed = wasp2_rust.BamCounter(bam_path).count_alleles(regions, min_qual=0, threads=threads)
-    assert observed == expected
     assert observed[-1] == (0, 1, 0), "Read-name deduplication must reset per chromosome"
     if scenario in {"deletion", "skip"} and positions == [101, 201]:
-        assert observed[:2] == [(0, 0, 0), (0, 0, 0)]
+        # The archive reserved the name on genomic overlap alone.
+        assert expected[:2] == [(0, 0, 0), (0, 0, 0)]
+        assert observed[:2] == [(0, 0, 0), (1, 0, 0)]
+    else:
+        assert observed == expected
+
+
+@pytest.mark.parametrize("threads", [1, 2, 4])
+def test_mate_can_supply_first_usable_base(tmp_path, threads):
+    import wasp2_rust
+
+    path = _write_counting_bam(tmp_path, "mate_after_gap")
+    regions = [("chr1", 101, "A", "G"), ("chr1", 110, "A", "G")]
+    assert wasp2_rust.BamCounter(path).count_alleles(regions, min_qual=0, threads=threads) == [
+        (0, 1, 0),
+        (0, 0, 0),
+    ]
+
+
+def test_base_quality_controls_when_fragment_is_counted(tmp_path):
+    import wasp2_rust
+
+    counter = wasp2_rust.BamCounter(_write_counting_bam(tmp_path, "mates"))
+    regions = [("chr1", 101, "A", "G"), ("chr1", 201, "A", "G")]
+    assert counter.count_alleles(regions, min_qual=0, threads=1) == [(1, 0, 0), (0, 0, 0)]
+    assert counter.count_alleles(regions, min_qual=1, threads=1) == [(0, 0, 0), (0, 1, 0)]
 
 
 def test_archived_counts_are_reused_for_overlapping_regions(tmp_path):

@@ -434,7 +434,7 @@ impl BamCounter {
         Ok(counts)
     }
 
-    /// Match archive count_snp_alleles: SNP order takes priority over BAM order.
+    /// SNP order takes priority over BAM order. The first usable base wins.
     /// The seen-name set includes mates and persists across all SNPs on a chromosome.
     fn process_chromosome_snps(
         &self,
@@ -480,12 +480,12 @@ impl BamCounter {
                     }
                     continue;
                 }
-                // Python consumes the name before looking for an aligned base,
-                // even when the fetched record has a deletion or reference skip here.
-                if !seen_reads.insert(record.qname().to_vec()) {
+                if seen_reads.contains(record.qname()) {
                     continue;
                 }
                 if let Some(base) = get_base_at_position(&record, target, min_qual) {
+                    // A skipped, deleted or low-quality base leaves the fragment eligible.
+                    seen_reads.insert(record.qname().to_vec());
                     if base as u8 == region.ref_allele.as_bytes()[0] {
                         site_counts.0 += 1;
                     } else if base as u8 == region.alt_allele.as_bytes()[0] {

@@ -5,6 +5,9 @@ All notable changes to WASP2 will be documented in this file.
 ## [Unreleased]
 
 ### Fixed
+- Bulk SNV counting now reserves a fragment name only after observing a base
+  that passes the quality threshold. A skipped or deleted position can no
+  longer hide evidence from a mate or a later SNV on the same chromosome.
 - Verify the complete tested package bundle and signed source provenance before
   upload; require release approval before publishing provenance attestations.
 - Validate historical maintenance capabilities explicitly, check fresh public
