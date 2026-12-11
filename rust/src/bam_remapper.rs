@@ -22,6 +22,7 @@ use std::io::{BufRead, BufReader};
 use std::path::Path;
 
 use crate::seq_decode::{copy_qual_into, decode_seq_into};
+use crate::snv_phase::{self, Call, Enumeration, PhaseGroup};
 
 /// Resolve numeric VCF genotypes or translated nucleotide genotypes at the
 /// mapping boundary. Counting retains numeric genotypes for its phase tests.
@@ -89,12 +90,24 @@ pub struct VariantSpan {
     pub vcf_start: u32,
     /// VCF variant end position (genomic coordinates)
     pub vcf_stop: u32,
+    pub phase: PhaseGroup,
     /// Which mate (1 or 2)
     pub mate: u8,
     /// Haplotype 1 allele (phased genotype)
     pub hap1: String,
     /// Haplotype 2 allele (phased genotype)
     pub hap2: String,
+}
+
+impl VariantSpan {
+    fn call(&self) -> Call<'_> {
+        Call {
+            pos: self.vcf_start,
+            group: self.phase,
+            first: &self.hap1,
+            second: &self.hap2,
+        }
+    }
 }
 
 /// Lightweight view of a variant span for allele swapping.
@@ -149,7 +162,7 @@ pub struct HaplotypeRead {
     /// Original alignment position (for filtering later)
     pub original_pos: (u32, u32), // (read1_pos, read2_pos)
     /// Which haplotype this represents (1 or 2)
-    pub haplotype: u8,
+    pub haplotype: usize,
 }
 
 /// Statistics tracked during remapping
@@ -163,6 +176,7 @@ pub struct RemapStats {
     pub haplotypes_generated: usize,
     /// Reads discarded (unmapped, improper pair, etc.)
     pub reads_discarded: usize,
+    pub dropped_exceeded_max_seqs: usize,
 }
 
 // ============================================================================
@@ -270,7 +284,7 @@ pub fn parse_intersect_bed<P: AsRef<Path>>(
 
         let fields: Vec<&str> = line.split('\t').collect();
         if fields.len() < 12 {
-            continue; // Skip malformed lines
+            anyhow::bail!("Missing single-sample genotype in intersection: {line}");
         }
 
         // Parse fields (matching Python's column selection)
@@ -291,23 +305,20 @@ pub fn parse_intersect_bed<P: AsRef<Path>>(
         let genotype = fields[11]; // e.g., "C|T"
 
         // Extract read name and mate
-        let parts: Vec<&str> = read_with_mate.split('/').collect();
-        if parts.len() != 2 {
-            continue; // Skip malformed read names
-        }
-        let read_name = parts[0].as_bytes().to_vec();
-        let mate = parts[1]
-            .parse::<u8>()
-            .context("Failed to parse mate number")?;
+        let (name, mate) = read_with_mate
+            .rsplit_once('/')
+            .context("Missing intersection mate suffix")?;
+        let read_name = name.as_bytes().to_vec();
+        let mate = mate.parse::<u8>().context("Failed to parse mate number")?;
 
         // Parse phased genotype
-        let Some((hap1, hap2)) = genotype_to_alleles_view(genotype, fields[9], fields[10]) else {
-            continue; // Skip unphased or missing genotypes.
-        };
-        let hap1 = hap1.to_string();
-        let hap2 = hap2.to_string();
+        let call = Call::parse(vcf_start, genotype, fields[9], fields[10])
+            .with_context(|| format!("{}:{} GT {genotype}", fields[6], vcf_start + 1))?;
+        let hap1 = call.first.to_owned();
+        let hap2 = call.second.to_owned();
 
         let span = VariantSpan {
+            phase: call.group,
             chrom,
             start,
             stop,
@@ -380,7 +391,7 @@ pub fn parse_intersect_bed_by_chrom<P: AsRef<Path>>(
 
         let fields: Vec<&str> = line.split('\t').collect();
         if fields.len() < 12 {
-            continue;
+            anyhow::bail!("Missing single-sample genotype in intersection: {line}");
         }
 
         let chrom = fields[0].to_string();
@@ -399,22 +410,19 @@ pub fn parse_intersect_bed_by_chrom<P: AsRef<Path>>(
             .context("Failed to parse VCF stop position")?;
         let genotype = fields[11];
 
-        let parts: Vec<&str> = read_with_mate.split('/').collect();
-        if parts.len() != 2 {
-            continue;
-        }
-        let read_name = parts[0].as_bytes().to_vec();
-        let mate = parts[1]
-            .parse::<u8>()
-            .context("Failed to parse mate number")?;
+        let (name, mate) = read_with_mate
+            .rsplit_once('/')
+            .context("Missing intersection mate suffix")?;
+        let read_name = name.as_bytes().to_vec();
+        let mate = mate.parse::<u8>().context("Failed to parse mate number")?;
 
-        let Some((hap1, hap2)) = genotype_to_alleles_view(genotype, fields[9], fields[10]) else {
-            continue; // Skip unphased or missing genotypes.
-        };
-        let hap1 = hap1.to_string();
-        let hap2 = hap2.to_string();
+        let call = Call::parse(vcf_start, genotype, fields[9], fields[10])
+            .with_context(|| format!("{}:{} GT {genotype}", fields[6], vcf_start + 1))?;
+        let hap1 = call.first.to_owned();
+        let hap2 = call.second.to_owned();
 
         let span = VariantSpan {
+            phase: call.group,
             chrom: chrom.clone(),
             start,
             stop,
@@ -667,30 +675,28 @@ fn process_read_pair(
 
     let r2_variants: Vec<&VariantSpan> = read_variants.iter().filter(|v| v.mate == 2).collect();
 
-    // Generate haplotype sequences for R1 (with quality scores)
-    let r1_haps = if !r1_variants.is_empty() {
-        match generate_haplotype_seqs(read1, &r1_variants, config)? {
-            Some(haps) => haps,
-            None => return Ok(None), // Skip this read pair - variant overlaps unmapped region
+    let (r1_haps, r2_haps) = if read_variants
+        .iter()
+        .any(|v| v.phase != read_variants[0].phase)
+    {
+        let first: Vec<_> = r1_variants.iter().map(|v| v.call()).collect();
+        let second: Vec<_> = r2_variants.iter().map(|v| v.call()).collect();
+        match snv_phase::enumerate(&[(read1, &first), (read2, &second)], config.max_seqs)? {
+            Enumeration::Copies([r1, r2]) => (r1, r2),
+            Enumeration::ExceededLimit => {
+                stats.dropped_exceeded_max_seqs += 1;
+                return Ok(None);
+            }
+            Enumeration::Unmappable => return Ok(None),
         }
     } else {
-        // No variants, return original sequence twice
-        let seq = read1.seq().as_bytes();
-        let qual = read1.qual().to_vec();
-        vec![(seq.clone(), qual.clone()), (seq, qual)]
-    };
-
-    // Generate haplotype sequences for R2 (with quality scores)
-    let r2_haps = if !r2_variants.is_empty() {
-        match generate_haplotype_seqs(read2, &r2_variants, config)? {
-            Some(haps) => haps,
-            None => return Ok(None), // Skip this read pair - variant overlaps unmapped region
-        }
-    } else {
-        // No variants, return original sequence twice
-        let seq = read2.seq().as_bytes();
-        let qual = read2.qual().to_vec();
-        vec![(seq.clone(), qual.clone()), (seq, qual)]
+        let Some(r1) = generate_haplotype_seqs(read1, &r1_variants, config)? else {
+            return Ok(None);
+        };
+        let Some(r2) = generate_haplotype_seqs(read2, &r2_variants, config)? else {
+            return Ok(None);
+        };
+        (r1, r2)
     };
 
     // Get original sequences for comparison
@@ -708,6 +714,10 @@ fn process_read_pair(
         .filter(|(_, ((r1_seq, _), (r2_seq, _)))| r1_seq != &r1_original || r2_seq != &r2_original)
         .collect();
     let total_seqs = changed_pairs.len();
+    if total_seqs > config.max_seqs {
+        stats.dropped_exceeded_max_seqs += 1;
+        return Ok(None);
+    }
     for (write_idx, (hap_idx, ((r1_seq, r1_qual), (r2_seq, r2_qual)))) in
         changed_pairs.into_iter().enumerate()
     {
@@ -734,7 +744,7 @@ fn process_read_pair(
             sequence: r1_seq_out,
             quals: r1_qual_out, // NOW USES INDEL-ADJUSTED QUALITIES
             original_pos: (r1_pos, r2_pos),
-            haplotype: (hap_idx + 1) as u8,
+            haplotype: hap_idx + 1,
         });
 
         // Create R2 HaplotypeRead with indel-adjusted qualities
@@ -750,7 +760,7 @@ fn process_read_pair(
             sequence: r2_seq_out,
             quals: r2_qual_out, // NOW USES INDEL-ADJUSTED QUALITIES
             original_pos: (r1_pos, r2_pos),
-            haplotype: (hap_idx + 1) as u8,
+            haplotype: hap_idx + 1,
         });
     }
 
@@ -1548,6 +1558,7 @@ pub fn process_all_chromosomes_parallel(
         combined_stats.pairs_with_variants += stats.pairs_with_variants;
         combined_stats.haplotypes_generated += stats.haplotypes_generated;
         combined_stats.reads_discarded += stats.reads_discarded;
+        combined_stats.dropped_exceeded_max_seqs += stats.dropped_exceeded_max_seqs;
     }
 
     Ok((all_haplotypes, combined_stats))
@@ -1701,6 +1712,7 @@ pub fn process_and_write_parallel<P: AsRef<std::path::Path>>(
         combined_stats.pairs_with_variants += stats.pairs_with_variants;
         combined_stats.haplotypes_generated += stats.haplotypes_generated;
         combined_stats.reads_discarded += stats.reads_discarded;
+        combined_stats.dropped_exceeded_max_seqs += stats.dropped_exceeded_max_seqs;
     }
 
     Ok(combined_stats)
@@ -1724,6 +1736,7 @@ pub fn process_all_chromosomes_sequential(
         combined_stats.pairs_with_variants += stats.pairs_with_variants;
         combined_stats.haplotypes_generated += stats.haplotypes_generated;
         combined_stats.reads_discarded += stats.reads_discarded;
+        combined_stats.dropped_exceeded_max_seqs += stats.dropped_exceeded_max_seqs;
     }
 
     Ok((all_haplotypes, combined_stats))
@@ -1820,7 +1833,23 @@ fn process_single_read(
     stats.pairs_with_variants += 1;
     let r_variants: Vec<&VariantSpan> = read_variants.iter().collect();
 
-    let haps = match generate_haplotype_seqs(read, &r_variants, config)? {
+    let candidates = if read_variants
+        .iter()
+        .any(|v| v.phase != read_variants[0].phase)
+    {
+        let calls: Vec<_> = r_variants.iter().map(|v| v.call()).collect();
+        match snv_phase::enumerate(&[(read, &calls)], config.max_seqs)? {
+            Enumeration::Copies([haps]) => Some(haps),
+            Enumeration::ExceededLimit => {
+                stats.dropped_exceeded_max_seqs += 1;
+                return Ok(None);
+            }
+            Enumeration::Unmappable => None,
+        }
+    } else {
+        generate_haplotype_seqs(read, &r_variants, config)?
+    };
+    let haps = match candidates {
         Some(h) => h,
         None => return Ok(None),
     };
@@ -1830,10 +1859,13 @@ fn process_single_read(
         .into_iter()
         .enumerate()
         .filter(|(_, (seq, _))| seq != &original_seq)
-        .take(config.max_seqs)
         .collect();
 
     let total_seqs = changed.len();
+    if total_seqs > config.max_seqs {
+        stats.dropped_exceeded_max_seqs += 1;
+        return Ok(None);
+    }
     if total_seqs == 0 {
         return Ok(None);
     }
@@ -1854,7 +1886,7 @@ fn process_single_read(
             sequence: seq_out,
             quals: qual_out,
             original_pos: (r_pos, 0),
-            haplotype: (hap_idx + 1) as u8,
+            haplotype: hap_idx + 1,
         });
     }
 
@@ -1900,6 +1932,7 @@ pub fn process_all_chromosomes_sequential_single(
         combined_stats.pairs_with_variants += stats.pairs_with_variants;
         combined_stats.haplotypes_generated += stats.haplotypes_generated;
         combined_stats.reads_discarded += stats.reads_discarded;
+        combined_stats.dropped_exceeded_max_seqs += stats.dropped_exceeded_max_seqs;
     }
     Ok((all_haplotypes, combined_stats))
 }
@@ -1983,6 +2016,7 @@ pub fn process_and_write_parallel_single<P: AsRef<std::path::Path>>(
         combined.pairs_with_variants += st.pairs_with_variants;
         combined.haplotypes_generated += st.haplotypes_generated;
         combined.reads_discarded += st.reads_discarded;
+        combined.dropped_exceeded_max_seqs += st.dropped_exceeded_max_seqs;
     }
     Ok(combined)
 }
@@ -2101,7 +2135,7 @@ fn find_query_boundary(read: &bam::Record, target_ref_pos: u32) -> Option<usize>
 ///
 /// # Returns
 /// Some(read_pos) if position is mapped, None if in deletion/unmapped region
-fn find_read_position(read: &bam::Record, target_ref_pos: u32) -> Option<usize> {
+pub(crate) fn find_read_position(read: &bam::Record, target_ref_pos: u32) -> Option<usize> {
     let cigar = read.cigar();
     let mut read_pos: usize = 0;
     let mut ref_pos = read.pos() as u32;
@@ -2369,6 +2403,7 @@ mod tests {
         // use the configured fallback. The original base retains its quality.
         let read = create_test_record(100, "1M");
         let variant = VariantSpan {
+            phase: PhaseGroup::Block(None),
             chrom: "chr1".into(),
             start: 100,
             stop: 101,
@@ -2410,6 +2445,7 @@ mod tests {
             variants.insert(
                 b"test_read".to_vec(),
                 vec![VariantSpan {
+                    phase: PhaseGroup::Block(None),
                     chrom: "chr1".into(),
                     start: 100,
                     stop: 150,
@@ -2852,6 +2888,7 @@ mod tests {
     fn test_generate_haplotype_seqs_view_matches_owned_snp() {
         let rec = create_test_record(100, "50M");
         let owned = [VariantSpan {
+            phase: PhaseGroup::Block(None),
             chrom: "chr1".to_string(),
             start: 100,
             stop: 150,
@@ -2880,6 +2917,7 @@ mod tests {
     fn test_generate_haplotype_seqs_view_matches_owned_insertion() {
         let rec = create_test_record(100, "50M");
         let owned = [VariantSpan {
+            phase: PhaseGroup::Block(None),
             chrom: "chr1".to_string(),
             start: 100,
             stop: 150,

@@ -42,6 +42,7 @@ use crate::bam_remapper::{
     genotype_to_alleles_view, IndelConfig, RemapConfig, VariantLocation, VariantSpanView,
 };
 use crate::seq_decode::{copy_qual_into, decode_seq_into};
+use crate::snv_phase::{self, Call, Enumeration};
 
 type Overlaps = SmallVec<[(u32, u32, u32); 4]>;
 
@@ -136,6 +137,7 @@ pub struct UnifiedStats {
     /// Pairs skipped because minimum-position variant is in intron/deletion
     /// This matches baseline behavior where such pairs are discarded
     pub pairs_skipped_unmappable: usize,
+    pub dropped_exceeded_max_seqs: usize,
     /// Pairs where haplotype generation failed (should be rare)
     pub pairs_haplotype_failed: usize,
     /// Orphan reads (mate not found)
@@ -168,6 +170,8 @@ impl UnifiedStats {
             haplotypes_written: self.haplotypes_written + other.haplotypes_written,
             pairs_kept: self.pairs_kept + other.pairs_kept,
             pairs_keep_no_flip: self.pairs_keep_no_flip + other.pairs_keep_no_flip,
+            dropped_exceeded_max_seqs: self.dropped_exceeded_max_seqs
+                + other.dropped_exceeded_max_seqs,
             pairs_skipped_unmappable: self.pairs_skipped_unmappable
                 + other.pairs_skipped_unmappable,
             pairs_haplotype_failed: self.pairs_haplotype_failed + other.pairs_haplotype_failed,
@@ -235,6 +239,7 @@ pub enum ProcessPairResult {
     KeepAsIs,
     /// Pair is unmappable (variant in intron/deletion) - discard
     Unmappable,
+    ExceededMaxSeqs,
 }
 
 // ============================================================================
@@ -506,8 +511,14 @@ fn generate_haplotypes_for_read(
 
     for (variant_idx, _, _) in overlaps {
         let variant = &store.variants[*variant_idx as usize];
-        let (hap1, hap2) =
-            genotype_to_alleles_view(&variant.genotype, &variant.ref_allele, &variant.alt_allele)?;
+        let call = Call::parse(
+            variant.start,
+            &variant.genotype,
+            &variant.ref_allele,
+            &variant.alt_allele,
+        )
+        .ok()?;
+        let (hap1, hap2) = (call.first, call.second);
         spans.push(VariantSpanView {
             vcf_start: variant.start,
             vcf_stop: variant.stop,
@@ -563,30 +574,64 @@ fn process_pair(
     let r1_original = r1_scratch.seq.as_slice();
     let r2_original = r2_scratch.seq.as_slice();
 
-    // Generate haplotypes for each read independently
-    // Returns None if read has variants but ALL are unmappable
-    // Returns exactly 2 haplotypes: either (orig, orig) for no variants, or (hap1, hap2) for variants
-    let r1_haps = match generate_haplotypes_for_read(
-        read1,
-        r1_overlaps,
-        store,
-        config.max_seqs,
-        &r1_scratch.seq,
-        &r1_scratch.qual,
-    ) {
-        Some(h) => h,
-        None => return ProcessPairResult::Unmappable,
+    let tagged = r1_overlaps
+        .iter()
+        .chain(r2_overlaps)
+        .any(|(idx, _, _)| store.variants[*idx as usize].genotype.contains(['/', '@']));
+    let parse = |overlaps: &[(u32, u32, u32)]| -> Result<Vec<Call<'_>>> {
+        overlaps
+            .iter()
+            .map(|(idx, _, _)| {
+                let v = &store.variants[*idx as usize];
+                Call::parse(v.start, &v.genotype, &v.ref_allele, &v.alt_allele)
+            })
+            .collect()
     };
-    let r2_haps = match generate_haplotypes_for_read(
-        read2,
-        r2_overlaps,
-        store,
-        config.max_seqs,
-        &r2_scratch.seq,
-        &r2_scratch.qual,
-    ) {
-        Some(h) => h,
-        None => return ProcessPairResult::Unmappable,
+    let mixed = if tagged {
+        let (Ok(first), Ok(second)) = (parse(r1_overlaps), parse(r2_overlaps)) else {
+            return ProcessPairResult::Unmappable;
+        };
+        let mut union = first.iter().chain(&second);
+        let group = union.next().map(|c| c.group);
+        if union.any(|c| Some(c.group) != group) {
+            Some((first, second))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let (r1_haps, r2_haps) = if let Some((first, second)) = mixed {
+        match snv_phase::enumerate(&[(read1, &first), (read2, &second)], config.max_seqs) {
+            Ok(Enumeration::Copies([r1, r2])) => (r1, r2),
+            Ok(Enumeration::ExceededLimit) => return ProcessPairResult::ExceededMaxSeqs,
+            _ => return ProcessPairResult::Unmappable,
+        }
+    } else {
+        let r1_haps = match generate_haplotypes_for_read(
+            read1,
+            r1_overlaps,
+            store,
+            config.max_seqs,
+            &r1_scratch.seq,
+            &r1_scratch.qual,
+        ) {
+            Some(h) => h,
+            None => return ProcessPairResult::Unmappable,
+        };
+        let r2_haps = match generate_haplotypes_for_read(
+            read2,
+            r2_overlaps,
+            store,
+            config.max_seqs,
+            &r2_scratch.seq,
+            &r2_scratch.qual,
+        ) {
+            Some(h) => h,
+            None => return ProcessPairResult::Unmappable,
+        };
+
+        (r1_haps, r2_haps)
     };
 
     let r1_pos = read1.pos() as u32;
@@ -604,6 +649,9 @@ fn process_pair(
     }
 
     let total_seqs = changed_pairs.len();
+    if total_seqs > config.max_seqs {
+        return ProcessPairResult::ExceededMaxSeqs;
+    }
     if total_seqs == 0 {
         // No sequence changes needed - the read already has reference alleles
         // This is NOT an error - the read should be KEPT, just not remapped
@@ -1295,6 +1343,9 @@ pub fn unified_make_reads(
                                         writer.write_all(b"\n").ok();
                                     }
                                 }
+                                ProcessPairResult::ExceededMaxSeqs => {
+                                    stats.dropped_exceeded_max_seqs += 1
+                                }
                                 ProcessPairResult::Unmappable => {
                                     stats.pairs_skipped_unmappable += 1;
                                 }
@@ -1342,6 +1393,9 @@ pub fn unified_make_reads(
                                         writer.write_all(r1.qname()).ok();
                                         writer.write_all(b"\n").ok();
                                     }
+                                }
+                                ProcessPairResult::ExceededMaxSeqs => {
+                                    stats.dropped_exceeded_max_seqs += 1
                                 }
                                 ProcessPairResult::Unmappable => {
                                     // Variant in intron/deletion - discard this pair
@@ -1619,6 +1673,9 @@ fn process_chromosome(
                                 ProcessPairResult::KeepAsIs => {
                                     stats.pairs_keep_no_flip += 1;
                                 }
+                                ProcessPairResult::ExceededMaxSeqs => {
+                                    stats.dropped_exceeded_max_seqs += 1
+                                }
                                 ProcessPairResult::Unmappable => {
                                     stats.pairs_skipped_unmappable += 1;
                                 }
@@ -1657,6 +1714,9 @@ fn process_chromosome(
                                 ProcessPairResult::KeepAsIs => {
                                     // Pair overlaps variants but no sequence change needed
                                     stats.pairs_keep_no_flip += 1;
+                                }
+                                ProcessPairResult::ExceededMaxSeqs => {
+                                    stats.dropped_exceeded_max_seqs += 1
                                 }
                                 ProcessPairResult::Unmappable => {
                                     stats.pairs_skipped_unmappable += 1;

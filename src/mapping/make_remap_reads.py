@@ -40,6 +40,7 @@ def _write_remap_bam_rust_optimized(
     max_seqs: int = 64,
     parallel: bool = True,
     insert_qual: int = 30,
+    telemetry: dict[str, int] | None = None,
 ) -> None:
     """
     Optimized Rust remapping - parses intersect file ONCE, processes chromosomes in parallel.
@@ -59,6 +60,7 @@ def _write_remap_bam_rust_optimized(
         max_seqs=max_seqs,
         parallel=parallel,
         insert_qual=insert_qual,
+        telemetry=telemetry,
     )
 
     success(f"Rust remapper (optimized): {pairs:,} pairs → {haps:,} haplotypes")
@@ -209,6 +211,7 @@ def _write_remap_bam_rust_single(
     max_seqs: int = 64,
     parallel: bool = True,
     insert_qual: int = 30,
+    telemetry: dict[str, int] | None = None,
 ) -> None:
     mode = "parallel" if parallel else "sequential"
     rust_status(f"Using optimized single-end Rust remapper (parse-once, {mode})")
@@ -219,6 +222,7 @@ def _write_remap_bam_rust_single(
         max_seqs=max_seqs,
         parallel=parallel,
         insert_qual=insert_qual,
+        telemetry=telemetry,
     )
     success(f"Rust single-end remapper: {reads:,} reads → {haps:,} haplotypes")
     print_file_path("FASTQ output", fq_out)
@@ -279,6 +283,7 @@ def write_remap_bam(
     include_indels: bool = False,
     insert_qual: int = 30,
     is_paired: bool = True,
+    telemetry: dict[str, int] | None = None,
 ) -> None:
     """Rust-accelerated remapping - parses intersect file once, processes chromosomes in parallel.
 
@@ -295,6 +300,7 @@ def write_remap_bam(
                 max_seqs=max_seqs,
                 parallel=True,
                 insert_qual=insert_qual,
+                telemetry=telemetry,
             )
         else:
             if include_indels:
@@ -315,6 +321,7 @@ def write_remap_bam(
             max_seqs,
             parallel=True,
             insert_qual=insert_qual,
+            telemetry=telemetry,
         )
     else:
         if include_indels:

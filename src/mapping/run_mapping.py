@@ -16,7 +16,12 @@ from pathlib import Path
 from typing import Any
 
 from .filter_remap_reads import filt_remapped_reads, merge_filt_bam
-from .intersect_variant_data import intersect_reads, process_bam, vcf_to_bed
+from .intersect_variant_data import (
+    intersect_reads,
+    process_bam,
+    single_sample_snv_to_bed,
+    vcf_to_bed,
+)
 from .make_remap_reads import write_remap_bam
 
 # Import from local scripts
@@ -127,14 +132,17 @@ def run_make_remap_reads_unified(
         assert isinstance(samples, list) and variant_file is not None  # validated above
         bed_file = f"{out_dir}/{bam_prefix}_{samples[0]}_het_only.bed"
         print("Step 1/2: Converting variants to BED...")
-        vcf_to_bed(
-            vcf_file=variant_file,
-            out_bed=bed_file,
-            samples=samples,
-            include_indels=include_indels,
-            max_indel_len=max_indel_len,
-            biallelic_only=biallelic_only,
-        )
+        if include_indels:
+            vcf_to_bed(
+                vcf_file=variant_file,
+                out_bed=bed_file,
+                samples=samples,
+                include_indels=include_indels,
+                max_indel_len=max_indel_len,
+                biallelic_only=biallelic_only,
+            )
+        else:
+            single_sample_snv_to_bed(str(variant_file), bed_file, samples[0], None, biallelic_only)
         step_prefix = "Step 2/2"
     else:
         # Use provided BED file
@@ -286,8 +294,8 @@ def run_make_remap_reads(
     )
 
     # Create Checks for not integrated options
-    if not wasp_files.is_phased:
-        raise ValueError("Unphased not Implemented")
+    if wasp_files.samples and len(wasp_files.samples) > 1 and not wasp_files.is_phased:
+        raise ValueError("Unphased multi-sample mapping is unsupported")
 
     if wasp_files.samples is None:
         raise ValueError("Zero samples not supported yet")
@@ -299,14 +307,28 @@ def run_make_remap_reads(
     Path(str(wasp_files.out_dir)).mkdir(parents=True, exist_ok=True)
 
     # Create Intermediary Files
-    vcf_to_bed(
-        vcf_file=str(wasp_files.variant_file),
-        out_bed=wasp_files.vcf_bed,
-        samples=wasp_files.samples,
-        include_indels=include_indels,
-        max_indel_len=max_indel_len,
-        biallelic_only=biallelic_only,
-    )
+    telemetry: dict[str, int] = {}
+    if len(wasp_files.samples) == 1 and not include_indels:
+        telemetry.update(
+            single_sample_snv_to_bed(
+                str(wasp_files.variant_file),
+                wasp_files.vcf_bed,
+                wasp_files.samples[0],
+                is_phased,
+                biallelic_only,
+            )
+        )
+        wasp_files.is_phased = is_phased is not False and telemetry["unphased_hets"] == 0
+        wasp_files.phase_policy = {None: "auto", True: "phased", False: "unphased"}[is_phased]
+    else:
+        vcf_to_bed(
+            vcf_file=str(wasp_files.variant_file),
+            out_bed=wasp_files.vcf_bed,
+            samples=wasp_files.samples,
+            include_indels=include_indels,
+            max_indel_len=max_indel_len,
+            biallelic_only=biallelic_only,
+        )
 
     process_bam(
         bam_file=str(wasp_files.bam_file),
@@ -335,8 +357,11 @@ def run_make_remap_reads(
         include_indels=include_indels,
         insert_qual=insert_qual,
         max_seqs=max_seqs,
+        telemetry=telemetry,
         is_paired=bool(wasp_files.is_paired),
     )
+
+    wasp_files.phase_telemetry = telemetry
 
     # Record split Figure 1E non-overlap vs. overlap candidate telemetry in wasp_data_files.json
     _populate_make_reads_split_telemetry(wasp_files)

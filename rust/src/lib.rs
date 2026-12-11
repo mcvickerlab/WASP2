@@ -32,6 +32,7 @@ mod multi_sample;
 mod read_pairer;
 mod scipy_compat;
 mod seq_decode;
+mod snv_phase;
 mod unified_pipeline;
 mod vcf_to_bed;
 
@@ -42,6 +43,7 @@ pub use unified_pipeline::{
 use bam_counter::BamCounter;
 use bam_counter_sc::BamCounterSC;
 use mapping_filter::filter_bam_wasp;
+use pyo3::types::PyDict;
 
 fn parse_numeric_phased_gt(gt: &str) -> Option<u8> {
     // Python parses the first allele after its table-wide phasing checks.
@@ -185,7 +187,7 @@ fn remap_chromosome(
 /// # Returns
 /// (pairs_processed, haplotypes_generated)
 #[pyfunction]
-#[pyo3(signature = (bam_path, intersect_bed, out_r1, out_r2, max_seqs=64, parallel=true, num_threads=0, insert_qual=30))]
+#[pyo3(signature = (bam_path, intersect_bed, out_r1, out_r2, max_seqs=64, parallel=true, num_threads=0, insert_qual=30, telemetry=None))]
 fn remap_all_chromosomes(
     bam_path: &str,
     intersect_bed: &str,
@@ -195,6 +197,7 @@ fn remap_all_chromosomes(
     parallel: bool,
     num_threads: usize,
     insert_qual: u8,
+    telemetry: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<(usize, usize)> {
     if insert_qual > 60 {
         return Err(PyValueError::new_err(
@@ -257,11 +260,14 @@ fn remap_all_chromosomes(
         stats.pairs_processed, stats.haplotypes_generated
     );
 
+    if let Some(dict) = telemetry {
+        dict.set_item("dropped_exceeded_max_seqs", stats.dropped_exceeded_max_seqs)?;
+    }
     Ok((stats.pairs_processed, stats.haplotypes_generated))
 }
 
 #[pyfunction]
-#[pyo3(signature = (bam_path, intersect_bed, out_fq, max_seqs=64, parallel=true, num_threads=0, insert_qual=30))]
+#[pyo3(signature = (bam_path, intersect_bed, out_fq, max_seqs=64, parallel=true, num_threads=0, insert_qual=30, telemetry=None))]
 fn remap_all_chromosomes_single(
     bam_path: &str,
     intersect_bed: &str,
@@ -270,6 +276,7 @@ fn remap_all_chromosomes_single(
     parallel: bool,
     num_threads: usize,
     insert_qual: u8,
+    telemetry: Option<&Bound<'_, PyDict>>,
 ) -> PyResult<(usize, usize)> {
     if insert_qual > 60 {
         return Err(PyValueError::new_err(
@@ -310,6 +317,9 @@ fn remap_all_chromosomes_single(
         stats
     };
 
+    if let Some(dict) = telemetry {
+        dict.set_item("dropped_exceeded_max_seqs", stats.dropped_exceeded_max_seqs)?;
+    }
     Ok((stats.pairs_processed, stats.haplotypes_generated))
 }
 
@@ -1024,6 +1034,7 @@ fn stats_to_pydict(py: Python, stats: &unified_pipeline::UnifiedStats) -> PyResu
     d.set_item("haplotypes_written", stats.haplotypes_written)?;
     d.set_item("pairs_kept", stats.pairs_kept)?;
     d.set_item("pairs_keep_no_flip", stats.pairs_keep_no_flip)?;
+    d.set_item("dropped_exceeded_max_seqs", stats.dropped_exceeded_max_seqs)?;
     d.set_item("pairs_skipped_unmappable", stats.pairs_skipped_unmappable)?;
     d.set_item("pairs_haplotype_failed", stats.pairs_haplotype_failed)?;
     d.set_item("orphan_reads", stats.orphan_reads)?;
@@ -1337,6 +1348,19 @@ fn filter_bed_to_canonical_acgt_snps(bed_path: &str, biallelic_only: bool) -> Py
 }
 
 #[pyfunction]
+#[pyo3(signature = (vcf_path, bed_path, sample, phased=None, biallelic_only=true))]
+fn single_sample_snv_bed(
+    vcf_path: &str,
+    bed_path: &str,
+    sample: &str,
+    phased: Option<bool>,
+    biallelic_only: bool,
+) -> PyResult<(usize, usize)> {
+    snv_phase::export(vcf_path, bed_path, sample, phased, biallelic_only)
+        .map_err(|e| PyValueError::new_err(format!("{e:#}")))
+}
+
+#[pyfunction]
 #[pyo3(signature = (vcf_path, bed_path, samples=None, het_only=true, include_indels=false, max_indel_len=10, include_genotypes=true, biallelic_only=true))]
 fn vcf_to_bed_py(
     vcf_path: &str,
@@ -1551,6 +1575,7 @@ fn wasp2_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(intersect_bam_bed_multi, m)?)?;
 
     // VCF/BCF to BED conversion using noodles (5-6x faster than bcftools)
+    m.add_function(wrap_pyfunction!(single_sample_snv_bed, m)?)?;
     m.add_function(wrap_pyfunction!(vcf_to_bed_py, m)?)?;
 
     // Remapping module - parser (IMPLEMENTED)

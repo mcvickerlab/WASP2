@@ -415,6 +415,8 @@ class PGENSource(VariantSource):
         include_indels: bool = False,
         max_indel_len: int = 10,
         biallelic_only: bool = True,
+        mapping_phase: bool | None = None,
+        mapping_counts: dict[str, int] | None = None,
     ) -> Path:
         """Export one BED row per variant, preserving sample order and phase.
 
@@ -445,6 +447,10 @@ class PGENSource(VariantSource):
                     abs(len(ref) - len(base)) > max_indel_len for base in alternatives
                 ):
                     continue
+                if mapping_counts is not None and any(
+                    a.upper() not in {"A", "C", "G", "T"} for a in [ref, *alternatives]
+                ):
+                    continue
                 genotype_columns = []
                 if selected:
                     self._reader.read_alleles_and_phasepresent(variant_idx, alleles, phase)
@@ -459,6 +465,14 @@ class PGENSource(VariantSource):
                         index = positions[sample]
                         left, right = alleles[2 * index : 2 * index + 2]
                         separator = "|" if phase[index] else "/"
+                        if mapping_counts is not None:
+                            mapping_counts["phased_hets" if phase[index] else "unphased_hets"] += 1
+                            if mapping_phase is True and not phase[index]:
+                                raise ValueError(
+                                    f"Unphased heterozygote at {row['CHROM']}:{row['POS']}"
+                                )
+                            if mapping_phase is False:
+                                separator = "/"
                         genotype_columns.append(
                             f"{left}{separator}{right}" if left >= 0 and right >= 0 else "./."
                         )

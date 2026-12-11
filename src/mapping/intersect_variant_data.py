@@ -69,6 +69,34 @@ def vcf_to_bed(
     return str(result)
 
 
+def single_sample_snv_to_bed(
+    variants: str,
+    output: str,
+    sample: str,
+    is_phased: bool | None,
+    biallelic_only: bool,
+) -> dict[str, int]:
+    """Write the mapping BED with per-site genotype and phase-set information."""
+    if Path(variants).suffix.lower() == ".pgen":
+        from wasp2.io.pgen_source import PGENSource
+
+        counts = {"phased_hets": 0, "unphased_hets": 0}
+        with PGENSource(variants) as source:
+            source.to_bed(
+                Path(output),
+                samples=[sample],
+                biallelic_only=biallelic_only,
+                mapping_phase=is_phased,
+                mapping_counts=counts,
+            )
+        return counts
+
+    from wasp2_rust import single_sample_snv_bed
+
+    phased, unphased = single_sample_snv_bed(variants, output, sample, is_phased, biallelic_only)
+    return {"phased_hets": phased, "unphased_hets": unphased}
+
+
 def process_bam(
     bam_file: str,
     vcf_bed: str,
