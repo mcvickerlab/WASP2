@@ -94,11 +94,26 @@ than the mapping command's ``--indels``; single-cell counting has no indel mode.
 Inserted-base quality is part of remapped FASTQ construction, not an allele-count
 quality filter.
 
-Notes:
+Single-sample SNV phasing
+^^^^^^^^^^^^^^^^^^^^^^^^^
 
-* paired-end input is required
-* phased genotypes are strongly recommended
-* supported variant formats are VCF, VCF.GZ, BCF, and PGEN
+For ``--variants snv``, select one donor with ``--samples``. The mapper accepts
+single-end and paired-end reads with VCF, VCF.GZ, BCF, or PGEN inputs. By
+default it reads phase per heterozygous site. Sites in one phased block use the
+existing two-haplotype path. Each distinct VCF phase set (``FORMAT/PS``) and each
+unphased site can vary independently. Phased calls without a phase-set label
+share an implicit block on their chromosome.
+
+For example, a fragment that spans one phased block and one unphased SNV has
+four compatible allele assignments. If the observed fragment matches one, the
+mapper writes the other three for remapping. Both mates receive the same allele
+at a shared site. All emitted children must pass the remapping filter.
+
+Use ``--phased`` to require phased heterozygotes, or ``--unphased`` to treat each
+heterozygous site independently. ``--max-seqs`` limits the number of alternate
+sequences (or mate pairs) per fragment and defaults to 64. A fragment that
+exceeds the limit is discarded in full. The make-reads JSON reports the count
+as ``phase_telemetry.dropped_exceeded_max_seqs``.
 
 ``filter-remapped``
 ~~~~~~~~~~~~~~~~~~~
