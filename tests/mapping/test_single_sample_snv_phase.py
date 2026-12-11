@@ -2,6 +2,7 @@
 
 import itertools
 import json
+from pathlib import Path
 
 import pysam
 import pytest
@@ -154,3 +155,42 @@ def test_pgen_mixed_selected_sample(tmp_path):
     meta = json.loads(receipt.read_text())
     assert len(records(meta["remap_fq1"])) == 3
     assert meta["phase_telemetry"]["unphased_hets"] == 1
+
+
+def test_unphased_only_fragment_in_majority_phased_file(tmp_path):
+    sites = [(i, True, None) for i in range(100)] + [(110, False, None)]
+    meta = run(tmp_path, sites)
+    assert meta["phase_telemetry"]["phased_hets"] == 100
+    assert meta["phase_telemetry"]["unphased_hets"] == 1
+    assert [r[1][10] for r in records(meta["remap_fq1"])] == ["C"]
+
+
+def test_reversed_haplotype_orientation_and_incompatible_observation_limit(tmp_path):
+    sites = [(105, True, 9), (110, True, 9), (114, False, None)]
+    bam, vcf = inputs(tmp_path, sites)
+    source = Path(vcf)
+    lines = source.read_text().splitlines()
+    lines[-2] = lines[-2].replace("0|1:9", "1|0:9")
+    assert "1|0" in lines[-2]
+    source.write_text("\n".join(lines) + "\n")
+    # Original AAA cannot occur on this phased block, so all four children
+    # differ from the original despite there being just two independent axes.
+    for cap in (4, 3):
+        out = tmp_path / f"limit_{cap}"
+        j = out / "out.json"
+        run_make_remap_reads(
+            bam,
+            vcf,
+            samples=["donor"],
+            is_paired=False,
+            out_dir=str(out),
+            out_json=str(j),
+            max_seqs=cap,
+        )
+        meta = json.loads(j.read_text())
+        children = records(meta["remap_fq1"])
+        got = {tuple(seq[i] for i in (5, 10, 14)) for _, seq, _ in children}
+        expected = set(itertools.product(("A", "C"), repeat=3))
+        expected = {p for p in expected if p[0] != p[1]} if cap == 4 else set()
+        assert got == expected
+        assert meta["phase_telemetry"]["dropped_exceeded_max_seqs"] == int(cap == 3)
