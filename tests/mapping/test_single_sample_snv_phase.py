@@ -205,3 +205,40 @@ def test_phased_block_inside_mixed_file_has_genomically_ordered_edits(tmp_path, 
     assert [seq for _, seq, _ in records(meta["remap_fq1"])] == ["C" * 24]
     if paired:
         assert [seq for _, seq, _ in records(meta["remap_fq2"])] == ["G" * 24]
+
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_phased_without_ps_orders_snvs(tmp_path, paired):
+    bam, vcf = inputs(tmp_path, [], paired=paired)
+    # Dense sites trigger non-genomic interval-tree visitation. Encode an
+    # observable pattern in haplotype 2 and keep haplotype 1 all reference.
+    positions = range(60, 170)
+    alleles = {pos: "CGT"[pos % 3] for pos in positions}
+    with Path(vcf).open("w") as out:
+        out.write(
+            "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=1000>\n"
+            '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tdonor\n"
+        )
+        for pos, alt in alleles.items():
+            out.write(f"chr1\t{pos + 1}\t.\tA\t{alt}\t.\tPASS\t.\tGT\t0|1\n")
+    receipt = tmp_path / "out.json"
+    run_make_remap_reads(
+        bam,
+        vcf,
+        samples=["donor"],
+        is_paired=paired,
+        out_dir=str(tmp_path),
+        out_json=str(receipt),
+    )
+    meta = json.loads(receipt.read_text())
+    qualities = "".join(chr(33 + q) for q in range(10, 34))
+    for mate, start in enumerate([100, 110] if paired else [100], 1):
+        expected = "".join(alleles[pos] for pos in range(start, start + 24))
+        expected_qual = qualities
+        if mate == 2:
+            expected = expected.translate(str.maketrans("ACGT", "TGCA"))[::-1]
+            expected_qual = qualities[::-1]
+        assert [(s, q) for _, s, q in records(meta[f"remap_fq{mate}"])] == [
+            (expected, expected_qual)
+        ]

@@ -221,13 +221,17 @@ pub fn intersect_bam_with_store(
         .map(|(k, v)| (k.clone(), SortedQuerent::new(v)))
         .collect();
 
-    // The phased sequence builder applies edits in genomic order. Interval-tree
-    // queries make no ordering guarantee. For phase-aware inputs, order every
-    // fragment, including fragments that only overlap one phased block.
-    let phase_aware = store
+    // Sequence reconstruction applies SNV edits from left to right. Interval
+    // trees do not guarantee that order, regardless of how the GT is phased.
+    // Retain the existing ordering policy for stores containing indels.
+    let order_hits = store
         .variants
         .iter()
-        .any(|v| v.genotype.contains(['/', '@']));
+        .all(|v| v.ref_allele.len() == 1 && v.alt_allele.split(',').all(|alt| alt.len() == 1))
+        || store
+            .variants
+            .iter()
+            .any(|v| v.genotype.contains(['/', '@']));
 
     // Use read() with pre-allocated Record instead of records() iterator for better performance
     let mut read = bam::Record::new();
@@ -298,7 +302,7 @@ pub fn intersect_bam_with_store(
         if seen_indices.is_empty() {
             continue;
         }
-        if phase_aware {
+        if order_hits {
             seen_indices.sort_unstable_by_key(|&idx| store.variants[idx as usize].start);
         }
         reads_with_overlaps += 1;
