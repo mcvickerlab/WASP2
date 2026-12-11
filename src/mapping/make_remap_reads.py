@@ -60,7 +60,7 @@ def _write_remap_bam_rust_optimized(
         max_seqs=max_seqs,
         parallel=parallel,
         insert_qual=insert_qual,
-        telemetry=telemetry,
+        **({"telemetry": telemetry} if telemetry is not None else {}),
     )
 
     success(f"Rust remapper (optimized): {pairs:,} pairs → {haps:,} haplotypes")
@@ -222,7 +222,7 @@ def _write_remap_bam_rust_single(
         max_seqs=max_seqs,
         parallel=parallel,
         insert_qual=insert_qual,
-        telemetry=telemetry,
+        **({"telemetry": telemetry} if telemetry is not None else {}),
     )
     success(f"Rust single-end remapper: {reads:,} reads → {haps:,} haplotypes")
     print_file_path("FASTQ output", fq_out)
