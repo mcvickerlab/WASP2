@@ -256,6 +256,23 @@ def get_compared_imbalance(
     return df_dict
 
 
+def _balanced_pair_log_likelihood(
+    disp: float,
+    ref1: NDArray[np.uint64],
+    n1: NDArray[np.uint64],
+    ref2: NDArray[np.uint64],
+    n2: NDArray[np.uint64],
+) -> float | None:
+    """Return the exact common optimum for two balanced single-marker groups."""
+    if len(ref1) != 1 or len(ref2) != 1:
+        return None
+    if 2 * int(ref1[0]) != int(n1[0]) or 2 * int(ref2[0]) != int(n2[0]):
+        return None
+    # Symmetry and concavity give mu = 1/2 for each group and their joint
+    # fit. Separate optimizer roundoff can create a spurious likelihood gain.
+    return -float(opt_prob(0.5, disp, ref1[0], n1[0]) + opt_prob(0.5, disp, ref2[0], n2[0]))
+
+
 def compare_imbalance_between_groups(
     disp: float,
     ref_counts1: NDArray[np.uint64],
@@ -291,6 +308,13 @@ def compare_imbalance_between_groups(
 
         region_ref2 = ref_counts2[snp_list,]
         region_n2 = n_counts2[snp_list,]
+
+        balanced = _balanced_pair_log_likelihood(
+            disp, region_ref1, region_n1, region_ref2, region_n2
+        )
+        if balanced is not None:
+            group_results.append((region, 1, 0.5, 0.5, 0.5, balanced, balanced, 1.0))
+            continue
 
         # Process which model we'll use to process likelihood per group
         like_func: Callable[..., Any]
@@ -584,6 +608,13 @@ def compare_imbalance_between_groups_diff_snps(
         snp_list2 = region_snp_dict2[region]
         region_ref2 = ref_counts2[snp_list2,]
         region_n2 = n_counts2[snp_list2,]
+
+        balanced = _balanced_pair_log_likelihood(
+            disp, region_ref1, region_n1, region_ref2, region_n2
+        )
+        if balanced is not None:
+            group_results.append((region, 1, 1, 0.5, 0.5, 0.5, balanced, balanced, 1.0))
+            continue
 
         if phased:
             assert phase_array1 is not None and phase_array2 is not None

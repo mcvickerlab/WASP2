@@ -495,3 +495,28 @@ def test_linear_small_dispersion_converges_to_binomial_lrt(tmp_path, policy):
     )["results"][0]
     assert result["null_ll"] <= result["alt_ll"] <= 0
     assert abs(result["pval"] - 0.3437614098975138) < 1e-8
+
+
+@pytest.mark.parametrize("dtype", [np.uint16, np.uint64])
+@pytest.mark.parametrize("shared", [True, False])
+def test_two_balanced_groups_have_exactly_zero_likelihood_gain(dtype, shared):
+    from analysis.compare_ai import (
+        compare_imbalance_between_groups,
+        compare_imbalance_between_groups_diff_snps,
+    )
+
+    rho = 0.0001857016747813126
+    k1, n1, k2, n2 = (np.array(x, dtype=dtype) for x in ([18, 19], [36, 36], [28, 28], [56, 56]))
+    groups = {"balanced": (0,), "unequal": (1,)}
+    if shared:
+        frame = compare_imbalance_between_groups(rho, k1, n1, k2, n2, groups)
+    else:
+        frame = compare_imbalance_between_groups_diff_snps(
+            rho, k1, n1, None, groups, k2, n2, None, groups
+        )
+    result = frame.set_index("region")
+    row = result.loc["balanced"]
+    assert row.mu1 == row.mu2 == row.combined_mu == 0.5
+    assert row.alt_ll == row.null_ll < 0
+    assert row.pval == row.fdr_pval == 1
+    assert result.loc["unequal", "pval"] < 1
