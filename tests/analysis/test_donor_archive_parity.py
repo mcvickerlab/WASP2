@@ -98,6 +98,71 @@ def test_donor_default_pseudocount_matches_python(tmp_path):
     assert comparison["status"] == "PASS", comparison
 
 
+def concentrated_feature_reference(frame, fit, phased, model):
+    """Evaluate two-marker features by rising products at the archived fit.
+
+    At very high concentration the archived difference of log-beta functions
+    loses precision. The fixture has small integer counts, so each ratio can
+    instead be formed from a short product without gamma functions.
+    """
+    import math
+
+    from scipy.optimize import minimize_scalar
+    from scipy.special import expit
+    from scipy.stats import chi2, false_discovery_control
+
+    rows = []
+    for region, group in frame.groupby("region"):
+        assert len(group) == 2
+        ref = group["ref_count"].sum()
+        alt = group["alt_count"].sum()
+        observations = []
+        for marker in group.itertuples():
+            k = int(marker.ref_count)
+            n = k + int(marker.alt_count)
+            rho = fit if model == "single" else expit(fit[0] + n * fit[1])
+            concentration = (1 - rho) / rho
+            assert concentration >= 65536
+            observations.append((k, n, concentration))
+
+        def mass(i, p, observations=observations):
+            k, n, c = observations[i]
+            return (
+                math.comb(n, k)
+                * math.prod((p * c + j) / (c + j) for j in range(k))
+                * math.prod(((1 - p) * c + j) / (c + k + j) for j in range(n - k))
+            )
+
+        def likelihood(p, mass=mass):
+            second = mass(1, 1 - p)
+            if not phased:
+                second = (second + mass(1, p)) / 2
+            return math.log(mass(0, p)) + math.log(second)
+
+        assert group["GT"].nunique() == 2
+        null = likelihood(0.5)
+        result = minimize_scalar(lambda p, fn=likelihood: -fn(p), method="bounded", bounds=(0, 1))
+        assert result.success
+        lrt = max(0, 2 * (-result.fun - null))
+        rows.append(
+            {
+                "region": region,
+                "ref_count": ref,
+                "alt_count": alt,
+                "N": ref + alt,
+                "snp_count": 2,
+                "null_ll": null,
+                "alt_ll": -result.fun,
+                "mu": result.x,
+                "lrt": lrt,
+                "pval": chi2.sf(lrt, 1),
+            }
+        )
+    result = pd.DataFrame(rows)
+    result["fdr_pval"] = false_discovery_control(result["pval"])
+    return result
+
+
 @pytest.mark.rust
 @pytest.mark.parametrize("dispersion_scope", ["global", "per-donor"])
 @pytest.mark.parametrize("phased", [False, True])
@@ -205,7 +270,17 @@ def test_overlapping_donor_features_match_python(tmp_path, dispersion_scope, pha
                 "rust_fit": fits.loc[donor].to_dict(),
             }
         )
-        if comparison["status"] != "PASS":
+        if pc == 0 and dispersion_scope == "per-donor" and donor == "donorB":
+            # Keep the archived fit and counts. Check the concentrated likelihood
+            # against an independent exact product, including the phase mixture.
+            exact = concentrated_feature_reference(base, expected_fit, phased, model)
+            observed = actual.loc[actual["donor_id"] == donor]
+            checked = compare_frames(exact, observed)
+            assert checked["status"] == "PASS", (diag_payload, checked)
+            assert set(comparison["failures"]).isdisjoint(
+                {"ref_count", "alt_count", "N", "snp_count"}
+            )
+        elif comparison["status"] != "PASS":
             # On Linux x86_64 legacy original-csv (uint16) with pc=1, glibc logf(N+1)
             # matches IEEE-754 nearest f32 (< 0.5 ULP) whereas NumPy 1.26.4 AVX2 SIMD
             # logf can differ by 1 ULP (<= 2^-21). Near lrt=0 on balanced rows, chi2.sf

@@ -278,7 +278,79 @@ pub(crate) fn numpy_sum(values: &[f64]) -> f64 {
     numpy_sum(&values[..middle]) + numpy_sum(&values[middle..])
 }
 
-/// SciPy's beta-binomial log PMF, preserving its three betaln evaluations.
+// Gamma subtraction loses low bits as the concentration or the depth grows.
+// Below this limit keep the archived arithmetic, including its rounding order.
+const STABLE_LIMIT: f64 = 65536.0;
+const WIDE_DEPTH: f64 = u16::MAX as f64;
+
+/// log Γ(x + 1) − x log(x) + x, with the removable singularity at zero filled in.
+fn factorial_remainder(x: f64) -> f64 {
+    if x == 0.0 {
+        return 0.0;
+    }
+    if x < 16.0 {
+        return lgamma_positive(x + 1.0) - x * x.ln() + x;
+    }
+    let t = 1.0 / x;
+    let u = t * t;
+    0.5 * (std::f64::consts::TAU.ln() + x.ln())
+        + t * (1.0 / 12.0 + u * (-1.0 / 360.0 + u * (1.0 / 1260.0 - u / 1680.0)))
+}
+
+/// x log(x / expected) − x + expected. Compute the small residual separately
+/// so rounding a large expected count cannot swamp a near-zero deviance.
+fn deviance(x: f64, expected: f64, residual: f64) -> f64 {
+    if x == 0.0 {
+        return expected;
+    }
+    if residual.abs() < 0.125 * x {
+        let v = (residual / x) / (2.0 - residual / x);
+        let mut sum = residual * v;
+        let mut term = x * v;
+        for i in 1..=7 {
+            term *= v * v;
+            sum += term * (2.0 / (2 * i + 1) as f64);
+        }
+        sum
+    } else {
+        x * (x.ln() - expected.ln()) - residual
+    }
+}
+
+/// Factor the beta-binomial into binomial masses at the posterior mean p.
+/// For B(x,y) = Bin(x; x+y,p), the mass is B(k,f) B(a,b) / B(a+k,b+f)
+/// times (1+n/(a+b)) / ((1+k/a)(1+f/b)). The posterior deviance vanishes.
+/// This avoids both large log-beta differences and a loop over sequencing depth.
+fn stable_mass(k: f64, n: f64, a: f64, b: f64) -> f64 {
+    let f = n - k;
+    // If the sum overflows, the finite-depth distribution is already at
+    // its binomial limit. A common rescaling preserves the mean.
+    if !(a + b).is_finite() {
+        return stable_mass(k, n, a * 0.5, b * 0.5);
+    }
+    let m = a + b;
+    let total = m + n;
+    let p = (a + k) / total;
+    let q = (b + f) / total;
+    let delta = k * (b / total) - f * (a / total);
+    let mode = |x, y| factorial_remainder(x + y) - factorial_remainder(x) - factorial_remainder(y);
+    let data = mode(k, f) - deviance(k, n * p, delta) - deviance(f, n * q, -delta);
+    let prior = mode(a, b)
+        - deviance(a, (m / total) * (a + k), -delta)
+        - deviance(b, (m / total) * (b + f), delta);
+    let log_increment = |x: f64, y: f64| {
+        let r = x / y;
+        if r.is_finite() {
+            r.ln_1p()
+        } else {
+            x.ln() - y.ln()
+        }
+    };
+    let ratio = log_increment(n, m) - log_increment(k, a) - log_increment(f, b);
+    data + prior - mode(a + k, b + f) + ratio
+}
+
+/// SciPy-compatible beta-binomial log PMF for wide counts.
 pub(crate) fn betabinom_logpmf(k: u32, n: u32, alpha: f64, beta: f64) -> Result<f64> {
     if !alpha.is_finite() || !beta.is_finite() || alpha <= 0.0 || beta <= 0.0 {
         bail!("beta-binomial shape parameters must be finite and positive");
@@ -291,6 +363,9 @@ pub(crate) fn betabinom_logpmf(k: u32, n: u32, alpha: f64, beta: f64) -> Result<
     }
     let k = f64::from(k);
     let n = f64::from(n);
+    if alpha + beta >= STABLE_LIMIT || n >= WIDE_DEPTH {
+        return Ok(stable_mass(k, n, alpha, beta));
+    }
     let combiln = -(n + 1.0).ln() - betaln_positive(n - k + 1.0, k + 1.0);
     Ok(combiln + betaln_positive(k + alpha, n - k + beta) - betaln_positive(alpha, beta))
 }
@@ -317,6 +392,9 @@ pub(crate) fn betabinom_logpmf_csv(
     }
     let k = f64::from(k);
     let n = f64::from(n);
+    if alpha + beta >= STABLE_LIMIT || n >= WIDE_DEPTH {
+        return Ok(stable_mass(k, n, alpha, beta));
+    }
     let log_depth = ((n + 1.0) as f32).ln();
     let combinatorial_beta = betaln_positive(n - k + 1.0, k + 1.0);
     let combiln = if scalar_observation {
@@ -327,27 +405,7 @@ pub(crate) fn betabinom_logpmf_csv(
     Ok(combiln + betaln_positive(k + alpha, n - k + beta) - betaln_positive(alpha, beta))
 }
 
-/// Cancellation-free `ln(Gamma(x + c) / Gamma(x))` for positive real `x` and `c >= 0`,
-/// switching to `ln1p`-minus-`u` Stirling expansion when `x > 1e6` and `c <= 1e-3 * x`
-/// so `M = alpha + beta > 10^7` (`rho -> 0`) never suffers `lgamma(M + n) - lgamma(M)` loss.
-#[inline]
-fn ln_pochhammer_cont(x: f64, c: f64) -> f64 {
-    if c == 0.0 {
-        return 0.0;
-    }
-    if x > 1.0e6 && c <= 1.0e-3 * x {
-        let u = c / x;
-        // ln(1 + u) - u = -u^2 * (1/2 - u/3 + u^2/4 - u^3/5 + u^4/6) for |u| <= 1e-3 (< 1e-21 err):
-        let ln1p_minus_u = -(u * u) * (0.5 - u * ((1.0 / 3.0) - u * (0.25 - u * (0.2 - u / 6.0))));
-        let stir_corr = -c / (12.0 * x * (x + c));
-        return c * x.ln() + (c - 0.5) * u.ln_1p() + x * ln1p_minus_u + stir_corr;
-    }
-    lgamma_positive(x + c) - lgamma_positive(x)
-}
-
-/// Continuous-support Beta-Binomial log-PMF (`k >= 0, n >= k, alpha > 0, beta > 0`) for
-/// opt-in capture-offset Beta-Binomial inference with null-aligned continuous pseudocounts
-/// and cancellation-free Pochhammer evaluation when `alpha + beta > 10^7`.
+/// Continuous pseudo-counts in capture-offset inference use the same kernel.
 pub(crate) fn betabinom_logpmf_cont(k: f64, n: f64, alpha: f64, beta: f64) -> Result<f64> {
     if !alpha.is_finite() || !beta.is_finite() || alpha <= 0.0 || beta <= 0.0 {
         bail!("beta-binomial shape parameters must be finite and positive");
@@ -358,15 +416,11 @@ pub(crate) fn betabinom_logpmf_cont(k: f64, n: f64, alpha: f64, beta: f64) -> Re
     if n == 0.0 {
         return Ok(0.0);
     }
-    let combiln = -(n + 1.0).ln() - betaln_positive(n - k + 1.0, k + 1.0);
-    let m_tot = alpha + beta;
-    if m_tot > 1.0e7 {
-        let ratio_ln = ln_pochhammer_cont(alpha, k) + ln_pochhammer_cont(beta, n - k)
-            - ln_pochhammer_cont(m_tot, n);
-        Ok(combiln + ratio_ln)
-    } else {
-        Ok(combiln + betaln_positive(k + alpha, n - k + beta) - betaln_positive(alpha, beta))
+    if alpha + beta >= STABLE_LIMIT || n >= WIDE_DEPTH {
+        return Ok(stable_mass(k, n, alpha, beta));
     }
+    let combiln = -(n + 1.0).ln() - betaln_positive(n - k + 1.0, k + 1.0);
+    Ok(combiln + betaln_positive(k + alpha, n - k + beta) - betaln_positive(alpha, beta))
 }
 
 #[cfg(test)]
@@ -504,11 +558,30 @@ mod tests {
             (0, 10, 0.1, 0.2, -0.656035869515514),
             (5, 10, 1.0, 1.0, -2.3978952727983707),
             (100, 200, 50.0, 50.0, -3.4271728015926755),
-            (12, 50, 1e7, 1e7, -9.134989546611905),
             (3, 12, 0.0001, 0.5, -10.168874588765625),
         ] {
             close(betabinom_logpmf(k, n, a, b).unwrap(), expected);
         }
+    }
+
+    #[test]
+    fn large_shapes_preserve_a_finite_probability_ratio() {
+        // Exact integer products evaluated with 60 decimal digits. The
+        // historical three-beta expression gives -9.134989546611905.
+        close(
+            betabinom_logpmf(12, 50, 1e7, 1e7).unwrap(),
+            -9.134989536439806,
+        );
+        for shape in [1e18, 1e300, 1e308] {
+            let log_mass = betabinom_logpmf(11, 18, shape, shape).unwrap();
+            close(log_mass, (31824.0_f64 / 262144.0).ln());
+            close(log_mass, betabinom_logpmf(7, 18, shape, shape).unwrap());
+            close(
+                log_mass,
+                betabinom_logpmf_csv(11, 18, shape, shape, true).unwrap(),
+            );
+        }
+        assert!(betabinom_logpmf(55, 100, 1e-308, 1e6).unwrap().is_finite());
     }
 
     #[test]

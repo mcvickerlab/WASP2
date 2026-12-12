@@ -271,7 +271,9 @@ fn clamp_rho(rho: f64) -> f64 {
     } else if rho >= 1.0 {
         1.0 - RHO_EPSILON
     } else {
-        rho
+        // Subnormal positive rho can overflow the reciprocal used to form
+        // the shape parameters. All such values have the same binomial limit.
+        rho.max(f64::MIN_POSITIVE)
     }
 }
 
@@ -496,6 +498,33 @@ fn optimize_prob(
         };
 
         let mu = scipy_bounded_minimize(objective, 0.0, 1.0, 1e-5, 500)?;
+        let k = ref_counts[0];
+        let other = n_array[0] - k;
+        // Concavity gives an upper bound on the improvement over 1/2.
+        // Paired terms cancel in the derivative, leaving |k - other|
+        // terms of magnitude at most 1/(1/2 + min(k,other)/concentration).
+        let factor = disp / (1.0 - disp);
+        let bound = (mu - 0.5).abs() * f64::from(k.abs_diff(other))
+            / (0.5 + f64::from(k.min(other)) * factor);
+        if bound < 1e-17 {
+            return Ok((-objective(0.5), 0.5));
+        }
+        // A tiny gain between two log masses can lose its sign when the
+        // masses are evaluated separately. Pair common factors in the
+        // likelihood ratio and cap direct summation work at large depths.
+        if bound < 1e-8 && n_array[0] <= 1_000_000 {
+            let (small, large) = (k.min(other), k.max(other));
+            let d = if k >= other { mu - 0.5 } else { 0.5 - mu };
+            let shift = |i: u32| d / (0.5 + f64::from(i) * factor);
+            let paired = (0..small).map(|i| (-shift(i).powi(2)).ln_1p()).sum::<f64>();
+            let extra = (small..large).map(|i| shift(i).ln_1p()).sum::<f64>();
+            let gain = paired + extra;
+            return if gain > 0.0 {
+                Ok((-objective(0.5) + gain, mu))
+            } else {
+                Ok((-objective(0.5), 0.5))
+            };
+        }
         let alt_ll = -objective(mu);
         return Ok((alt_ll, mu));
     }

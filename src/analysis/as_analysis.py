@@ -102,6 +102,25 @@ def beta_binomial_logpmf(k: Any, n: Any, alpha: Any, beta: Any) -> Any:
     """
     ref, depth = np.asarray(k), np.asarray(n)
     shape_a, shape_b = np.asarray(alpha, dtype=np.float64), np.asarray(beta, dtype=np.float64)
+    # Match the Rust stability boundary. Preserve the archived count precision
+    # for other rows even when a batch contains extreme shape parameters.
+    with np.errstate(over="ignore"):
+        large = (shape_a + shape_b >= 65536.0) | (depth >= 65535)
+    if np.any(large):
+        from wasp2_rust import stable_betabinom
+
+        r, d, a, b, large = np.broadcast_arrays(ref, depth, shape_a, shape_b, large)
+        use = large & (a > 0) & (b > 0) & np.isfinite(a) & np.isfinite(b) & (r >= 0) & (r <= d)
+        if np.any(use):
+            out = np.empty(r.shape, dtype=np.float64)
+            out[use] = stable_betabinom(*(x[use].tolist() for x in (r, d, a, b)))
+            if not np.all(use):
+                out[~use] = _ordinary_logpmf(r[~use], d[~use], a[~use], b[~use], ref.ndim == 0)
+            return out[()]
+    return _ordinary_logpmf(ref, depth, shape_a, shape_b, ref.ndim == 0)
+
+
+def _ordinary_logpmf(ref: Any, depth: Any, shape_a: Any, shape_b: Any, scalar: bool) -> Any:
     if not (
         ref.dtype == np.uint16
         and depth.dtype == np.uint16
@@ -110,10 +129,9 @@ def beta_binomial_logpmf(k: Any, n: Any, alpha: Any, beta: Any) -> Any:
         and np.all(np.isfinite(shape_a) & (shape_a > 0))
         and np.all(np.isfinite(shape_b) & (shape_b > 0))
     ):
-        return betabinom.logpmf(k, n, alpha, beta)
+        return betabinom.logpmf(ref, depth, shape_a, shape_b)
     from wasp2_rust import compat_betaln
 
-    scalar = ref.ndim == 0
     ref, depth, shape_a, shape_b = np.broadcast_arrays(ref, depth, shape_a, shape_b)
     wide_ref, wide_depth = ref.astype(np.float64), depth.astype(np.float64)
     left = np.concatenate(
