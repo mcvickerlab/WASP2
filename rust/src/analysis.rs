@@ -82,6 +82,7 @@ pub struct AnalysisOutput {
 /// Select the numerical input contract independently of count storage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NumericPolicy {
+    Centered,
     OriginalCsv,
     Wide,
 }
@@ -91,13 +92,14 @@ impl NumericPolicy {
         match self {
             Self::OriginalCsv => "original-csv",
             Self::Wide => "wide",
+            Self::Centered => "centered",
         }
     }
 
     fn logpmf(self, k: u32, n: u32, alpha: f64, beta: f64, scalar: bool) -> Result<f64> {
         match self {
             Self::OriginalCsv => betabinom_logpmf_csv(k, n, alpha, beta, scalar),
-            Self::Wide => betabinom_logpmf(k, n, alpha, beta),
+            Self::Wide | Self::Centered => betabinom_logpmf(k, n, alpha, beta),
         }
     }
 }
@@ -108,7 +110,8 @@ impl std::str::FromStr for NumericPolicy {
         match value {
             "original-csv" => Ok(Self::OriginalCsv),
             "wide" => Ok(Self::Wide),
-            _ => anyhow::bail!("numeric_policy must be 'original-csv' or 'wide'"),
+            "centered" => Ok(Self::Centered),
+            _ => anyhow::bail!("numeric_policy must be 'original-csv', 'centered' or 'wide'"),
         }
     }
 }
@@ -401,10 +404,47 @@ fn betabinom_logpmf_sum_with_policy(
 // Optimization Functions
 // ============================================================================
 
+/// Null likelihood relative to the binomial at p = 1/2. Removing a constant
+/// preserves the optimizer while avoiding system-dependent log-gamma terms.
+/// For t = rho/(1-rho) the two rising factorials use 2t, the total uses t.
+fn null_log_ratio(counts: &[u32], depths: &[u32], max_depth: usize, rho: f64) -> f64 {
+    let t = rho / (1.0 - rho);
+    let factors = |step: f64| {
+        let mut prefix = Vec::with_capacity(max_depth + 1);
+        let (mut sum, mut carry) = (0.0, 0.0);
+        prefix.push(sum);
+        for j in 0..max_depth {
+            let y = libm::log1p(step * j as f64) - carry;
+            let next = sum + y;
+            carry = (next - sum) - y;
+            sum = next;
+            prefix.push(sum);
+        }
+        prefix
+    };
+    let allele = factors(2.0 * t);
+    let total = factors(t);
+    let terms: Vec<_> = counts
+        .iter()
+        .zip(depths)
+        .map(|(&k, &n)| allele[k as usize] + allele[(n - k) as usize] - total[n as usize])
+        .collect();
+    numpy_sum(&terms)
+}
+
 /// Optimize dispersion parameter using Brent's method
 ///
 /// Python equivalent: `minimize_scalar()` in scipy.optimize
 fn optimize_dispersion(ref_counts: &[u32], n_array: &[u32], policy: NumericPolicy) -> Result<f64> {
+    if matches!(policy, NumericPolicy::Centered) {
+        let max_depth = n_array.iter().copied().max().unwrap_or_default() as usize;
+        anyhow::ensure!(
+            max_depth <= u16::MAX as usize,
+            "centered diagnostic supports up to 65535 total votes after pseudocounts"
+        );
+        let objective = |rho| -null_log_ratio(ref_counts, n_array, max_depth, clamp_rho(rho));
+        return scipy_bounded_minimize(objective, 0.0, 1.0, 1e-5, 500);
+    }
     // Objective function: negative log-likelihood of null model (prob=0.5)
     let objective = |rho: f64| -> f64 {
         // Clamp rho to prevent division by zero (Issue #228)
@@ -1112,6 +1152,158 @@ fn raw_depth(variant: &VariantCounts, pseudocount: u32) -> Result<u32> {
         .ok_or_else(|| anyhow::anyhow!("raw read depth exceeds the supported range"))
 }
 
+/// Centered log likelihood for integer beta-binomial observations.
+/// Pair shared rising factors around mu = 1/2 before taking logarithms.
+/// The ratio cancels both the binomial coefficient and shape-sum factors.
+#[derive(Clone, Copy)]
+struct Contrast {
+    paired: u32,
+    larger: u32,
+    orientation: f64,
+    step: f64,
+}
+
+impl Contrast {
+    fn gain(&self, d: f64) -> f64 {
+        let mut gain = 0.;
+        for j in 0..self.paired {
+            let x = d / (0.5 + f64::from(j) * self.step);
+            gain += (-x * x).ln_1p();
+        }
+        for j in self.paired..self.larger {
+            gain += (self.orientation * d / (0.5 + f64::from(j) * self.step)).ln_1p();
+        }
+        gain
+    }
+
+    fn score(&self, d: f64) -> (f64, f64) {
+        let (mut s, mut info) = (0., 0.);
+        for j in 0..self.paired {
+            let h = 0.5 + f64::from(j) * self.step;
+            let z = (h - d) * (h + d);
+            s -= 2. * d / z;
+            info += 2. * (h * h + d * d) / (z * z);
+        }
+        for j in self.paired..self.larger {
+            let h = 0.5 + f64::from(j) * self.step;
+            let x = 1. / (h + self.orientation * d);
+            s += self.orientation * x;
+            info += x * x;
+        }
+        (s, info)
+    }
+}
+
+fn centered_fit(
+    counts: &[u32],
+    depths: &[u32],
+    rho: &[f64],
+    phase: Option<&[u8]>,
+) -> Result<(f64, f64)> {
+    anyhow::ensure!(
+        depths.iter().map(|&x| u64::from(x)).sum::<u64>() <= 65535,
+        "centered diagnostic supports up to 65535 total votes after pseudocounts"
+    );
+    let mut rows = Vec::with_capacity(counts.len());
+    for (i, &k) in counts.iter().enumerate() {
+        let a = depths[i] - k;
+        anyhow::ensure!(
+            a > 0 && k > 0,
+            "centered diagnostic requires both counts positive after pseudocounts"
+        );
+        let flip = phase.is_some_and(|g| g[i] != g[0]);
+        let r = clamp_rho(rho[i]);
+        rows.push(Contrast {
+            paired: k.min(a),
+            larger: k.max(a),
+            orientation: if (k >= a) ^ flip { 1. } else { -1. },
+            step: r / (1. - r),
+        });
+    }
+    let (gain, d) = if phase.is_some() || rows.len() == 1 {
+        // Strictly concave with positive counts. Safeguard the Newton step.
+        let (mut low, mut high, mut d) = (-0.5, 0.5, 0.);
+        for _ in 0..64 {
+            let mut s = 0.;
+            let mut info = 0.;
+            for row in &rows {
+                let (score, curv) = row.score(d);
+                s += score;
+                info += curv;
+            }
+            let trial = d + s / info;
+            if (trial - d).abs() <= 2. * f64::EPSILON {
+                break;
+            }
+            if s > 0. {
+                low = d;
+            } else {
+                high = d;
+            }
+            d = if low < trial && trial < high {
+                trial
+            } else {
+                0.5 * (low + high)
+            };
+        }
+        (rows.iter().map(|r| r.gain(d)).sum::<f64>(), d)
+    } else {
+        // The first marker sets the reference orientation. Other markers
+        // keep the two orientations with equal prior mass.
+        let gain = |radius: f64| {
+            let d = radius * rows[0].orientation;
+            let mut sum = rows[0].gain(d);
+            for row in &rows[1..] {
+                let a = row.gain(d);
+                let b = row.gain(-d);
+                let z = 0.5 * (a - b).abs();
+                let log_cosh = if z < 20. {
+                    (2. * (0.5 * z).sinh().powi(2)).ln_1p()
+                } else {
+                    z + (-2. * z).exp().ln_1p() - std::f64::consts::LN_2
+                };
+                sum += 0.5 * (a + b) + log_cosh;
+            }
+            sum
+        };
+        // Refine candidate maxima separately. Mixture objectives can have
+        // several stationary points. Always include the balanced null.
+        let mut best = (0., 0.);
+        let step = 0.5 / 64.;
+        let mut before = f64::NEG_INFINITY;
+        let mut here = gain(0.);
+        for i in 0..=64 {
+            let x = f64::from(i) * step;
+            let next = if i >= 63 {
+                f64::NEG_INFINITY
+            } else {
+                gain(x + step)
+            };
+            if i == 64 || (before <= here && here >= next) {
+                let radius = scipy_bounded_minimize(
+                    |z| -gain(z),
+                    (x - step).max(0.),
+                    (x + step).min(0.5),
+                    1e-13,
+                    500,
+                )?;
+                let v = gain(radius);
+                if v > best.0 {
+                    best = (v, radius * rows[0].orientation);
+                }
+            }
+            before = here;
+            here = next;
+        }
+        best
+    };
+    anyhow::ensure!(
+        gain.is_finite() && gain >= -1e-10,
+        "invalid centered likelihood gain"
+    );
+    Ok((gain.max(0.), 0.5 + d))
+}
+
 fn test_fixed_dispersion(
     variants: Vec<VariantCounts>,
     phased: bool,
@@ -1173,38 +1365,54 @@ fn test_fixed_dispersion(
             }
 
             let all_gt = indices.iter().all(|&i| variants[i].gt.is_some());
-            let (alt_ll, mu) = if phased && indices.len() > 1 && all_gt {
-                let region_gt: Vec<u8> = indices
-                    .iter()
-                    .map(|&i| variants[i].gt.expect("gt present (checked by all_gt)"))
-                    .collect();
-                optimize_prob_phased(&region_ref, &region_n, &region_gt, &region_rho, policy)?
-            } else if indices.len() > 1 {
-                let first_ref = region_ref[0];
-                let first_n = region_n[0];
-                let phase_ref = &region_ref[1..];
-                let phase_n = &region_n[1..];
-                let objective = |prob: f64| -> f64 {
-                    optimize_prob_unphased_dp_with_policy(
-                        prob,
-                        &region_rho,
-                        first_ref,
-                        first_n,
-                        phase_ref,
-                        phase_n,
-                        policy,
+            let (alt_ll, mu, lrt) = if policy == NumericPolicy::Centered {
+                let phase = if phased && all_gt {
+                    Some(
+                        indices
+                            .iter()
+                            .map(|&i| variants[i].gt.unwrap())
+                            .collect::<Vec<_>>(),
                     )
-                    .unwrap_or(f64::INFINITY)
+                } else {
+                    None
                 };
-                // Preserve the archived first-SNP reference orientation and domain.
-                let mu = scipy_bounded_minimize(objective, 0.0, 1.0, 1e-5, 500)?;
-                let alt_ll = -objective(mu);
-                (alt_ll, mu)
+                let (gain, mu) =
+                    centered_fit(&region_ref, &region_n, &region_rho, phase.as_deref())?;
+                (null_ll + gain, mu, 2. * gain)
             } else {
-                optimize_prob(&region_ref, &region_n, region_rho[0], policy)?
-            };
+                let (alt_ll, mu) = if phased && indices.len() > 1 && all_gt {
+                    let region_gt: Vec<u8> = indices
+                        .iter()
+                        .map(|&i| variants[i].gt.expect("gt present (checked by all_gt)"))
+                        .collect();
+                    optimize_prob_phased(&region_ref, &region_n, &region_gt, &region_rho, policy)?
+                } else if indices.len() > 1 {
+                    let first_ref = region_ref[0];
+                    let first_n = region_n[0];
+                    let phase_ref = &region_ref[1..];
+                    let phase_n = &region_n[1..];
+                    let objective = |prob: f64| -> f64 {
+                        optimize_prob_unphased_dp_with_policy(
+                            prob,
+                            &region_rho,
+                            first_ref,
+                            first_n,
+                            phase_ref,
+                            phase_n,
+                            policy,
+                        )
+                        .unwrap_or(f64::INFINITY)
+                    };
+                    // Preserve the archived first-SNP reference orientation and domain.
+                    let mu = scipy_bounded_minimize(objective, 0.0, 1.0, 1e-5, 500)?;
+                    let alt_ll = -objective(mu);
+                    (alt_ll, mu)
+                } else {
+                    optimize_prob(&region_ref, &region_n, region_rho[0], policy)?
+                };
 
-            let lrt = (-2.0 * (null_ll - alt_ll)).max(0.0);
+                (alt_ll, mu, (-2.0 * (null_ll - alt_ll)).max(0.0))
+            };
             let chi2 = ChiSquared::new(1.0).context("Failed to create chi-squared distribution")?;
             let pval = chi2.sf(lrt);
 
@@ -1252,14 +1460,17 @@ fn prepare_analysis(
     variants: Vec<VariantCounts>,
     config: &AnalysisConfig,
 ) -> Result<PreparedAnalysis> {
-    let numeric_policy = if config.numeric_policy == NumericPolicy::OriginalCsv
+    let numeric_policy = if config.numeric_policy == NumericPolicy::Centered {
+        NumericPolicy::Centered
+    } else if config.numeric_policy == NumericPolicy::OriginalCsv
         && variants.iter().all(|v| {
             v.ref_count
                 .checked_add(config.pseudocount)
                 .zip(v.alt_count.checked_add(config.pseudocount))
                 .and_then(|(r, a)| r.checked_add(a))
                 .is_some_and(|n| n < u32::from(u16::MAX))
-        }) {
+        })
+    {
         NumericPolicy::OriginalCsv
     } else {
         NumericPolicy::Wide
@@ -2103,6 +2314,18 @@ pub fn analyze_imbalance_with_offset(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn centered_dispersion_null_ratio() {
+        // At depth two, the balanced likelihood ratio is 1-rho and
+        // either homoallelic ratio is 1+rho.
+        for r in [0.0_f64, 1e-10, 0.005, 0.5, 0.99] {
+            assert!((null_log_ratio(&[1], &[2], 2, r) - (-r).ln_1p()).abs() < 1e-14);
+            for k in [0, 2] {
+                assert!((null_log_ratio(&[k], &[2], 2, r) - r.ln_1p()).abs() < 1e-14);
+            }
+        }
+    }
 
     #[test]
     fn test_opt_prob() {

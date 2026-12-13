@@ -263,6 +263,7 @@ def run_ai_analysis(
     matched_control_counts: str | Path | None = None,
     anchor_dispersion_counts: str | Path | None = None,
     fixed_family_fdr: bool = False,
+    numeric_policy: str = "original-csv",
 ) -> dict[str, Any] | None:
     """Run allelic imbalance analysis pipeline.
 
@@ -320,6 +321,18 @@ def run_ai_analysis(
         opt is not None
         for opt in (reference, calibration_mode, matched_control_counts, anchor_dispersion_counts)
     ) or bool(fixed_family_fdr)
+
+    if numeric_policy not in {"original-csv", "centered"}:
+        raise ValueError("numeric_policy must be 'original-csv' or 'centered'")
+    if numeric_policy == "centered" and (
+        model not in (None, "single")
+        or norm_offset_mode != "none"
+        or experimental_context_calibration
+    ):
+        raise ValueError(
+            "Centered arithmetic requires single dispersion without offsets or context calibration."
+        )
+    policy_args = {"numeric_policy": numeric_policy} if numeric_policy == "centered" else {}
 
     if not experimental_context_calibration and has_exp_cal_opts:
         raise ValueError(
@@ -403,6 +416,7 @@ def run_ai_analysis(
             count_file,
             output,
             unit=unit,
+            **policy_args,
             model="single" if model is None else model,
             dispersion_scope=dispersion_scope,
             region_col=region_col,
@@ -448,6 +462,7 @@ def run_ai_analysis(
             method=ai_files.model,
             phased=ai_files.phased,
             region_col=ai_files.groupby or ai_files.region_col,
+            **policy_args,
         )
     else:
         if rust_analyze_imbalance_with_offset is None:

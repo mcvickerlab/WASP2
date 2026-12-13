@@ -13,6 +13,7 @@ name = "wasp2_rust"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+libm = "0.2.16"
 pyo3 = { version = "0.29" }
 rust-htslib = { version = "1.0.2", default-features = false }
 rayon = "1.8"

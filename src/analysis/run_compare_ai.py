@@ -22,6 +22,7 @@ def run_ai_comparison(
     groups: str | list[str] | None = None,
     out_file: str | Path | None = None,
     z_cutoff: float | None = None,
+    numeric_policy: str = "original-csv",
 ) -> None:
     # Create data class that holds input data
     ai_files: WaspAnalysisSC = WaspAnalysisSC(
@@ -62,6 +63,7 @@ def run_ai_comparison(
         phased=ai_files.phased,
         sample=ai_files.sample,
         groups=ai_files.groups,
+        numeric_policy=numeric_policy,
     )
 
     # Write outputs
