@@ -233,7 +233,7 @@ def make_reads(
         bool | None,
         typer.Option(
             "--phased/--unphased",
-            help="If variant file is phased/unphased. Auto-detected by default (phased recommended).",
+            help="Single-sample SNVs: by default respect each GT and phase set. --phased requires phased heterozygotes; --unphased treats each heterozygote independently.",
         ),
     ] = None,
     include_indels: Annotated[

@@ -221,6 +221,18 @@ pub fn intersect_bam_with_store(
         .map(|(k, v)| (k.clone(), SortedQuerent::new(v)))
         .collect();
 
+    // Sequence reconstruction applies SNV edits from left to right. Interval
+    // trees do not guarantee that order, regardless of how the GT is phased.
+    // Retain the existing ordering policy for stores containing indels.
+    let order_hits = store
+        .variants
+        .iter()
+        .all(|v| v.ref_allele.len() == 1 && v.alt_allele.split(',').all(|alt| alt.len() == 1))
+        || store
+            .variants
+            .iter()
+            .any(|v| v.genotype.contains(['/', '@']));
+
     // Use read() with pre-allocated Record instead of records() iterator for better performance
     let mut read = bam::Record::new();
     while let Some(result) = bam.read(&mut read) {
@@ -267,17 +279,36 @@ pub fn intersect_bam_with_store(
         let mapq = read.mapq();
         let read_name = String::from_utf8_lossy(read.qname());
 
-        let mut has_overlap = false;
         let mut seen_indices: smallvec::SmallVec<[u32; 8]> = smallvec::SmallVec::new();
-
-        let mut emit_match = |idx: u32| {
-            if seen_indices.contains(&idx) {
-                return;
+        let mut collect_match = |idx: u32| {
+            if !seen_indices.contains(&idx) {
+                seen_indices.push(idx);
             }
-            seen_indices.push(idx);
-            let info = &store.variants[idx as usize];
-            has_overlap = true;
+        };
+        let (b0_start, b0_end) = blocks[0];
+        querent.query(b0_start, b0_end, |node| {
+            collect_match(interval_index(node));
+        });
+        if blocks.len() > 1 {
+            if let Some(tree) = store.trees.get(chrom) {
+                for &(bk_start, bk_end) in &blocks[1..] {
+                    tree.query(bk_start, bk_end, |node| {
+                        collect_match(interval_index(node));
+                    });
+                }
+            }
+        }
 
+        if seen_indices.is_empty() {
+            continue;
+        }
+        if order_hits {
+            seen_indices.sort_unstable_by_key(|&idx| store.variants[idx as usize].start);
+        }
+        reads_with_overlaps += 1;
+        intersection_count += seen_indices.len();
+        for idx in seen_indices {
+            let info = &store.variants[idx as usize];
             // Write bedtools-compatible output format
             writeln!(
                 writer,
@@ -295,28 +326,7 @@ pub fn intersect_bam_with_store(
                 info.ref_allele,
                 info.alt_allele,
                 info.genotype,
-            )
-            .ok();
-
-            intersection_count += 1;
-        };
-
-        let (b0_start, b0_end) = blocks[0];
-        querent.query(b0_start, b0_end, |node| {
-            emit_match(interval_index(node));
-        });
-        if blocks.len() > 1 {
-            if let Some(tree) = store.trees.get(chrom) {
-                for &(bk_start, bk_end) in &blocks[1..] {
-                    tree.query(bk_start, bk_end, |node| {
-                        emit_match(interval_index(node));
-                    });
-                }
-            }
-        }
-
-        if has_overlap {
-            reads_with_overlaps += 1;
+            )?;
         }
     }
 
