@@ -183,7 +183,7 @@ def rna_counts(tmp_path):
 @pytest.mark.parametrize("with_gt", [False, True])
 @pytest.mark.parametrize("order", ["forward", "reverse", "gap_first"])
 @pytest.mark.parametrize("threads", [1, 4])
-def test_rna_counting_matches_archive(rna_counts, monkeypatch, with_gt, order, threads):
+def test_rna_counting_first_usable_base(rna_counts, monkeypatch, with_gt, order, threads):
     from tests.test_rust_python_counting_parity import python_count_snp_alleles
 
     bam, frame = rna_counts
@@ -197,6 +197,10 @@ def test_rna_counting_matches_archive(rna_counts, monkeypatch, with_gt, order, t
     expected = {
         row[1]: tuple(row[2:]) for row in python_count_snp_alleles(str(bam), "chr1", variants)
     }
+    if order == "gap_first":
+        # Both spliced reads skip 151. Their first aligned target is 101.
+        assert expected[101] == (16, 4, 0)
+        expected[101] = (17, 5, 0)
     monkeypatch.setenv("WASP2_RUST_THREADS", str(threads))
     actual = make_count_df(str(bam), frame)
     assert actual.height == frame.height

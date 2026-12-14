@@ -19,7 +19,22 @@ SANITY_DATA = ROOT / "tests" / "sanity" / "data"
 # ---------------------------------------------------------------------------
 # Unmodified archived Python counting reference
 # ---------------------------------------------------------------------------
-def python_count_snp_alleles(bam_path: str, chrom: str, snp_list: list[tuple]):
+class AlignedSites:
+    """Present only records with an aligned base at the requested SNV to the archive."""
+
+    def __init__(self, bam):
+        self.bam = bam
+
+    def fetch(self, chrom, start, end):
+        assert end == start + 1
+        for read in self.bam.fetch(chrom, start, end):
+            if start in read.get_reference_positions():
+                yield read
+
+
+def python_count_snp_alleles(
+    bam_path: str, chrom: str, snp_list: list[tuple], *, aligned_only: bool = False
+):
     """Run the unmodified archived function, not a translation of Rust."""
     source = (ROOT / "tests/counting/fixtures/archive_count_alleles.py.txt").read_text()
     tree = ast.parse(source)
@@ -33,7 +48,9 @@ def python_count_snp_alleles(bam_path: str, chrom: str, snp_list: list[tuple]):
         compile(ast.Module(body=[function], type_ignores=[]), "archived_python", "exec"), namespace
     )
     with pysam.AlignmentFile(bam_path, "rb") as bam:
-        return namespace["count_snp_alleles"](bam, chrom, snp_list)
+        return namespace["count_snp_alleles"](
+            AlignedSites(bam) if aligned_only else bam, chrom, snp_list
+        )
 
 
 def parse_het_variants_from_vcf(vcf_path: str, sample: str | None = None):
@@ -144,10 +161,7 @@ class TestCountingParitySanity:
 
     @pytest.mark.sanity
     def test_counting_parity_chr21(self, sanity_data):
-        """Rust and Python must produce identical counts on real chr21 data.
-
-        Compare the available HG00731 data to the archived algorithm.
-        """
+        """Check HG00731 against archive priority after excluding unobservable overlaps."""
         import wasp2_rust
 
         bam_path = str(sanity_data["bam"])
@@ -158,7 +172,7 @@ class TestCountingParitySanity:
         # Python counts
         python_counts = {}
         for chrom, snp_list in variants_by_chrom.items():
-            results = python_count_snp_alleles(bam_path, chrom, snp_list)
+            results = python_count_snp_alleles(bam_path, chrom, snp_list, aligned_only=True)
             for chrom_r, pos, ref_c, alt_c, other_c in results:
                 python_counts[(chrom_r, pos)] = (ref_c, alt_c, other_c)
 
@@ -211,6 +225,11 @@ def _write_counting_bam(tmp_path, scenario):
     elif scenario in {"deletion", "skip"}:
         gap = 2 if scenario == "deletion" else 3
         records = [("chr1", 99, "shared", "A" * 10, [(0, 1), (gap, 100), (0, 9)], 0)]
+    elif scenario == "mate_after_gap":
+        records = [
+            ("chr1", 99, "shared", "A" * 10, [(0, 1), (3, 9), (0, 9)], 65),
+            ("chr1", 100, "shared", "G" * 20, [(0, 20)], 129),
+        ]
     elif scenario == "repeated":
         records.append(("chr1", 100, "shared", "G" * 20, [(0, 20)], 0))
         records.append(("chr1", 200, "shared", "G" * 20, [(0, 20)], 0))
@@ -235,7 +254,12 @@ def _write_counting_bam(tmp_path, scenario):
             read.mapping_quality = 60
             read.cigar = cigar
             read.query_qualities = pysam.qualitystring_to_array("I" * len(sequence))
-            if flag & 1:
+            if scenario == "mates" and flag == 65:
+                read.query_qualities = pysam.qualitystring_to_array("!" + "I" * 19)
+            if scenario == "mate_after_gap" and flag & 1:
+                read.next_reference_id = 0
+                read.next_reference_start = 100 if flag == 65 else 99
+            elif flag & 1:
                 read.next_reference_id = 0
                 read.next_reference_start = 200 if flag == 65 else 100
             bam.write(read)
@@ -255,10 +279,36 @@ def test_archived_snp_priority(tmp_path, scenario, positions, threads):
     expected += [row[2:] for row in python_count_snp_alleles(bam_path, "chr2", [(101, "A", "G")])]
     regions = [("chr1", *snp) for snp in snps] + [("chr2", 101, "A", "G")]
     observed = wasp2_rust.BamCounter(bam_path).count_alleles(regions, min_qual=0, threads=threads)
-    assert observed == expected
+    aligned = python_count_snp_alleles(bam_path, "chr1", snps, aligned_only=True)
+    assert observed[:2] == [row[2:] for row in aligned]
     assert observed[-1] == (0, 1, 0), "Read-name deduplication must reset per chromosome"
     if scenario in {"deletion", "skip"} and positions == [101, 201]:
-        assert observed[:2] == [(0, 0, 0), (0, 0, 0)]
+        # The archive reserved the name on genomic overlap alone.
+        assert expected[:2] == [(0, 0, 0), (0, 0, 0)]
+        assert observed[:2] == [(0, 0, 0), (1, 0, 0)]
+    else:
+        assert observed == expected
+
+
+@pytest.mark.parametrize("threads", [1, 2, 4])
+def test_mate_can_supply_first_usable_base(tmp_path, threads):
+    import wasp2_rust
+
+    path = _write_counting_bam(tmp_path, "mate_after_gap")
+    regions = [("chr1", 101, "A", "G"), ("chr1", 110, "A", "G")]
+    assert wasp2_rust.BamCounter(path).count_alleles(regions, min_qual=0, threads=threads) == [
+        (0, 1, 0),
+        (0, 0, 0),
+    ]
+
+
+def test_base_quality_controls_when_fragment_is_counted(tmp_path):
+    import wasp2_rust
+
+    counter = wasp2_rust.BamCounter(_write_counting_bam(tmp_path, "mates"))
+    regions = [("chr1", 101, "A", "G"), ("chr1", 201, "A", "G")]
+    assert counter.count_alleles(regions, min_qual=0, threads=1) == [(1, 0, 0), (0, 0, 0)]
+    assert counter.count_alleles(regions, min_qual=1, threads=1) == [(0, 0, 0), (0, 1, 0)]
 
 
 def test_archived_counts_are_reused_for_overlapping_regions(tmp_path):
