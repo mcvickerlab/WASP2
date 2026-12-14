@@ -165,8 +165,8 @@ jobs:
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884  # v10.3.0
         with:
           enable-cache: false
-      # Homebrew builds the Intel LLVM toolchain and its dependencies from
-      # source. Keep the runner's Python and install only the native tools.
+      # Avoid Homebrew source builds on Intel. Use libclang for bindgen,
+      # but link the wheel against the macOS SDK, not the tool environment.
       - name: Install prebuilt Intel macOS dependencies
         if: matrix.arch == 'x86_64'
         id: intel-tools
@@ -190,12 +190,9 @@ jobs:
           DEPLOYMENT_TARGET: ${{ matrix.deployment }}
         run: |
           test -f "$TOOLS/lib/libclang.dylib"
-          echo "$TOOLS/bin" >> "$GITHUB_PATH"
           echo "MACOSX_DEPLOYMENT_TARGET=$DEPLOYMENT_TARGET" >> "$GITHUB_ENV"
           echo "LIBCLANG_PATH=$TOOLS/lib" >> "$GITHUB_ENV"
-          echo "PKG_CONFIG_PATH=$TOOLS/lib/pkgconfig" >> "$GITHUB_ENV"
-          echo "LIBRARY_PATH=$TOOLS/lib" >> "$GITHUB_ENV"
-          echo "CPATH=$TOOLS/include" >> "$GITHUB_ENV"
+          echo "SDKROOT=$(xcrun --sdk macosx --show-sdk-path)" >> "$GITHUB_ENV"
       - name: Install htslib
         if: matrix.arch == 'arm64'
         env:
@@ -230,6 +227,11 @@ jobs:
               commands = subprocess.check_output(["xcrun", "otool", "-l", str(library)], text=True)
               assert rpath in commands
           PY
+      - name: Enable Intel command-line tools for smoke tests
+        if: matrix.arch == 'x86_64'
+        env:
+          TOOLS: ${{ steps.intel-tools.outputs.environment-path }}
+        run: echo "$TOOLS/bin" >> "$GITHUB_PATH"
       - name: Install and test exact wheel
         env:
           PYTHON_VERSION: ${{ matrix.python }}
