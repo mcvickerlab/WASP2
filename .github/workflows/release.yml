@@ -165,7 +165,39 @@ jobs:
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884  # v10.3.0
         with:
           enable-cache: false
+      # Homebrew builds the Intel LLVM toolchain and its dependencies from
+      # source. Keep the runner's Python and install only the native tools.
+      - name: Install prebuilt Intel macOS dependencies
+        if: matrix.arch == 'x86_64'
+        id: intel-tools
+        uses: mamba-org/setup-micromamba@f457c30a868e4760d3a6fcea5f25dc655b8edf39
+        with:
+          environment-name: wheel-tools
+          create-args: >-
+            libclang=19 pkg-config htslib xz bzip2 openssl=3
+            samtools bcftools bedtools bwa
+          condarc: |
+            channels:
+              - conda-forge
+              - bioconda
+            channel_priority: strict
+          init-shell: none
+          cache-downloads: true
+      - name: Configure Intel macOS dependencies
+        if: matrix.arch == 'x86_64'
+        env:
+          TOOLS: ${{ steps.intel-tools.outputs.environment-path }}
+          DEPLOYMENT_TARGET: ${{ matrix.deployment }}
+        run: |
+          test -f "$TOOLS/lib/libclang.dylib"
+          echo "$TOOLS/bin" >> "$GITHUB_PATH"
+          echo "MACOSX_DEPLOYMENT_TARGET=$DEPLOYMENT_TARGET" >> "$GITHUB_ENV"
+          echo "LIBCLANG_PATH=$TOOLS/lib" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$TOOLS/lib/pkgconfig" >> "$GITHUB_ENV"
+          echo "LIBRARY_PATH=$TOOLS/lib" >> "$GITHUB_ENV"
+          echo "CPATH=$TOOLS/include" >> "$GITHUB_ENV"
       - name: Install htslib
+        if: matrix.arch == 'arm64'
         env:
           DEPLOYMENT_TARGET: ${{ matrix.deployment }}
         run: |
@@ -354,6 +386,7 @@ jobs:
         env:
           RELEASE_VERSION: ${{ needs.validate.outputs.version }}
           DEPLOYMENT_TARGET: ${{ matrix.deployment }}
+          TARGET_PLATFORM: ${{ matrix.platform }}
         run: |
           python - <<'PYCONDA'
           import hashlib, os, re, shutil, subprocess, sys
@@ -369,6 +402,12 @@ jobs:
           text = re.sub(r"^  url: .*$", "  url: " + source.as_uri(), text, flags=re.MULTILINE)
           text = re.sub(r"^  sha256: .*$", "  sha256: " + hashlib.sha256(source.read_bytes()).hexdigest(), text, flags=re.MULTILINE)
           recipe.write_text(text)
+          # On ARM the host-only solve can select libcurl built for zstd
+          # 1.6 while the full pysam/HTS runtime still needs the 1.5 ABI.
+          # Limit this constraint to the candidate build's host environment.
+          if os.environ["TARGET_PLATFORM"] in {"linux-aarch64", "osx-arm64"}:
+              with recipe.with_name("recipe_append.yaml").open("x") as extra:
+                  yaml.safe_dump({"requirements": {"host": ["zstd 1.5.*"]}}, extra)
           mac = sys.platform == "darwin"
           versions = {
               "c_compiler": ["clang" if mac else "gcc"],
