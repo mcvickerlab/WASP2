@@ -19,6 +19,11 @@ class AnalysisUnitChoice(str, Enum):
     peak = "peak"
 
 
+class NumericPolicyChoice(str, Enum):
+    original_csv = "original-csv"
+    centered = "centered"
+
+
 class AnalysisModelChoice(str, Enum):
     single = "single"
     linear = "linear"
@@ -289,6 +294,17 @@ def find_imbalance(
             ),
         ),
     ] = None,
+    numeric_policy: Annotated[
+        NumericPolicyChoice,
+        typer.Option(
+            "--numeric-policy",
+            help=(
+                "Use original-csv for compatibility or centered for single dispersion. "
+                "Centered requires positive counts after pseudocounts and at most "
+                "65,535 adjusted observations per region."
+            ),
+        ),
+    ] = NumericPolicyChoice.original_csv,
     fixed_family_fdr: Annotated[
         bool,
         typer.Option(
@@ -308,6 +324,14 @@ def find_imbalance(
         or anchor_dispersion_counts is not None
         or fixed_family_fdr
     )
+    if numeric_policy == NumericPolicyChoice.centered and (
+        has_exp_opts
+        or model == AnalysisModelChoice.linear
+        or capture_offset_mode != CaptureOffsetModeChoice.none
+    ):
+        raise typer.BadParameter(
+            "Centered arithmetic requires single dispersion without offsets or context calibration."
+        )
     if has_exp_opts:
         try:
             run_ai_analysis(
@@ -341,6 +365,11 @@ def find_imbalance(
 
     run_ai_analysis(
         count_file=counts,
+        **(
+            {"numeric_policy": numeric_policy.value}
+            if numeric_policy == NumericPolicyChoice.centered
+            else {}
+        ),
         min_count=min,
         model=model.value if model is not None else None,
         pseudocount=pseudocount,
@@ -533,6 +562,13 @@ def compare_imbalance(
             help="Remove SNPs and associated regions whose counts exceed Z-Score cutoff. (Default: None)",
         ),
     ] = None,
+    numeric_policy: Annotated[
+        NumericPolicyChoice,
+        typer.Option(
+            "--numeric-policy",
+            help="Centered comparison requires one shared marker per feature and positive adjusted counts, with at most 65,535 combined votes.",
+        ),
+    ] = NumericPolicyChoice.original_csv,
 ) -> None:
     try:
         from .run_compare_ai import run_ai_comparison
@@ -541,6 +577,7 @@ def compare_imbalance(
 
     run_ai_comparison(
         count_file=counts,
+        numeric_policy=numeric_policy.value,
         bc_map=bc_map,
         min_count=min,
         pseudocount=pseudocount,

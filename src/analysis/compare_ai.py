@@ -1,4 +1,5 @@
 import logging
+import math
 from collections import namedtuple
 from collections.abc import Callable
 from itertools import combinations
@@ -10,7 +11,7 @@ import pandas as pd
 # AnnData for single-cell analysis
 from anndata import AnnData
 from numpy.typing import NDArray
-from scipy.optimize import OptimizeResult, minimize_scalar
+from scipy.optimize import OptimizeResult, brentq, minimize_scalar
 from scipy.stats import chi2, false_discovery_control
 
 # Local imports
@@ -96,6 +97,7 @@ def get_compared_imbalance(
     phased: bool = False,
     sample: str | None = None,
     groups: list[str] | None = None,
+    numeric_policy: str = "original-csv",
 ) -> dict[tuple[str, str], pd.DataFrame]:
     """
     Compare allelic imbalance between groups using shared SNPs.
@@ -108,6 +110,8 @@ def get_compared_imbalance(
     :param groups: List of groups to compare (if None, compare all)
     :return: Dict mapping (group1, group2) tuples to comparison DataFrames
     """
+    if numeric_policy not in {"original-csv", "centered"}:
+        raise ValueError("Unknown differential numeric policy")
     _assert_obs_cells_var_snps(adata)
 
     # Failsafe in case preparse somehow misses these
@@ -247,7 +251,14 @@ def get_compared_imbalance(
             continue
 
         df = compare_imbalance_between_groups(
-            disp, ref_counts1, n_counts1, ref_counts2, n_counts2, region_snp_dict, gt_array
+            disp,
+            ref_counts1,
+            n_counts1,
+            ref_counts2,
+            n_counts2,
+            region_snp_dict,
+            gt_array,
+            **({"numeric_policy": numeric_policy} if numeric_policy == "centered" else {}),
         )
 
         # Using a tuple as key
@@ -273,6 +284,50 @@ def _balanced_pair_log_likelihood(
     return -float(opt_prob(0.5, disp, ref1[0], n1[0]) + opt_prob(0.5, disp, ref2[0], n2[0]))
 
 
+def _centered_group_test(
+    disp: float, k1: int, n1: int, k2: int, n2: int
+) -> tuple[float, float, float, float, float, float]:
+    """Fit the common and separate means at one shared marker.
+
+    With positive adjusted counts the beta-binomial log likelihood is strictly
+    concave in the mean. Evaluate each gain relative to the common optimum
+    using rising factors so nearly equal log masses never have to be subtracted.
+    """
+    if not (0 < k1 < n1 and 0 < k2 < n2 and n1 + n2 <= 65535):
+        raise ValueError(
+            "Centered comparison requires positive adjusted counts and at most 65,535 combined votes"
+        )
+    rho = float(clamp_rho(disp))
+    step = rho / (1.0 - rho)
+    groups = ((k1, n1 - k1), (k2, n2 - k2))
+
+    def fit(observations: tuple[tuple[int, int], ...]) -> float:
+        def score(mu: float) -> float:
+            return math.fsum(
+                sign / (base + j * step)
+                for ref, alt in observations
+                for sign, base, count in ((1, mu, ref), (-1, 1 - mu, alt))
+                for j in range(count)
+            )
+
+        # The j=0 terms force opposite signs at these endpoints.
+        return float(brentq(score, 1e-15, 1.0 - 1e-15, xtol=1e-15))
+
+    common = fit(groups)
+    first, second = (fit((g,)) for g in groups)
+    gain = math.fsum(
+        math.log1p(sign * (mu - common) / (base + j * step))
+        for mu, (ref, alt) in zip((first, second), groups, strict=True)
+        for sign, base, count in ((1, common, ref), (-1, 1 - common, alt))
+        for j in range(count)
+    )
+    if not math.isfinite(gain) or gain < -1e-10:
+        raise ArithmeticError("Invalid centered differential likelihood gain")
+    gain = max(0.0, gain)
+    null = -float(opt_prob(common, rho, k1, n1) + opt_prob(common, rho, k2, n2))
+    return common, first, second, null, null + gain, math.erfc(math.sqrt(gain))
+
+
 def compare_imbalance_between_groups(
     disp: float,
     ref_counts1: NDArray[np.uint64],
@@ -281,6 +336,7 @@ def compare_imbalance_between_groups(
     n_counts2: NDArray[np.uint64],
     region_snp_dict: dict[str, tuple[int, ...]],
     gt_array: NDArray[np.uint8] | None = None,
+    numeric_policy: str = "original-csv",
 ) -> pd.DataFrame:
     """
     Compare allelic imbalance between two groups for shared regions.
@@ -300,8 +356,18 @@ def compare_imbalance_between_groups(
         tuple[str, int, float, float, float, float, float, float]
     ] = []  # Store imbalance results
 
-    # Compare allelic imbalance difference per region
+    if numeric_policy not in {"original-csv", "centered"}:
+        raise ValueError("Unknown differential numeric policy")
     for region, snp_list in region_snp_dict.items():
+        if numeric_policy == "centered":
+            if len(snp_list) != 1:
+                raise ValueError("Centered comparison requires one shared marker per region")
+            i = snp_list[0]
+            fit = _centered_group_test(
+                disp, int(ref_counts1[i]), int(n_counts1[i]), int(ref_counts2[i]), int(n_counts2[i])
+            )
+            group_results.append((region, 1, *fit))
+            continue
         # Get per region snps and counts
         region_ref1 = ref_counts1[snp_list,]
         region_n1 = n_counts1[snp_list,]

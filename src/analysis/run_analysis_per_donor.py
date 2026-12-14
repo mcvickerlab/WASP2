@@ -498,7 +498,7 @@ def _fit_metadata(
         if value is None:
             continue
         if isinstance(value, str):
-            if name == "numeric_policy" and value not in {"original-csv", "wide"}:
+            if name == "numeric_policy" and value not in {"original-csv", "wide", "centered"}:
                 raise RuntimeError("Rust returned an invalid numeric_policy")
             if not value or any(character in value for character in "\t\r\n"):
                 raise RuntimeError(f"Rust returned an invalid {name}")
@@ -638,6 +638,7 @@ def _fit_dispersion(
     pseudocount: int,
     region_col: str | None = None,
     phased: bool = False,
+    numeric_policy: str = "original-csv",
 ) -> DispersionFit:
     fitter = rust_fit_imbalance_dispersion
     if fitter is None:
@@ -662,6 +663,8 @@ def _fit_dispersion(
         "pseudocount": pseudocount,
         "method": model,
     }
+    if numeric_policy == "centered":
+        base_kwargs["numeric_policy"] = numeric_policy
     full_kwargs = {**base_kwargs, "phased": False, "region_col": "_fit_identity"}
     is_pyo3 = _is_known_pyo3_api(fitter)
     if is_pyo3:
@@ -995,9 +998,14 @@ def run_per_donor_analysis(
     pseudocount: int = 1,
     min_donor_observations: int = 50,
     expected_manifest_sha256: str | None = None,
+    numeric_policy: str = "original-csv",
 ) -> dict[str, Path]:
     """Run independent donor tests with an explicit reusable dispersion fit."""
 
+    if numeric_policy not in {"original-csv", "centered"}:
+        raise ValueError("Invalid numeric_policy")
+    if numeric_policy == "centered" and model != "single":
+        raise ValueError("Centered arithmetic requires single dispersion")
     normalized_unit = _normalize_unit(unit)
     if model not in {"single", "linear"}:
         raise ValueError("model must be 'single' or 'linear'")
@@ -1115,6 +1123,7 @@ def run_per_donor_analysis(
                 pseudocount=pseudocount,
                 region_col=normalized_region_col,
                 phased=phased,
+                numeric_policy=numeric_policy,
             )
 
         result_frames: list[pd.DataFrame] = []
@@ -1133,6 +1142,7 @@ def run_per_donor_analysis(
                 pseudocount=pseudocount,
                 region_col=normalized_region_col,
                 phased=phased,
+                numeric_policy=numeric_policy,
             )
             fallback_reason = phase_decisions[donor_id]
             rust_region_col, _ = _prepare_analysis_table(

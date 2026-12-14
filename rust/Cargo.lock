@@ -1818,6 +1818,7 @@ dependencies = [
  "flate2",
  "gzp",
  "itoa",
+ "libm",
  "noodles-bcf",
  "noodles-bgzf 0.35.0",
  "noodles-core",
