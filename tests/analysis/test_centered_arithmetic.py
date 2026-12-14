@@ -30,6 +30,4 @@ def test_centered_shared_marker_different_depths():
     assert result.pval.iloc[0] == pytest.approx(0.9999999999200003, abs=1e-12)
     assert result.mu1.iloc[0] != result.mu2.iloc[0]
     with pytest.raises(ValueError, match="one shared marker"):
-        compare_imbalance_between_groups(
-            0.01, *counts, {"g": (0, 0)}, numeric_policy="centered"
-        )
+        compare_imbalance_between_groups(0.01, *counts, {"g": (0, 0)}, numeric_policy="centered")
