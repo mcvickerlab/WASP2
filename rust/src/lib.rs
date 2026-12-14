@@ -1546,6 +1546,25 @@ fn compat_betaln(left: Vec<f64>, right: Vec<f64>) -> PyResult<Vec<f64>> {
         .map_err(|error| PyValueError::new_err(error.to_string()))
 }
 
+/// Batched numerical primitive shared with Python single-cell inference.
+#[pyfunction]
+fn stable_betabinom(k: Vec<f64>, n: Vec<f64>, a: Vec<f64>, b: Vec<f64>) -> PyResult<Vec<f64>> {
+    if [n.len(), a.len(), b.len()]
+        .iter()
+        .any(|&len| len != k.len())
+    {
+        return Err(PyValueError::new_err(
+            "mismatched beta-binomial input lengths",
+        ));
+    }
+    (0..k.len())
+        .map(|i| {
+            scipy_compat::betabinom_logpmf_cont(k[i], n[i], a[i], b[i])
+                .map_err(|error| PyValueError::new_err(error.to_string()))
+        })
+        .collect()
+}
+
 #[pymodule]
 fn wasp2_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
@@ -1563,6 +1582,7 @@ fn wasp2_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     // Legacy test function
     m.add_function(wrap_pyfunction!(sum_as_string, m)?)?;
     m.add_function(wrap_pyfunction!(compat_betaln, m)?)?;
+    m.add_function(wrap_pyfunction!(stable_betabinom, m)?)?;
 
     // Counting module (IMPLEMENTED)
     m.add_class::<BamCounter>()?;

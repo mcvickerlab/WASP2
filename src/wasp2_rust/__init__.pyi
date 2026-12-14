@@ -9,6 +9,10 @@ __htslib_version__: str
 
 from typing import TypedDict
 
+def stable_betabinom(k: list[float], n: list[float], a: list[float], b: list[float]) -> list[float]:
+    """Internal stable beta-binomial log probabilities."""
+    ...
+
 def compat_betaln(left: list[float], right: list[float]) -> list[float]:
     """Internal batched SciPy 1.13 positive-domain log-beta primitive."""
     ...

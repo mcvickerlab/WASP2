@@ -7,7 +7,6 @@ import json
 import numpy as np
 import pandas as pd
 import pytest
-from scipy.stats import betabinom
 from scripts.compare_archive_analysis import bulk_counts, compare_frames, load_archive
 
 from analysis.run_analysis_per_donor import run_per_donor_analysis
@@ -162,6 +161,15 @@ def test_interior_dispersion_is_not_clipped(tmp_path, rho, ref_count):
         str(path), pseudocount=0, region_col="region", rho=rho
     )
     shape = 0.5 * (1.0 - rho) / rho
-    expected = betabinom.logpmf(ref_count, 20, shape, shape)
+    # Direct finite products avoid the cancellation in the SciPy reference
+    # when both shapes greatly exceed the observed counts.
+    from math import comb, prod
+
+    expected = np.log(
+        comb(20, ref_count)
+        * prod(0.5 + i / (2 * shape) for i in range(ref_count))
+        * prod(0.5 + i / (2 * shape) for i in range(20 - ref_count))
+        / prod(1.0 + i / (2 * shape) for i in range(20))
+    )
     assert output["rho"] == rho
     np.testing.assert_allclose(output["results"][0]["null_ll"], expected, rtol=5e-5, atol=5e-5)

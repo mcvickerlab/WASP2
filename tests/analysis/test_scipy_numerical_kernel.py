@@ -428,15 +428,27 @@ def test_python_uint16_kernel_has_explicit_historical_array_scalar_dispatch():
     np.testing.assert_allclose(scalar, scalars, rtol=0, atol=1e-10)
 
 
-def test_python_wide_kernel_retains_installed_scipy_mathematical_path():
+def test_python_wide_kernel_uses_stable_large_depth_masses():
     from analysis.as_analysis import beta_binomial_logpmf
 
     ref = np.array([0, 1000, 40000, 100000], dtype=np.uint64)
     depth = np.array([10, 2000, 80000, 100000], dtype=np.uint64)
     shape = 0.5 * (1 - 0.03) / 0.03
-    np.testing.assert_array_equal(
-        beta_binomial_logpmf(ref, depth, shape, shape), betabinom.logpmf(ref, depth, shape, shape)
-    )
+    actual = beta_binomial_logpmf(ref, depth, shape, shape)
+    old = betabinom.logpmf(ref, depth, shape, shape)
+    np.testing.assert_array_equal(actual[:2], old[:2])
+    # Independent recurrence from the two rising numerator factors.
+    import math
+
+    for k, n, observed in zip(ref[2:], depth[2:], actual[2:], strict=True):
+        k, n = int(k), int(n)
+        expected = math.fsum(
+            math.log((1 + (n - k) / (i + 1)) * (shape + i) / (2 * shape + i))
+            if i < k
+            else math.log((shape + i - k) / (2 * shape + i))
+            for i in range(n)
+        )
+        assert abs(observed - expected) < 1e-8
 
 
 @pytest.mark.rust
@@ -459,3 +471,27 @@ def test_internal_native_logbeta_batch_retains_order_and_domain_checks():
     ]:
         with pytest.raises(ValueError):
             wasp2_rust.compat_betaln(left, right)
+
+
+@pytest.mark.rust
+@pytest.mark.parametrize("policy", ["wide", "original-csv"])
+def test_linear_small_dispersion_converges_to_binomial_lrt(tmp_path, policy):
+    import wasp2_rust
+
+    path = tmp_path / "counts.tsv"
+    path.write_text(
+        "chrom\tpos\tref\talt\tref_count\talt_count\tregion\nchr1\t1\tA\tG\t10\t6\tgene\n"
+    )
+    result = wasp2_rust.analyze_imbalance_run(
+        str(path),
+        method="linear",
+        region_col="region",
+        numeric_policy=policy,
+        linear_d1=-42.735830898399584,
+        linear_d2=0.0,
+        linear_depth_center=0.0,
+        linear_depth_scale=1.0,
+        pseudocount=1,
+    )["results"][0]
+    assert result["null_ll"] <= result["alt_ll"] <= 0
+    assert abs(result["pval"] - 0.3437614098975138) < 1e-8
