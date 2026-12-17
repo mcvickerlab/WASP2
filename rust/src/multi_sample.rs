@@ -5,8 +5,7 @@
 //!
 //! # Key Differences from Single-Sample
 //!
-//! Single-sample: Always generates 2 haplotypes (hap1, hap2)
-//! Multi-sample: Generates all unique haplotype combinations across samples
+//! Build phase assignments within each donor and deduplicate across donors.
 //!
 //! For example, with 2 samples at 1 variant:
 //! - Sample1: A|G
@@ -17,7 +16,7 @@
 //! 1. VCF → BED with multi-sample genotypes
 //! 2. BAM-BED intersection outputs all sample GTs per read-variant overlap
 //! 3. parse_intersect_bed_multi() parses multi-sample genotypes
-//! 4. generate_unique_combinations() finds unique allele sets
+//! 4. fragment_haplotypes() finds unique allele sets
 //! 5. Each unique combination generates one output sequence
 //!
 //! # INDEL Support (v1.2+)
@@ -27,13 +26,13 @@
 
 use anyhow::{Context, Result};
 use rustc_hash::FxHashMap;
-use std::collections::HashSet;
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
-use crate::bam_remapper::genotype_to_alleles_view;
 use crate::cigar_utils;
+use crate::snv_phase::{Call, PhaseGroup};
 
 // ============================================================================
 // Data Structures
@@ -63,6 +62,8 @@ pub struct VariantSpanMulti {
     pub alt_allele: String,
     /// Per-sample alleles: [(hap1_s1, hap2_s1), (hap1_s2, hap2_s2), ...]
     pub sample_alleles: Vec<(String, String)>,
+    /// PS is scoped to a donor and chromosome. Missing PS is the implicit phased block.
+    pub phase_sets: Vec<Option<u32>>,
 }
 
 /// Multi-sample variant store for intersection output
@@ -71,6 +72,24 @@ pub type MultiSampleVariants = FxHashMap<Vec<u8>, Vec<VariantSpanMulti>>;
 // ============================================================================
 // BED Parsing
 // ============================================================================
+
+#[derive(Debug)]
+pub(crate) struct ConflictingGenotypes {
+    chrom: String,
+    position: u64,
+}
+
+impl std::fmt::Display for ConflictingGenotypes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "Conflicting genotypes for duplicate variant at {}:{}",
+            self.chrom, self.position
+        )
+    }
+}
+
+impl std::error::Error for ConflictingGenotypes {}
 
 /// Parse multi-sample intersection BED file
 ///
@@ -95,7 +114,7 @@ pub fn parse_intersect_bed_multi<P: AsRef<Path>>(
     let reader = BufReader::with_capacity(1024 * 1024, file);
 
     let mut variants: MultiSampleVariants = FxHashMap::default();
-    let mut seen: HashSet<(Vec<u8>, String, u32, u32, u8)> = HashSet::default();
+    let mut seen = FxHashMap::default();
 
     let mut line_count = 0;
     let mut skipped_count = 0;
@@ -130,8 +149,8 @@ pub fn parse_intersect_bed_multi<P: AsRef<Path>>(
         let vcf_stop = fields[8]
             .parse::<u32>()
             .context("Failed to parse vcf_stop")?;
-        let ref_allele = fields[9].to_string();
-        let alt_allele = fields[10].to_string();
+        let ref_allele = fields[9].to_ascii_uppercase();
+        let alt_allele = fields[10].to_ascii_uppercase();
 
         // Parse read name and mate
         let parts: Vec<&str> = read_with_mate.split('/').collect();
@@ -144,25 +163,55 @@ pub fn parse_intersect_bed_multi<P: AsRef<Path>>(
             .parse::<u8>()
             .context("Failed to parse mate number")?;
 
-        // Deduplication key (same as Python's unique(["chrom", "read", "mate", "start", "stop"]))
-        let key = (read_name.clone(), chrom.clone(), start, stop, mate);
-        if seen.contains(&key) {
-            continue;
-        }
-        seen.insert(key);
-
+        // One alignment can overlap multiple variants. Suppress only repeated
+        // intersections for the same mate, alignment and variant.
+        let key = (
+            read_name.clone(),
+            chrom.clone(),
+            start,
+            stop,
+            mate,
+            vcf_start,
+            vcf_stop,
+            ref_allele.clone(),
+            alt_allele.clone(),
+        );
         // Resolve indices using this variant's alleles before sequence generation.
         let mut sample_alleles = Vec::with_capacity(num_samples);
-        for i in 0..num_samples {
-            let gt_col = 11 + i;
-            let gt = fields[gt_col];
-
-            if let Some((hap1, hap2)) = genotype_to_alleles_view(gt, &ref_allele, &alt_allele) {
-                sample_alleles.push((hap1.to_string(), hap2.to_string()));
-            } else {
-                // Missing or unphased columns cannot define a phased haplotype.
+        let mut phase_sets = Vec::with_capacity(num_samples);
+        for gt in &fields[11..expected_cols] {
+            if gt.contains('.') {
                 sample_alleles.push((".".to_string(), ".".to_string()));
+                phase_sets.push(None);
+                continue;
             }
+            let call = Call::parse(vcf_start, gt, &ref_allele, &alt_allele)
+                .with_context(|| format!("Invalid genotype at {chrom}:{}", vcf_start + 1))?;
+            let ps = match call.group {
+                PhaseGroup::Block(ps) => ps,
+                PhaseGroup::Site(_) if call.first == call.second => None,
+                PhaseGroup::Site(_) => {
+                    anyhow::bail!("Unphased heterozygote at {chrom}:{}", vcf_start + 1)
+                }
+            };
+            sample_alleles.push((
+                call.first.to_ascii_uppercase(),
+                call.second.to_ascii_uppercase(),
+            ));
+            phase_sets.push(ps);
+        }
+
+        // Compare resolved alleles so equivalent numeric and base calls agree.
+        let spans = variants.entry(read_name).or_default();
+        let index = *seen.entry(key).or_insert(spans.len());
+        if let Some(previous) = spans.get(index) {
+            if previous.sample_alleles != sample_alleles || previous.phase_sets != phase_sets {
+                anyhow::bail!(ConflictingGenotypes {
+                    chrom,
+                    position: u64::from(vcf_start) + 1,
+                });
+            }
+            continue;
         }
 
         let span = VariantSpanMulti {
@@ -175,9 +224,10 @@ pub fn parse_intersect_bed_multi<P: AsRef<Path>>(
             ref_allele,
             alt_allele,
             sample_alleles,
+            phase_sets,
         };
 
-        variants.entry(read_name).or_default().push(span);
+        spans.push(span);
     }
 
     eprintln!(
@@ -191,92 +241,71 @@ pub fn parse_intersect_bed_multi<P: AsRef<Path>>(
 }
 
 // ============================================================================
-// Unique Haplotype Column Generation (Matches Python Logic)
+// Fragment haplotypes
 // ============================================================================
 
-/// Generate unique haplotype columns across samples
-///
-/// This matches the Python logic in swap_chrom_alleles_multi:
-/// 1. Each sample has 2 haplotype columns (hap1, hap2)
-/// 2. Concatenate alleles in each column across all variants
-/// 3. Find unique concatenated strings (columns with identical patterns)
-/// 4. Return unique column indices to use for sequence generation
-///
-/// # Example
-/// 2 samples, 2 variants:
-/// - Sample1: pos100=A|G, pos200=C|T  → col0="AC", col1="GT"
-/// - Sample2: pos100=A|A, pos200=C|C  → col2="AC", col3="CC"
-///   Unique columns: ["AC", "GT", "CC"] → indices [0, 1, 3]
-///
-/// # Arguments
-/// * `variants` - Slice of variant spans for a single read (must have same sample count)
-///
-/// # Returns
-/// Vector of unique (column_index, alleles_vec) pairs
-pub fn generate_unique_haplotype_columns(
-    variants: &[&VariantSpanMulti],
-) -> Vec<(usize, Vec<String>)> {
-    if variants.is_empty() {
-        return vec![];
-    }
-
-    // Determine number of haplotype columns (2 per sample)
-    let num_samples = variants[0].sample_alleles.len();
-    let num_columns = num_samples * 2;
-
-    // Preserve allele boundaries in signatures, including variable-length alleles.
-    let mut column_signatures: Vec<(usize, Vec<String>)> = Vec::with_capacity(num_columns);
-
-    for col_idx in 0..num_columns {
-        let sample_idx = col_idx / 2;
-        let is_hap2 = col_idx % 2 == 1;
-
-        let mut alleles = Vec::with_capacity(variants.len());
-
+/// Visit phase blocks in order of their first heterozygote. Put the smaller
+/// allele first there, so binary assignment order is lexicographic even for
+/// interleaved blocks. A donor's first K signatures suffice for the global
+/// first K. This bounds work even when every site belongs to a separate block.
+fn fragment_haplotypes(variants: &[&VariantSpanMulti], limit: usize) -> BTreeSet<Vec<String>> {
+    let mut unique = BTreeSet::new();
+    let Some(first) = variants.first() else {
+        return unique;
+    };
+    'donor: for sample in 0..first.sample_alleles.len() {
+        let mut blocks = FxHashMap::default();
+        let mut sites = Vec::with_capacity(variants.len());
         for v in variants {
-            if sample_idx < v.sample_alleles.len() {
-                let (hap1, hap2) = &v.sample_alleles[sample_idx];
-                let allele = if is_hap2 { hap2 } else { hap1 };
-                alleles.push(allele.clone());
+            let (a, b) = &v.sample_alleles[sample];
+            if a == "." || b == "." {
+                continue 'donor;
+            }
+            let axis = if a == b {
+                None
+            } else {
+                let next = blocks.len();
+                let key = (v.chrom.as_str(), v.phase_sets[sample]);
+                Some(*blocks.entry(key).or_insert((next, a > b)))
+            };
+            sites.push((a, b, axis));
+        }
+        let width = blocks.len();
+        let count = 1usize.checked_shl(width as u32).unwrap_or(usize::MAX);
+        for rank in 0..count.min(limit) {
+            let signature = sites
+                .iter()
+                .map(|&(a, b, axis)| {
+                    let second = axis.is_some_and(|(index, reverse)| {
+                        let bit = rank.checked_shr((width - index - 1) as u32).unwrap_or(0);
+                        reverse ^ (bit & 1 != 0)
+                    });
+                    if second {
+                        b.clone()
+                    } else {
+                        a.clone()
+                    }
+                })
+                .collect();
+            unique.insert(signature);
+            if unique.len() > limit {
+                unique.pop_last();
             }
         }
-
-        column_signatures.push((col_idx, alleles));
     }
-
-    // Find unique signatures
-    let mut seen_signatures: HashSet<Vec<String>> = HashSet::new();
-    let mut unique_columns: Vec<(usize, Vec<String>)> = Vec::new();
-
-    for (col_idx, alleles) in column_signatures {
-        // Skip columns with missing data
-        if alleles.iter().any(|allele| allele.contains('.')) {
-            continue;
-        }
-
-        if seen_signatures.insert(alleles.clone()) {
-            unique_columns.push((col_idx, alleles));
-        }
-    }
-
-    unique_columns
+    unique
 }
 
-/// Generate all unique allele combinations across variants
-///
-/// Wrapper that extracts just the allele vectors from unique columns.
-///
-/// # Arguments
-/// * `variants` - Slice of variant spans for a single read
-///
-/// # Returns
-/// Vector of allele combinations, where each inner vector has one allele per variant
-pub fn generate_unique_combinations(variants: &[&VariantSpanMulti]) -> Vec<Vec<String>> {
-    let unique_cols = generate_unique_haplotype_columns(variants);
-    unique_cols
-        .into_iter()
-        .map(|(_, alleles)| alleles)
-        .collect()
+// The legacy helpers have no sequence budget. Do not expand a multi-block
+// fragment through an interface that cannot bound combinatorial growth.
+fn legacy_haplotypes(variants: &[&VariantSpanMulti]) -> Result<BTreeSet<Vec<String>>> {
+    let limit = variants.first().map_or(0, |v| v.sample_alleles.len() * 2);
+    let signatures = fragment_haplotypes(variants, limit + 1);
+    anyhow::ensure!(
+        signatures.len() <= limit,
+        "Multiple phase blocks require a sequence budget"
+    );
+    Ok(signatures)
 }
 
 // ============================================================================
@@ -331,7 +360,26 @@ pub fn apply_allele_substitutions_cigar_aware(
             .map(|&p| p + 1)
             .ok_or_else(|| anyhow::anyhow!("Variant at ref {} not in right map", ref_end - 1))?;
 
-        variant_positions.push((query_start, query_end.min(seq.len())));
+        // Split sites and gapped alignments can project to overlapping query
+        // intervals. Such a template has no unambiguous sequence to swap.
+        let previous_end = variant_positions.last().map_or(0, |&(_, end)| end);
+        anyhow::ensure!(
+            previous_end <= query_start
+                && query_start < query_end
+                && query_end <= seq.len()
+                && query_end <= qual.len(),
+            "Invalid or overlapping query interval at reference position {ref_start}"
+        );
+        // A comma-separated ALT list can still describe only SNVs.
+        // A deletion maps to its two flanks, never a valid SNV interval.
+        if variant.ref_allele.len() == 1 && variant.alt_allele.split(',').all(|alt| alt.len() == 1)
+        {
+            anyhow::ensure!(
+                query_end - query_start == 1,
+                "SNV at reference position {ref_start} does not map to a single base"
+            );
+        }
+        variant_positions.push((query_start, query_end));
     }
 
     // Segment the sequence at variant positions
@@ -476,7 +524,7 @@ pub fn generate_multi_sample_sequences_from_record(
     let qual = read.qual().to_vec();
 
     // Generate unique allele combinations
-    let combinations = generate_unique_combinations(variants);
+    let combinations = legacy_haplotypes(variants)?;
 
     let mut results = Vec::with_capacity(combinations.len());
 
@@ -520,7 +568,7 @@ pub fn generate_multi_sample_sequences(
     variants: &[&VariantSpanMulti],
     read_start: u32,
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
-    let combinations = generate_unique_combinations(variants);
+    let combinations = legacy_haplotypes(variants)?;
 
     let mut results = Vec::with_capacity(combinations.len());
 
@@ -696,54 +744,46 @@ fn process_read_pair_multi<W: Write>(
 
     stats.pairs_with_variants += 1;
 
-    // Separate variants by mate
-    let r1_variants: Vec<&VariantSpanMulti> =
-        read_variants.iter().filter(|v| v.mate == 1).collect();
-
-    let r2_variants: Vec<&VariantSpanMulti> =
-        read_variants.iter().filter(|v| v.mate == 2).collect();
-
     // Get original sequences for comparison
     let r1_seq = read1.seq().as_bytes();
     let r2_seq = read2.seq().as_bytes();
 
     // Select columns jointly across both mates, preserving donor/haplotype
     // correspondence even when one mate has fewer unique allele patterns.
-    let all_variants: Vec<&VariantSpanMulti> = read_variants.iter().collect();
-    let columns = generate_unique_haplotype_columns(&all_variants);
+    let mut all_variants: Vec<&VariantSpanMulti> = read_variants.iter().collect();
+    // Sort the signature as well as the substitutions. Either mate may
+    // have been encountered first in the alignment stream.
+    all_variants.sort_by_key(|v| (v.mate, v.vcf_start, v.vcf_stop));
+    let split = all_variants.partition_point(|v| v.mate == 1);
+    let (r1_variants, r2_variants) = all_variants.split_at(split);
     let mut pairs_to_write = Vec::new();
-    for (column, _) in columns.into_iter().take(max_seqs) {
-        let generate = |read: &rust_htslib::bam::Record, variants: &[&VariantSpanMulti]| {
-            let (left, right) = cigar_utils::build_ref2query_maps(read);
-            let mut sorted = variants.to_vec();
-            sorted.sort_by_key(|variant| variant.vcf_start);
-            let alleles: Vec<String> = sorted
-                .iter()
-                .map(|variant| {
-                    let pair = &variant.sample_alleles[column / 2];
-                    if column % 2 == 0 {
-                        pair.0.clone()
-                    } else {
-                        pair.1.clone()
-                    }
-                })
-                .collect();
-            apply_allele_substitutions_cigar_aware(
-                &read.seq().as_bytes(),
-                read.qual(),
-                &sorted,
-                &alleles,
-                &left,
-                &right,
-            )
-        };
-        let ((r1_hap_seq, r1_hap_qual), (r2_hap_seq, r2_hap_qual)) =
-            match (generate(read1, &r1_variants), generate(read2, &r2_variants)) {
-                (Ok(first), Ok(second)) => (first, second),
-                // As in the archived remapper, a gap at a required variant
-                // invalidates the pair rather than silently dropping a haplotype.
-                _ => return Ok(()),
+    // At most one signature can reproduce the original pair.
+    for alleles in fragment_haplotypes(&all_variants, max_seqs.saturating_add(1)) {
+        if pairs_to_write.len() == max_seqs {
+            break;
+        }
+        let generate =
+            |read: &rust_htslib::bam::Record, variants: &[&VariantSpanMulti], bases: &[String]| {
+                let (left, right) = cigar_utils::build_ref2query_maps(read);
+                apply_allele_substitutions_cigar_aware(
+                    &read.seq().as_bytes(),
+                    read.qual(),
+                    variants,
+                    bases,
+                    &left,
+                    &right,
+                )
             };
+        let (one, two) = alleles.split_at(split);
+        let ((r1_hap_seq, r1_hap_qual), (r2_hap_seq, r2_hap_qual)) = match (
+            generate(read1, r1_variants, one),
+            generate(read2, r2_variants, two),
+        ) {
+            (Ok(first), Ok(second)) => (first, second),
+            // As in the archived remapper, a gap at a required variant
+            // invalidates the pair rather than silently dropping a haplotype.
+            _ => return Ok(()),
+        };
         if r1_hap_seq != r1_seq || r2_hap_seq != r2_seq {
             pairs_to_write.push((r1_hap_seq, r1_hap_qual, r2_hap_seq, r2_hap_qual));
         }
@@ -854,27 +894,18 @@ pub fn swap_alleles_for_chrom_multi_single(
         };
         stats.pairs_with_variants += 1;
 
-        let all_variants: Vec<&VariantSpanMulti> = read_variants.iter().collect();
-        let columns = generate_unique_haplotype_columns(&all_variants);
+        let mut sorted: Vec<&VariantSpanMulti> = read_variants.iter().collect();
+        sorted.sort_by_key(|v| (v.vcf_start, v.vcf_stop));
+
         let orig_seq = read.seq().as_bytes();
         let (left, right) = cigar_utils::build_ref2query_maps(&read);
-        let mut sorted = all_variants.clone();
-        sorted.sort_by_key(|v| v.vcf_start);
 
         let mut haps_to_write = Vec::new();
         let mut aborted = false;
-        for (column, _) in columns.into_iter().take(max_seqs) {
-            let alleles: Vec<String> = sorted
-                .iter()
-                .map(|variant| {
-                    let pair = &variant.sample_alleles[column / 2];
-                    if column % 2 == 0 {
-                        pair.0.clone()
-                    } else {
-                        pair.1.clone()
-                    }
-                })
-                .collect();
+        for alleles in fragment_haplotypes(&sorted, max_seqs.saturating_add(1)) {
+            if haps_to_write.len() == max_seqs {
+                break;
+            }
             match apply_allele_substitutions_cigar_aware(
                 &orig_seq,
                 read.qual(),
@@ -976,6 +1007,7 @@ fn write_fastq_record<W: Write>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     #[test]
     fn test_numeric_genotypes_resolve_to_variant_alleles() {
@@ -990,6 +1022,42 @@ mod tests {
             variants[b"read".as_slice()][0].sample_alleles,
             vec![("A".into(), "G".into()), ("G".into(), "A".into())]
         );
+    }
+
+    #[test]
+    fn allele_case_cannot_consume_the_swap_budget() {
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        writeln!(
+            file,
+            "chr1\t100\t120\tread/1\t60\t+\tchr1\t105\t106\ta\tg\t0|1\tA|G"
+        )
+        .unwrap();
+        let variants = parse_intersect_bed_multi(file.path(), 2).unwrap();
+        let v = &variants[b"read".as_slice()][0];
+        assert_eq!(v.sample_alleles[0], ("A".into(), "G".into()));
+        assert_eq!(v.sample_alleles[0], v.sample_alleles[1]);
+    }
+
+    #[test]
+    fn duplicate_intersections_must_agree_on_resolved_alleles() {
+        for (first, second) in [("0|1", "1|0"), ("1|0", "0|1"), ("0|1", "A|G")] {
+            let mut file = tempfile::NamedTempFile::new().unwrap();
+            for gt in [first, second] {
+                writeln!(
+                    file,
+                    "chr1\t100\t120\tread/1\t60\t+\tchr1\t105\t106\tA\tG\t0|0\t{gt}"
+                )
+                .unwrap();
+            }
+            let result = parse_intersect_bed_multi(file.path(), 2);
+            if second == "A|G" {
+                assert_eq!(result.unwrap()[b"read".as_slice()].len(), 1);
+            } else {
+                let err = result.unwrap_err();
+                assert!(err.is::<ConflictingGenotypes>());
+                assert!(err.to_string().contains("chr1:106"));
+            }
+        }
     }
 
     #[test]
@@ -1017,22 +1085,42 @@ mod tests {
         let v1 = make_test_variant(5, vec![("A", "G"), ("A", "G")]);
         let mut v2 = make_test_variant(5, vec![("A", "A"), ("T", "A")]);
         v2.mate = 2;
-        let variants = FxHashMap::from_iter([(b"pair".to_vec(), vec![v1, v2])]);
-        let mut r1 = BufWriter::new(Vec::new());
-        let mut r2 = BufWriter::new(Vec::new());
-        let mut stats = MultiSampleRemapStats::default();
-        process_read_pair_multi(&first, &second, &variants, &mut r1, &mut r2, &mut stats, 64)
+        let render = |variants: Vec<VariantSpanMulti>, cap| {
+            let variants = FxHashMap::from_iter([(b"pair".to_vec(), variants)]);
+            let mut r1 = BufWriter::new(Vec::new());
+            let mut r2 = BufWriter::new(Vec::new());
+            let mut stats = MultiSampleRemapStats::default();
+            process_read_pair_multi(
+                &first, &second, &variants, &mut r1, &mut r2, &mut stats, cap,
+            )
             .unwrap();
-        let r1 = String::from_utf8(r1.into_inner().unwrap()).unwrap();
-        let r2 = String::from_utf8(r2.into_inner().unwrap()).unwrap();
+            (
+                String::from_utf8(r1.into_inner().unwrap()).unwrap(),
+                String::from_utf8(r2.into_inner().unwrap()).unwrap(),
+            )
+        };
+        let mut reversed = vec![v1.clone(), v2.clone()];
+        for variant in &mut reversed {
+            variant.sample_alleles.reverse();
+        }
+        let forward = vec![v1, v2];
+        let limited = render(forward.clone(), 1);
+        assert_eq!(limited, render(reversed.clone(), 1));
+        reversed.reverse();
+        assert_eq!(limited, render(reversed.clone(), 1));
+        assert_eq!(limited.0.lines().count(), 4);
+        assert!(limited.0.lines().next().unwrap().ends_with("_1_1"));
+        let complete = render(forward, 2);
+        assert_eq!(complete, render(reversed, 2));
+        let (r1, r2) = complete;
         let first_lines: Vec<_> = r1.lines().collect();
         let second_lines: Vec<_> = r2.lines().collect();
         assert_eq!(first_lines.len(), 8);
         assert_eq!(second_lines.len(), 8);
-        assert_eq!(first_lines[1], "AAAAAGAAAAAAAAAAAAAA");
-        assert_eq!(first_lines[5], "AAAAAAAAAAAAAAAAAAAA");
-        assert_eq!(second_lines[1], "TTTTTTTTTTTTTTTTTTTT");
-        assert_eq!(second_lines[5], "TTTTTTTTTTTTTTATTTTT");
+        assert_eq!(first_lines[1], "AAAAAAAAAAAAAAAAAAAA");
+        assert_eq!(first_lines[5], "AAAAAGAAAAAAAAAAAAAA");
+        assert_eq!(second_lines[1], "TTTTTTTTTTTTTTATTTTT");
+        assert_eq!(second_lines[5], "TTTTTTTTTTTTTTTTTTTT");
         assert_eq!(second_lines[3], "43210/.-,+*)('&%$#\"!");
         assert!(first_lines[0].ends_with("_1_2"));
         assert!(first_lines[4].ends_with("_2_2"));
@@ -1048,11 +1136,53 @@ mod tests {
             mate: 1,
             ref_allele: "A".to_string(),
             alt_allele: "G".to_string(),
+            phase_sets: vec![None; sample_alleles.len()],
             sample_alleles: sample_alleles
                 .into_iter()
                 .map(|(a, b)| (a.to_string(), b.to_string()))
                 .collect(),
         }
+    }
+
+    #[test]
+    fn phase_blocks_are_donor_local_and_repeat_across_mates() {
+        let mut sites = vec![
+            make_test_variant(10, vec![("T", "A"), ("T", "A")]),
+            make_test_variant(20, vec![("C", "G"), ("C", "G")]),
+            make_test_variant(30, vec![("G", "C"), ("G", "C")]),
+        ];
+        sites[0].phase_sets = vec![Some(3), Some(3)];
+        sites[1].phase_sets = vec![Some(8), Some(3)];
+        sites[2].phase_sets = vec![Some(3), Some(3)];
+        sites[2].mate = 2;
+        let observed = |spans: &[VariantSpanMulti], n| {
+            fragment_haplotypes(&spans.iter().collect::<Vec<_>>(), n)
+                .into_iter()
+                .map(|s| s.concat())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(observed(&sites, 8), ["ACC", "AGC", "TCG", "TGG"]);
+        assert_eq!(observed(&sites, 2), ["ACC", "AGC"]);
+        // Combining two donors must not create a novel cross-donor haplotype.
+        sites[1].phase_sets[0] = Some(3);
+        sites[1].sample_alleles[1] = ("A".into(), "A".into());
+        assert_eq!(observed(&sites, 8), ["AAC", "AGC", "TAG", "TCG"]);
+    }
+
+    #[test]
+    fn many_blocks_respect_the_requested_budget() {
+        let sites = (0..100)
+            .map(|pos| {
+                let mut v = make_test_variant(pos, vec![("T", "A")]);
+                v.phase_sets[0] = Some(pos);
+                v
+            })
+            .collect::<Vec<_>>();
+        let spans = sites.iter().collect::<Vec<_>>();
+        let first = fragment_haplotypes(&spans, 3);
+        let tails: Vec<_> = first.iter().map(|s| s[98..].concat()).collect();
+        assert_eq!(tails, ["AA", "AT", "TA"]);
+        assert!(legacy_haplotypes(&spans).is_err());
     }
 
     #[test]
@@ -1064,12 +1194,12 @@ mod tests {
         let variant = make_test_variant(10, vec![("A", "G"), ("A", "T")]);
         let variants: Vec<&VariantSpanMulti> = vec![&variant];
 
-        let unique_cols = generate_unique_haplotype_columns(&variants);
+        let unique_cols = fragment_haplotypes(&variants, 64);
 
         // 4 columns (2 samples * 2), but "A" appears twice, so 3 unique
         assert_eq!(unique_cols.len(), 3);
 
-        let allele_sets: HashSet<Vec<String>> = unique_cols.into_iter().map(|(_, a)| a).collect();
+        let allele_sets: HashSet<Vec<String>> = unique_cols.into_iter().collect();
         assert!(allele_sets.contains(&vec!["A".to_string()]));
         assert!(allele_sets.contains(&vec!["G".to_string()]));
         assert!(allele_sets.contains(&vec!["T".to_string()]));
@@ -1086,12 +1216,12 @@ mod tests {
 
         let variants: Vec<&VariantSpanMulti> = vec![&v1, &v2];
 
-        let unique_cols = generate_unique_haplotype_columns(&variants);
+        let unique_cols = fragment_haplotypes(&variants, 64);
 
         // Only 2 unique column patterns (not 4!)
         assert_eq!(unique_cols.len(), 2);
 
-        let allele_sets: HashSet<Vec<String>> = unique_cols.into_iter().map(|(_, a)| a).collect();
+        let allele_sets: HashSet<Vec<String>> = unique_cols.into_iter().collect();
         assert!(allele_sets.contains(&vec!["A".to_string(), "C".to_string()]));
         assert!(allele_sets.contains(&vec!["G".to_string(), "T".to_string()]));
     }
@@ -1107,23 +1237,23 @@ mod tests {
 
         let variants: Vec<&VariantSpanMulti> = vec![&v1, &v2];
 
-        let unique_cols = generate_unique_haplotype_columns(&variants);
+        let unique_cols = fragment_haplotypes(&variants, 64);
 
         // 2 unique patterns
         assert_eq!(unique_cols.len(), 2);
 
-        let allele_sets: HashSet<Vec<String>> = unique_cols.into_iter().map(|(_, a)| a).collect();
+        let allele_sets: HashSet<Vec<String>> = unique_cols.into_iter().collect();
         assert!(allele_sets.contains(&vec!["A".to_string(), "C".to_string()]));
         assert!(allele_sets.contains(&vec!["G".to_string(), "T".to_string()]));
     }
 
     #[test]
-    fn test_generate_unique_combinations_wrapper() {
+    fn test_unique_allele_vectors() {
         // Same as test_generate_unique_haplotype_columns_single_variant
         let variant = make_test_variant(10, vec![("A", "G"), ("A", "T")]);
         let variants: Vec<&VariantSpanMulti> = vec![&variant];
 
-        let combos = generate_unique_combinations(&variants);
+        let combos = fragment_haplotypes(&variants, 64);
 
         assert_eq!(combos.len(), 3);
 
@@ -1358,6 +1488,23 @@ mod tests {
         // So sequence should be AAAAAXBBBB
         assert_eq!(&new_seq, b"AAAAAXBBBB");
         assert_eq!(new_qual.len(), 10);
+    }
+
+    #[test]
+    fn reject_ambiguous_and_overlapping_snv_projections() {
+        let first = make_test_variant(1, vec![("A", "G")]);
+        let second = make_test_variant(2, vec![("A", "C")]);
+        for (left, right) in [(1, 1), (1, 2), (3, 2), (4, 4)] {
+            let result = apply_allele_substitutions_cigar_aware(
+                b"AAAA",
+                &[35; 4],
+                &[&first, &second],
+                &["G".into(), "C".into()],
+                &FxHashMap::from_iter([(1, 1), (2, left)]),
+                &FxHashMap::from_iter([(1, 1), (2, right)]),
+            );
+            assert!(result.is_err());
+        }
     }
 
     #[test]

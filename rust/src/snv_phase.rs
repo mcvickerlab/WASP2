@@ -1,4 +1,4 @@
-//! Diploid single-sample SNV calls and fragment-level phase assignments.
+//! Diploid SNV calls and fragment-level phase assignments.
 use anyhow::{bail, ensure, Context, Result};
 use rust_htslib::{
     bam,
@@ -152,11 +152,31 @@ pub fn export(
     phased: Option<bool>,
     biallelic: bool,
 ) -> Result<(usize, usize)> {
+    export_selected(vcf, bed, &[sample], phased, biallelic)
+}
+
+/// Preserve the selected donors' numeric genotypes and PS values in sample order.
+/// Single-donor mapping needs a heterozygote. A panel can also contain opposing
+/// homozygotes and requires phased heterozygotes throughout.
+pub fn export_selected(
+    vcf: &str,
+    bed: &str,
+    samples: &[&str],
+    phased: Option<bool>,
+    biallelic: bool,
+) -> Result<(usize, usize)> {
+    ensure!(!samples.is_empty(), "No samples selected");
+    let panel = samples.len() > 1;
     let mut reader = bcf::Reader::from_path(vcf)?;
-    let header = reader.header().clone();
-    let i = header
-        .sample_id(sample.as_bytes())
-        .with_context(|| format!("Unknown sample {sample}"))?;
+    let header = reader.header();
+    let indices = samples
+        .iter()
+        .map(|sample| {
+            header
+                .sample_id(sample.as_bytes())
+                .with_context(|| format!("Unknown sample {sample}"))
+        })
+        .collect::<Result<Vec<_>>>()?;
     let has_ps = header.format_type(b"PS").is_ok();
     let mut out = BufWriter::new(File::create(bed)?);
     let mut counts = [0, 0];
@@ -164,78 +184,134 @@ pub fn export(
     while let Some(row) = reader.read(&mut rec) {
         row?;
         let bases = rec.alleles();
-        if bases.len() < 2
-            || (biallelic && bases.len() != 2)
-            || !bases
-                .iter()
-                .all(|a| a.len() == 1 && b"ACGTacgt".contains(&a[0]))
-        {
+        let canonical = |a: &[u8]| a.len() == 1 && b"ACGTacgt".contains(&a[0]);
+        if bases.len() < 2 || (biallelic && bases.len() != 2) || !canonical(bases[0]) {
             continue;
         }
+        // Keep the original numeric indices until all selected calls have
+        // been checked. An unused non-SNV ALT must not hide a usable SNV.
+        let mut alleles = Vec::with_capacity(bases.len().min(4));
+        for (index, base) in bases.iter().enumerate() {
+            if canonical(base) {
+                let nucleotide = base[0].to_ascii_uppercase();
+                if alleles.iter().any(|&(_, b)| b == nucleotide) {
+                    alleles.clear();
+                    break;
+                }
+                alleles.push((index, nucleotide));
+            }
+        }
+        if alleles.len() < 2 {
+            continue;
+        }
+        // HTSlib may discover contigs while reading plain VCF records.
         let rid = rec.rid().context("Missing chromosome")?;
-        let chrom = std::str::from_utf8(header.rid2name(rid)?)?;
+        ensure!(rid < rec.header().contig_count(), "Unknown contig ID {rid}");
+        let chrom = std::str::from_utf8(rec.header().rid2name(rid)?)?;
         let pos = rec.pos();
-        let gt = match rec.genotypes() {
-            Ok(g) => g.get(i),
+        let genotypes = match rec.genotypes() {
+            Ok(g) => g,
             Err(
                 rust_htslib::errors::Error::BcfMissingTag { .. }
                 | rust_htslib::errors::Error::BcfUndefinedTag { .. },
             ) => continue,
             Err(e) => return Err(e.into()),
         };
-        if gt.iter().any(|a| a.index().is_none()) || gt.iter().all(|a| a.index() == gt[0].index()) {
-            continue;
-        }
-        ensure!(
-            gt.len() == 2,
-            "Non-diploid heterozygote at {chrom}:{}",
-            pos + 1
-        );
-        let is_phased = matches!(gt[1], GenotypeAllele::Phased(_));
-        if phased == Some(true) && !is_phased {
-            bail!(
-                "Unphased heterozygote at {chrom}:{} for sample {sample}",
+        let mut calls = Vec::with_capacity(samples.len());
+        let mut first = None;
+        let mut variable = false;
+        for (&i, sample) in indices.iter().zip(samples) {
+            let gt = genotypes.get(i);
+            if gt.is_empty() || gt.iter().any(|a| a.index().is_none()) {
+                calls.push(None);
+                continue;
+            }
+            let homozygous = gt.iter().all(|a| a.index() == gt[0].index());
+            if !panel && homozygous {
+                break;
+            }
+            ensure!(
+                gt.len() == 2,
+                "Non-diploid GT at {chrom}:{} for sample {sample}",
                 pos + 1
             );
+            let left = gt[0].index().unwrap() as usize;
+            let right = gt[1].index().unwrap() as usize;
+            ensure!(
+                left < bases.len() && right < bases.len(),
+                "Invalid GT at {chrom}:{} for sample {sample}",
+                pos + 1
+            );
+            let is_phased = matches!(gt[1], GenotypeAllele::Phased(_));
+            if !homozygous {
+                if (panel || phased == Some(true)) && !is_phased {
+                    bail!("Unphased heterozygote at {chrom}:{} for sample {sample}. Phased mapping requires phased heterozygotes.", pos + 1);
+                }
+                counts[is_phased as usize] += 1;
+            }
+            let baseline = *first.get_or_insert(left);
+            variable |= left != right || left != baseline;
+            calls.push(Some((
+                left,
+                right,
+                homozygous || (is_phased && phased != Some(false)),
+            )));
         }
-        counts[is_phased as usize] += 1;
-        let left = gt[0].index().unwrap() as usize;
-        let right = gt[1].index().unwrap() as usize;
-        ensure!(
-            left < bases.len() && right < bases.len(),
-            "Invalid GT at {chrom}:{}",
-            pos + 1
-        );
-        let sep = if is_phased && phased != Some(false) {
-            '|'
-        } else {
-            '/'
-        };
+        if !variable {
+            continue;
+        }
+        // Only variable sites contribute swaps. Remap their original GT
+        // indices after excluding non-SNV alleles unused by the selected panel.
+        if alleles.len() != bases.len() {
+            for (call, sample) in calls.iter_mut().zip(samples) {
+                let Some((left, right, _)) = call else {
+                    continue;
+                };
+                for index in [left, right] {
+                    *index = alleles.iter().position(|&(original, _)| original == *index)
+                        .with_context(|| format!(
+                            "Expected an SNV allele at {chrom}:{} for sample {sample}, found GT index {index}",
+                            pos + 1
+                        ))?;
+                }
+            }
+        }
         write!(
             out,
             "{chrom}\t{pos}\t{}\t{}\t",
             pos + 1,
-            bases[0][0] as char
+            alleles[0].1 as char
         )?;
-        for (j, alt) in bases[1..].iter().enumerate() {
+        for (j, &(_, alt)) in alleles[1..].iter().enumerate() {
             if j > 0 {
                 write!(out, ",")?;
             }
-            write!(out, "{}", alt[0] as char)?;
+            write!(out, "{}", alt as char)?;
         }
-        write!(out, "\t{left}{sep}{right}")?;
-        if has_ps && sep == '|' {
-            match rec.format(b"PS").integer() {
-                Ok(values) => {
-                    if let Some(&ps) = values[i].first() {
-                        if !ps.is_missing() {
-                            ensure!(ps >= 0, "Invalid PS at {chrom}:{}", pos + 1);
-                            write!(out, "@{ps}")?;
-                        }
+        let ps_field = rec.format(b"PS");
+        let sets = if has_ps && phased != Some(false) {
+            match ps_field.integer() {
+                Ok(values) => Some(values),
+                Err(rust_htslib::errors::Error::BcfMissingTag { .. }) => None,
+                Err(err) => return Err(err.into()),
+            }
+        } else {
+            None
+        };
+        for (call, &i) in calls.into_iter().zip(&indices) {
+            let Some((left, right, linked)) = call else {
+                write!(out, "\t.|.")?;
+                continue;
+            };
+            let sep = if linked { '|' } else { '/' };
+            write!(out, "\t{left}{sep}{right}")?;
+            if linked && left != right {
+                if let Some(&ps) = sets.as_ref().and_then(|values| values[i].first()) {
+                    if !ps.is_missing() {
+                        ensure!(ps >= 0, "Invalid PS at {chrom}:{}", pos + 1);
+                        write!(out, "@{ps}")?;
                     }
                 }
-                Err(rust_htslib::errors::Error::BcfMissingTag { .. }) => (),
-                Err(err) => return Err(err.into()),
             }
         }
         writeln!(out)?;

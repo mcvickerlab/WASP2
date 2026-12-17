@@ -417,6 +417,7 @@ class PGENSource(VariantSource):
         biallelic_only: bool = True,
         mapping_phase: bool | None = None,
         mapping_counts: dict[str, int] | None = None,
+        multisample_mapping: bool = False,
     ) -> Path:
         """Export one BED row per variant, preserving sample order and phase.
 
@@ -441,20 +442,33 @@ class PGENSource(VariantSource):
                 alternatives = alt.split(",")
                 if biallelic_only and len(alternatives) != 1:
                     continue
-                if not include_indels and any(len(base) != 1 for base in [ref, *alternatives]):
+                snv_indices = None
+                if mapping_counts is not None or multisample_mapping:
+                    # Keep the PGEN indices until we know which alleles the
+                    # selected samples actually use in this SNV-only export.
+                    bases = [ref.upper(), *[a.upper() for a in alternatives]]
+                    valid = {i: a for i, a in enumerate(bases) if a in {"A", "C", "G", "T"}}
+                    if 0 not in valid or len(valid) < 2 or len(set(valid.values())) != len(valid):
+                        continue
+                    snv_indices = {old: new for new, old in enumerate(valid)}
+                    ref = valid[0]
+                    alt = ",".join(a for i, a in valid.items() if i)
+                elif not include_indels and any(len(base) != 1 for base in [ref, *alternatives]):
                     continue
                 if include_indels and any(
                     abs(len(ref) - len(base)) > max_indel_len for base in alternatives
                 ):
                     continue
-                if mapping_counts is not None and any(
-                    a.upper() not in {"A", "C", "G", "T"} for a in [ref, *alternatives]
-                ):
-                    continue
                 genotype_columns = []
                 if selected:
                     self._reader.read_alleles_and_phasepresent(variant_idx, alleles, phase)
-                    if het_only and not any(
+                    if het_only and multisample_mapping:
+                        # Opposing homozygotes contribute both alleles even without a heterozygote.
+                        calls = alleles.reshape(-1, 2)
+                        called = set(calls[(calls >= 0).all(axis=1)].flat)
+                        if len(called) < 2:
+                            continue
+                    elif het_only and not any(
                         alleles[2 * i] >= 0
                         and alleles[2 * i + 1] >= 0
                         and alleles[2 * i] != alleles[2 * i + 1]
@@ -464,6 +478,14 @@ class PGENSource(VariantSource):
                     for sample in selected:
                         index = positions[sample]
                         left, right = alleles[2 * index : 2 * index + 2]
+                        if snv_indices is not None and left >= 0 and right >= 0:
+                            try:
+                                left, right = snv_indices[left], snv_indices[right]
+                            except KeyError as exc:
+                                raise ValueError(
+                                    f"Expected an SNV allele at {row['CHROM']}:{row['POS']} "
+                                    f"for sample {self.samples[sample]}, found GT index {exc.args[0]}"
+                                ) from exc
                         separator = "|" if phase[index] else "/"
                         if mapping_counts is not None:
                             mapping_counts["phased_hets" if phase[index] else "unphased_hets"] += 1

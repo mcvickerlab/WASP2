@@ -53,6 +53,24 @@ def vcf_to_bed(
     Returns:
         Path to output BED file as string
     """
+    if (
+        samples
+        and len(samples) > 1
+        and not include_indels
+        and Path(vcf_file).suffix.lower() == ".pgen"
+    ):
+        from wasp2.io.pgen_source import PGENSource
+
+        with PGENSource(str(vcf_file)) as source:
+            return str(
+                source.to_bed(
+                    Path(out_bed),
+                    samples=samples,
+                    biallelic_only=biallelic_only,
+                    multisample_mapping=True,
+                )
+            )
+
     # Use new unified interface with Rust VCF parser (5-6x faster than bcftools)
     # include_gt=True for mapping (needs genotypes for allele assignment)
     result = _variants_to_bed(

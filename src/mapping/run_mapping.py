@@ -15,6 +15,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from wasp2.cli import warning
+
 from .filter_remap_reads import filt_remapped_reads, merge_filt_bam
 from .intersect_variant_data import (
     intersect_reads,
@@ -232,6 +234,36 @@ def tempdir_decorator(func: Callable[..., Any]) -> Callable[..., Any]:
     return tempdir_wrapper
 
 
+def _prepare_phased_pgen_snvs(bed: str, samples: list[str]) -> None:
+    """Validate selected calls and encode homozygotes for the phased BED reader."""
+    path = Path(bed)
+    # The Rust multi-sample mapper expects paired alleles separated by a pipe.
+    # A complete homozygote is independent of phase. Never infer phase for a het.
+    with tempfile.TemporaryDirectory(dir=path.parent) as folder:
+        validated = Path(folder) / "phased.bed"
+        with path.open(encoding="utf-8") as stream, validated.open("w", encoding="utf-8") as dest:
+            for row in stream:
+                fields = row.rstrip("\n").split("\t")
+                observed = set()
+                for i, (sample, gt) in enumerate(zip(samples, fields[5:], strict=True), start=5):
+                    alleles = gt.replace("/", "|").split("|")
+                    if "." in alleles:
+                        fields[i] = ".|."
+                        continue
+                    if len(alleles) != 2 or ("/" in gt and alleles[0] != alleles[1]):
+                        raise ValueError(
+                            f"Multi-sample SNV mapping requires phased diploid heterozygotes. "
+                            f"Found {gt} at {fields[0]}:{int(fields[1]) + 1} for sample {sample}."
+                        )
+                    observed.update(alleles)
+                    fields[i] = "|".join(alleles)
+                # Missing donors do not provide evidence for a reference allele.
+                if len(observed) < 2:
+                    continue
+                dest.write("\t".join(fields) + "\n")
+        validated.replace(path)
+
+
 @tempdir_decorator
 def run_make_remap_reads(
     bam_file: str,
@@ -297,11 +329,11 @@ def run_make_remap_reads(
     # Create Checks for not integrated options
     if include_indels and not wasp_files.is_phased:
         raise ValueError("Unphased indel mapping is unsupported")
-    if wasp_files.samples and len(wasp_files.samples) > 1 and not wasp_files.is_phased:
+    if wasp_files.samples and len(wasp_files.samples) > 1 and wasp_files.is_phased is False:
         raise ValueError("Unphased multi-sample mapping is unsupported")
 
     if wasp_files.samples is None:
-        raise ValueError("Zero samples not supported yet")
+        raise ValueError("SNV mapping requires --samples to select at least one donor")
 
     assert isinstance(wasp_files.samples, list), "samples should be normalized to list"
     if wasp_files.is_paired:
@@ -323,6 +355,23 @@ def run_make_remap_reads(
         )
         wasp_files.is_phased = is_phased is not False and telemetry["unphased_hets"] == 0
         wasp_files.phase_policy = {None: "auto", True: "phased", False: "unphased"}[is_phased]
+    elif not include_indels:
+        from wasp2_rust import multi_sample_snv_bed
+
+        if Path(wasp_files.variant_file).suffix.lower() == ".pgen":
+            vcf_to_bed(
+                vcf_file=str(wasp_files.variant_file),
+                out_bed=wasp_files.vcf_bed,
+                samples=wasp_files.samples,
+                biallelic_only=biallelic_only,
+            )
+            _prepare_phased_pgen_snvs(wasp_files.vcf_bed, wasp_files.samples)
+        else:
+            multi_sample_snv_bed(
+                str(wasp_files.variant_file), wasp_files.vcf_bed, wasp_files.samples, biallelic_only
+            )
+        wasp_files.is_phased = True
+        wasp_files.phase_policy = "phased" if is_phased else "auto"
     else:
         vcf_to_bed(
             vcf_file=str(wasp_files.variant_file),
@@ -418,6 +467,11 @@ def _populate_make_reads_split_telemetry(wasp_files: WaspDataFiles) -> None:
     emitted_parents, emitted_r1_recs = _count_fastq_parent_templates(wasp_files.remap_fq1)
     wasp_files.nonoverlap_kept_pairs = kept_templates
     wasp_files.nonoverlap_kept_reads = kept_reads
+    if not emitted_r1_recs and Path(wasp_files.vcf_bed).stat().st_size:
+        warning(
+            f"No swapped reads were written. {cand_templates} templates overlap selected "
+            "variants. Check coverage, genotype phase and --max-seqs."
+        )
     wasp_files.overlap_candidate_pairs = cand_templates
     wasp_files.overlap_candidate_reads = cand_reads
     wasp_files.remap_emitted_parent_pairs = emitted_parents

@@ -137,7 +137,7 @@ def make_reads(
             "--variants",
             help=(
                 "Variant class mode: 'snv' (default, fast SNV-only pipeline), "
-                "'indel' (1-20 bp phased indels via combinatorics counterfactual engine), or "
+                "'indel' (1-20 bp indels), or "
                 "'joint' (unified single-pass SNV + 1-20 bp indel pipeline)."
             ),
         ),
@@ -233,7 +233,11 @@ def make_reads(
         bool | None,
         typer.Option(
             "--phased/--unphased",
-            help="Single-sample SNVs: by default respect each GT and phase set. --phased requires phased heterozygotes; --unphased treats each heterozygote independently.",
+            help=(
+                "By default use supported genotype phase information. --phased requires "
+                "phased heterozygotes throughout the selected donor input, including unmasked backgrounds. --unphased treats "
+                "heterozygotes independently and requires single-sample SNV mode."
+            ),
         ),
     ] = None,
     include_indels: Annotated[
@@ -283,7 +287,11 @@ def make_reads(
         int,
         typer.Option(
             "--max-seqs",
-            help="Maximum number of alternate sequences per read. Reads with more variants are skipped.",
+            help=(
+                "Maximum alternate sequences per read or pair. If the limit is exceeded, "
+                "single-sample SNV mapping skips the read or pair. Multi-sample SNV mapping "
+                "keeps the first swaps in allele order, independent of sample order."
+            ),
             min=1,
         ),
     ] = 64,
@@ -326,27 +334,31 @@ def make_reads(
                 indel_capture_supplement=indel_capture_supplement.value,
                 bwa_bin=bwa_bin,
                 is_paired=is_paired,
+                is_phased=is_phased,
             )
         except (ValueError, FileNotFoundError) as exc:
             raise typer.BadParameter(str(exc)) from exc
         return
 
-    run_make_remap_reads(
-        bam_file=bam,
-        variant_file=variants,
-        samples=normalize_names(samples),
-        out_dir=out_dir,
-        temp_loc=temp_loc,
-        out_json=out_json,
-        is_paired=is_paired,
-        is_phased=is_phased,
-        include_indels=False,
-        max_indel_len=10 if max_indel_len is None else max_indel_len,
-        biallelic_only=biallelic_only,
-        insert_qual=30 if insert_qual is None else insert_qual,
-        max_seqs=max_seqs,
-        threads=threads,
-    )
+    try:
+        run_make_remap_reads(
+            bam_file=bam,
+            variant_file=variants,
+            samples=normalize_names(samples),
+            out_dir=out_dir,
+            temp_loc=temp_loc,
+            out_json=out_json,
+            is_paired=is_paired,
+            is_phased=is_phased,
+            include_indels=False,
+            max_indel_len=10 if max_indel_len is None else max_indel_len,
+            biallelic_only=biallelic_only,
+            insert_qual=30 if insert_qual is None else insert_qual,
+            max_seqs=max_seqs,
+            threads=threads,
+        )
+    except (ValueError, FileNotFoundError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
 
 
 @app.command()

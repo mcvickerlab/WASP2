@@ -232,6 +232,18 @@ def intersect_bam_bed_multi(
     """
     ...
 
+# Mapping-only SNV genotypes with phase sets
+def single_sample_snv_bed(
+    vcf_path: str,
+    bed_path: str,
+    sample: str,
+    phased: bool | None = None,
+    biallelic_only: bool = True,
+) -> tuple[int, int]: ...
+def multi_sample_snv_bed(
+    vcf_path: str, bed_path: str, samples: list[str], biallelic_only: bool
+) -> None: ...
+
 # VCF/BCF to BED conversion
 def vcf_to_bed(
     vcf_path: str,

@@ -40,7 +40,7 @@ from typing import Any
 import polars as pl
 import pysam
 
-from wasp2.cli import info, status, success
+from wasp2.cli import info, status, success, warning
 
 SCHEMA_COMBINATORICS_BUNDLE_V1 = "wasp2.combinatorics.bundle.v1"
 SCHEMA_COMBINATORICS_AUDIT_V1 = "wasp2.combinatorics.audit.v1"
@@ -466,6 +466,7 @@ def parse_vcf_for_combinatorics(
     max_indel_len: int,
     variants_mode: str,
     masked_snv_positions: set[tuple[str, int]] | None = None,
+    require_phased: bool = False,
 ) -> dict[str, Any]:
     """Parse donor VCF into focal indel targets, clusters (with neighbor SNPs/indels), and pure SNVs."""
     masked_set = masked_snv_positions or set()
@@ -544,6 +545,14 @@ def parse_vcf_for_combinatorics(
             continue
 
         is_masked = is_snv and ((chrom, pos0) in masked_set)
+        # A neighboring heterozygote can influence a focal indel even in indel-only mode.
+        if require_phased and g0 != g1 and not is_phased and not is_masked:
+            fasta.close()
+            vf.close()
+            raise ValueError(
+                f"--phased requires phased heterozygotes. Found {raw_gt} at "
+                f"{chrom}:{pos1} for sample {sample}. Omit --phased for automatic handling."
+            )
         is_biallelic_phased_snv = (
             g0 != g1 and is_snv and is_phased and len(alleles) == 2 and {g0, g1} == {0, 1}
         )
@@ -1128,6 +1137,7 @@ def run_combinatorics_make_reads(
     indel_capture_supplement: str = "none",
     bwa_bin: str | None = None,
     is_paired: bool | None = None,
+    is_phased: bool | None = None,
 ) -> dict[str, Any]:
     """Step 1 (`wasp2-map make-reads --variants {indel, joint}`): generate counterfactual FASTQ queries."""
     import wasp2_rust
@@ -1142,6 +1152,11 @@ def run_combinatorics_make_reads(
     from wasp2.samples import normalize_names
 
     v_mode = normalize_variant_mode(variants_mode)
+    if is_phased is False:
+        raise ValueError(
+            f"--unphased is unsupported with --variants {v_mode}. Omit the flag to use "
+            "donor genotypes as supplied. Joint SNV targets require phased heterozygotes."
+        )
     c_mode = normalize_constructor(indel_constructor)
     bg_mode = normalize_background_policy(indel_background_policy)
     supp_mode = normalize_capture_supplement(indel_capture_supplement)
@@ -1202,16 +1217,9 @@ def run_combinatorics_make_reads(
     if norm_samples is not None:
         if len(norm_samples) != 1:
             raise ValueError(
-                f"Combinatorics indel/joint mode requires a single phased donor sample (got {norm_samples})"
+                f"Indel/joint mode requires a single donor sample (got {norm_samples})"
             )
         selected_sample = norm_samples[0]
-
-    resolved_out_dir = Path(out_dir).resolve() if out_dir is not None else bam_path.parent.resolve()
-    resolved_out_dir.mkdir(parents=True, exist_ok=True)
-    state_dir = resolved_out_dir / "combinatorics_indels_state"
-    if state_dir.exists():
-        shutil.rmtree(state_dir)
-    state_dir.mkdir(parents=True, exist_ok=True)
 
     status(
         f"Parsing VCF ({v_mode} mode, max indel {eff_max_indel_len} bp, "
@@ -1225,7 +1233,17 @@ def run_combinatorics_make_reads(
         max_indel_len=eff_max_indel_len,
         variants_mode=v_mode,
         masked_snv_positions=masked_snvs,
+        require_phased=is_phased is True,
     )
+
+    # Validate the selected donor before replacing an earlier run's state.
+    resolved_out_dir = Path(out_dir).resolve() if out_dir is not None else bam_path.parent.resolve()
+    resolved_out_dir.mkdir(parents=True, exist_ok=True)
+    state_dir = resolved_out_dir / "combinatorics_indels_state"
+    if state_dir.exists():
+        shutil.rmtree(state_dir)
+    state_dir.mkdir(parents=True, exist_ok=True)
+
     donor_sample: str = parsed["sample"]
     clusters: list[dict[str, Any]] = parsed["clusters"]
     focal_indels: list[dict[str, Any]] = parsed["focal_indels"]
@@ -2109,6 +2127,7 @@ def run_combinatorics_make_reads(
 
     bundle = {
         "schema": SCHEMA_COMBINATORICS_BUNDLE_V1,
+        "phase_policy": "phased" if is_phased else "auto",
         "wasp_state_bin": str(state_bin_path),
         "wasp_state_bin_sha256": state_bin_sha256,
         "is_paired": bool(effective_is_paired),
@@ -2191,6 +2210,12 @@ def run_combinatorics_make_reads(
         "dispositions": dict(sorted(dispositions.items())),
     }
     audit_path.write_text(json.dumps(audit_payload, indent=2) + "\n", encoding="utf-8")
+    if not (indel_queries_written or snv_queries_written) and (
+        focal_indels or (v_mode == "joint" and phased_het_snvs)
+    ):
+        warning(
+            f"No swapped reads were written. Check variant overlap and exclusions in {audit_path}."
+        )
 
     info(
         f"Prepared {len(bound_indel_fragments)} indel fragments ({indel_queries_written} queries) "
