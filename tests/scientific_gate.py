@@ -18,6 +18,8 @@ import counting
 import mapping
 
 SELECTION = [
+    "tests/test_cli_pairwise.py",
+    "tests/test_public_compatibility.py",
     "tests/test_scientific_properties.py",
     "tests/mapping/test_multisample_phase.py",
     "tests/mapping/test_mapping_phase_cli.py",
