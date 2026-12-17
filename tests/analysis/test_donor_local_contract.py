@@ -4,9 +4,11 @@ import hashlib
 import importlib.util
 import json
 import re
+import sys
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import numpy as np
@@ -785,3 +787,62 @@ def test_overlapping_features_do_not_inflate_donor_eligibility(tmp_path, monkeyp
             min_donor_observations=5,
         )
     assert calls["fit"] == []
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "flag_state,expected",
+    [
+        ("missing_module", False),
+        ("absent", False),
+        (False, False),
+        (True, True),
+    ],
+)
+def test_provenance_records_research_linear_flag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    flag_state: str | bool,
+    expected: bool,
+) -> None:
+    counts = tmp_path / "counts.tsv"
+    _write_counts(counts)
+    _install_backend(monkeypatch)
+    if flag_state == "missing_module":
+        monkeypatch.setitem(sys.modules, "wasp2_rust", None)
+    else:
+        module = sys.modules.get("wasp2_rust")
+        if module is None:
+            module = SimpleNamespace()
+            monkeypatch.setitem(sys.modules, "wasp2_rust", module)
+        if flag_state == "absent":
+            monkeypatch.delattr(module, "RESEARCH_LINEAR", raising=False)
+        else:
+            monkeypatch.setattr(module, "RESEARCH_LINEAR", flag_state, raising=False)
+
+    paths = donor_analysis.run_per_donor_analysis(
+        counts,
+        tmp_path / "results.tsv",
+        unit="snv",
+        model="linear",
+        dispersion_scope="global",
+        min_count=0,
+        pseudocount=0,
+        min_donor_observations=1,
+    )
+    provenance = json.loads(paths["provenance"].read_text())
+    assert set(provenance) == {
+        "schema_version",
+        "created_at_utc",
+        "software",
+        "analysis",
+        "parameters",
+        "inputs",
+        "donors",
+        "outputs",
+    }
+    assert provenance["software"] == {
+        "package": "wasp2",
+        "version": donor_analysis._package_version(),
+        "research_linear": expected,
+    }

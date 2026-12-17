@@ -25,6 +25,11 @@ from scripts.compare_archive_analysis import (
     compare_frames,
     load_archive,
 )
+from scripts.research_linear_reference import (
+    align_symmetric_modes,
+    research_build,
+    select_linear_fit,
+)
 
 from analysis.run_analysis_per_donor import run_per_donor_analysis
 
@@ -96,6 +101,7 @@ def test_full_public_atac_matrix(tmp_path, unit, model, phased, pc, record_prope
     modules = load_archive(METADATA["archive_commit"])
     if model == "linear":
         adapt_linear_reference(modules)
+        select_linear_fit(modules)
     archive = modules["as_analysis"]
     fitted = []
     optimizer_name = "minimize_scalar" if model == "single" else "minimize"
@@ -136,6 +142,7 @@ def test_full_public_atac_matrix(tmp_path, unit, model, phased, pc, record_prope
         csv_modules = load_archive(METADATA["archive_commit"], widen_bulk_csv_counts=wide)
         if model == "linear":
             adapt_linear_reference(csv_modules)
+            select_linear_fit(csv_modules)
             if phased:
                 original_parse_csv = csv_modules["as_analysis"].parse_opt
                 csv_modules["as_analysis"].parse_opt = (
@@ -155,6 +162,17 @@ def test_full_public_atac_matrix(tmp_path, unit, model, phased, pc, record_prope
         str(path), method=model, phased=phased, region_col=region, pseudocount=pc
     )
     assert original_output["numeric_policy"] == "original-csv"
+    if research_build() and model == "linear" and not phased and unit == "peak":
+        # Preserve the original comparison before accounting for non-identifiable
+        # complementary modes. Only the effect estimate may change orientation.
+        strict = compare_frames(csv_results[False], pd.DataFrame(original_output["results"]))
+        record_property("strict_original_csv_comparison", json.dumps(strict))
+        eligible = frame.loc[frame.ref_count + frame.alt_count >= 10]
+        for table in (expected, csv_results[True]):
+            align_symmetric_modes(table, pd.DataFrame(output["results"]), eligible)
+        align_symmetric_modes(
+            csv_results[False], pd.DataFrame(original_output["results"]), eligible
+        )
     original_comparison = compare_frames(
         csv_results[False], pd.DataFrame(original_output["results"])
     )

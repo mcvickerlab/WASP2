@@ -10,6 +10,11 @@ import json
 import pandas as pd
 import pytest
 from scripts.compare_archive_analysis import bulk_counts, compare_frames, load_archive
+from scripts.research_linear_reference import (
+    align_symmetric_modes,
+    research_build,
+    select_linear_fit,
+)
 
 from analysis.run_analysis_per_donor import run_per_donor_analysis
 
@@ -163,23 +168,7 @@ def concentrated_feature_reference(frame, fit, phased, model):
     return result
 
 
-@pytest.mark.rust
-@pytest.mark.parametrize("dispersion_scope", ["global", "per-donor"])
-@pytest.mark.parametrize("phased", [False, True])
-@pytest.mark.parametrize("pc", [0, 1])
-@pytest.mark.parametrize("model", ["single", "linear"])
-@pytest.mark.historical_reference
-def test_overlapping_donor_features_match_python(tmp_path, dispersion_scope, phased, pc, model):
-    """Preserve Python observation weights with heterogeneous donors and overlaps."""
-    import contextlib
-    import io
-
-    import numpy as np
-    from scipy.optimize import OptimizeResult, minimize, minimize_scalar
-    from scipy.special import expit
-    from scipy.stats import betabinom
-    from scripts.compare_archive_analysis import adapt_linear_reference, load_archive
-
+def overlapping_donors():
     first = bulk_counts().drop(columns="gene")
     second = first.copy()
     second["ref_count"] = [11, 12, 21, 20, 17, 22, 8, 11, 19, 21, 9, 12]
@@ -192,6 +181,71 @@ def test_overlapping_donor_features_match_python(tmp_path, dispersion_scope, pha
         extra["region"] = "overlap"
         # Reverse order to exercise the original first-SNP anchor as well.
         donors[donor] = pd.concat([base, extra], ignore_index=True).iloc[::-1].copy()
+    return donors
+
+
+@pytest.mark.rust
+@pytest.mark.historical_reference
+@pytest.mark.parametrize("phased", [False, True])
+def test_fixed_concentrated_linear_likelihood(tmp_path, phased):
+    """Exercise the historical high-concentration case in both wheel builds.
+
+    The bounded fit cannot reach this regime. Supply the archived coefficients
+    directly so fitting bounds cannot hide a regression in likelihood arithmetic.
+    """
+    from scripts.compare_archive_analysis import adapt_linear_reference
+
+    import wasp2_rust
+
+    modules = load_archive()
+    adapt_linear_reference(modules)
+    archive = modules["as_analysis"]
+    base = overlapping_donors()["donorB"]
+    frame = csv_fit_counts(base)
+    ref = frame["ref_count"].to_numpy()
+    depth = ref + frame["alt_count"].to_numpy()
+    fit = archive.minimize(archive.opt_linear, x0=(0, 0), method="Nelder-Mead", args=(ref, depth))
+    assert fit.success
+    expected = concentrated_feature_reference(base, fit.x, phased, "linear")
+    run = wasp2_rust.analyze_imbalance_run(
+        csv_reference_input(tmp_path, base),
+        method="linear",
+        region_col="region",
+        pseudocount=0,
+        phased=phased,
+        linear_d1=fit.x[0],
+        linear_d2=fit.x[1],
+        linear_depth_center=0.0,
+        linear_depth_scale=1.0,
+    )
+    assert run["nuisance_source"] == "fixed"
+    assert (run["linear_d1"], run["linear_d2"]) == tuple(fit.x)
+    assert run["requested_phased"] == run["effective_phased"] == phased
+    assert run["n_observations"] == len(base) == 14
+    actual = pd.DataFrame(run["results"])
+    assert len(actual) == actual.region.nunique() == 7
+    checked = compare_frames(expected, actual)
+    assert checked["status"] == "PASS", checked
+
+
+@pytest.mark.rust
+@pytest.mark.parametrize("dispersion_scope", ["global", "per-donor"])
+@pytest.mark.parametrize("phased", [False, True])
+@pytest.mark.parametrize("pc", [0, 1])
+@pytest.mark.parametrize("model", ["single", "linear"])
+@pytest.mark.historical_reference
+def test_overlapping_donor_features_match_python(tmp_path, dispersion_scope, phased, pc, model):
+    """Preserve Python observation weights with heterogeneous donors and overlaps."""
+    import contextlib
+    import io
+
+    import numpy as np
+    from scipy.optimize import OptimizeResult, minimize_scalar
+    from scipy.special import expit
+    from scipy.stats import betabinom
+    from scripts.compare_archive_analysis import adapt_linear_reference, load_archive
+
+    donors = overlapping_donors()
     retained = pd.concat([base.assign(donor_id=donor) for donor, base in donors.items()])
     counts = pd.concat([retained, retained.iloc[:1]], ignore_index=True)
     count_file = tmp_path / "counts.tsv"
@@ -213,6 +267,7 @@ def test_overlapping_donor_features_match_python(tmp_path, dispersion_scope, pha
     modules = load_archive()
     if model == "linear":
         adapt_linear_reference(modules)
+        select_linear_fit(modules)
     archive = modules["as_analysis"]
     if model == "linear" and phased:
         original_parse = archive.parse_opt
@@ -220,13 +275,14 @@ def test_overlapping_donor_features_match_python(tmp_path, dispersion_scope, pha
             df, disp=disp, phased=True
         )
     original_optimizer = archive.minimize_scalar
+    nuisance_fit = archive.minimize if model == "linear" else None
 
     def independent_fit(frame):
         frame = csv_fit_counts(frame)
         ref = frame["ref_count"].to_numpy() + pc
         depth = frame["ref_count"].to_numpy() + frame["alt_count"].to_numpy() + 2 * pc
         if model == "linear":
-            return minimize(
+            return nuisance_fit(
                 archive.opt_linear, x0=(0, 0), method="Nelder-Mead", args=(ref, depth)
             ).x
 
@@ -270,7 +326,12 @@ def test_overlapping_donor_features_match_python(tmp_path, dispersion_scope, pha
                 "rust_fit": fits.loc[donor].to_dict(),
             }
         )
-        if pc == 0 and dispersion_scope == "per-donor" and donor == "donorB":
+        if (
+            pc == 0
+            and dispersion_scope == "per-donor"
+            and donor == "donorB"
+            and not (model == "linear" and research_build())
+        ):
             # Keep the archived fit and counts. Check the concentrated likelihood
             # against an independent exact product, including the phase mixture.
             exact = concentrated_feature_reference(base, expected_fit, phased, model)
@@ -339,6 +400,9 @@ def test_overlapping_donor_features_match_python(tmp_path, dispersion_scope, pha
                 fit.linear_d1
                 + ((depth - fit.linear_depth_center) / fit.linear_depth_scale) * fit.linear_d2
             )
+            if research_build():
+                logits = fit.linear_d1 + (depth + 2 * pc) * fit.linear_d2
+                assert np.max(np.abs(logits)) <= 10 + 1e-9
             expected_rho = expit(expected_fit[0] + (depth + 2 * pc) * expected_fit[1])
             np.testing.assert_allclose(actual_rho, expected_rho, rtol=5e-5, atol=5e-5)
     if dispersion_scope == "global":
@@ -557,6 +621,7 @@ def test_linear_donor_matches_archive_fitting(tmp_path, depth_case, scope, pc, p
     counts.to_csv(file, sep="\t", index=False)
     archive_modules = load_archive()
     adapt_linear_reference(archive_modules)
+    select_linear_fit(archive_modules)
     archive = archive_modules["as_analysis"]
     original_minimize = archive.minimize
     if phased:
@@ -630,7 +695,11 @@ def test_linear_donor_matches_archive_fitting(tmp_path, depth_case, scope, pc, p
         np.testing.assert_allclose(actual_rho, expected_rho, rtol=5e-5, atol=5e-5)
         if depth_case == "constant":
             assert fit["linear_depth_scale"] == 1
+            if research_build():
+                assert fit["linear_d2"] == 0
     for donor, observed in actual.groupby("donor_id"):
+        if research_build() and not phased:
+            align_symmetric_modes(expected_frames[donor], observed, donors[donor])
         comparison = compare_frames(expected_frames[donor], observed)
         assert comparison["status"] == "PASS", comparison
 
@@ -701,3 +770,22 @@ def test_excluded_donor_does_not_control_phasing(tmp_path, scope):
         )
         results.append(pd.read_csv(paths["results"], sep="\t"))
     pd.testing.assert_frame_equal(*results)
+
+
+@pytest.mark.rust
+def test_provenance_software_records_compiled_research_linear(tmp_path):
+    counts = bulk_counts().drop(columns="gene").assign(donor_id="donorA")
+    count_file = tmp_path / "counts.tsv"
+    counts.to_csv(count_file, sep="\t", index=False)
+    paths = run_per_donor_analysis(
+        count_file,
+        tmp_path / "results.tsv",
+        unit="feature",
+        model="linear",
+        region_col="region",
+        min_donor_observations=4,
+    )
+    provenance = json.loads(paths["provenance"].read_text())
+    assert provenance["software"]["package"] == "wasp2"
+    assert isinstance(provenance["software"]["version"], str)
+    assert provenance["software"]["research_linear"] is bool(research_build())

@@ -144,6 +144,14 @@ def _package_version() -> str:
         return "unknown"
 
 
+def _research_linear_enabled() -> bool:
+    try:
+        import wasp2_rust
+    except ImportError:
+        return False
+    return bool(getattr(wasp2_rust, "RESEARCH_LINEAR", False))
+
+
 def _normalize_unit(unit: AnalysisUnitInput) -> AnalysisUnit:
     normalized = "feature" if unit == "peak" else unit
     if normalized not in {"snv", "feature"}:
@@ -1235,7 +1243,11 @@ def run_per_donor_analysis(
         provenance = {
             "schema_version": SCHEMA_VERSION,
             "created_at_utc": datetime.now(UTC).isoformat(),
-            "software": {"package": "wasp2", "version": _package_version()},
+            "software": {
+                "package": "wasp2",
+                "version": _package_version(),
+                "research_linear": _research_linear_enabled(),
+            },
             "analysis": {
                 "scope": "per-donor",
                 "unit": normalized_unit,
