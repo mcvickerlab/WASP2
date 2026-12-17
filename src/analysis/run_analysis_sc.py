@@ -143,9 +143,8 @@ def process_adata_inputs(
             if "feature" in adata.uns_keys():
                 adata.uns["feature"] = (
                     adata.uns["feature"]
-                    .merge(adata.var[["index"]].reset_index(names="filt_index"), on="index")[
-                        ["region", "filt_index"]
-                    ]
+                    .merge(adata.var[["index"]].reset_index(names="filt_index"), on="index")
+                    .drop(columns="index")
                     .rename(columns={"filt_index": "index"})
                 )
 

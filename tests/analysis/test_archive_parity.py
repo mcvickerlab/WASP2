@@ -73,7 +73,25 @@ def test_live_single_cell_archive_matrix(scenario, mode, phased, pc, min_count):
         "pseudocount": pc,
         "min_count": min_count,
     }
-    expected = reference(historical.copy(), **options)
+    if scenario == "overlap" and mode == "shared":
+        # The archived join on index alone multiplies votes across overlapping
+        # features. Keep every site for dispersion, run each feature through
+        # the untouched archive separately, then correct the full family.
+        from scipy.stats import false_discovery_control
+
+        frames = {}
+        for _, links in historical.uns["feature"].groupby("region", sort=False):
+            one = historical.copy()
+            one.uns["feature"] = links.copy()
+            for key, frame in reference(one, **options).items():
+                frames.setdefault(key, []).append(frame)
+        expected = {}
+        for key, parts in frames.items():
+            joined = pd.concat(parts, ignore_index=True)
+            joined["fdr_pval"] = false_discovery_control(joined["pval"], method="bh")
+            expected[key] = joined
+    else:
+        expected = reference(historical.copy(), **options)
     actual = current(historical.T.copy(), **options)
     assert expected.keys() == actual.keys()
     for key in expected:

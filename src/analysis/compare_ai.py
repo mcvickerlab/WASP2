@@ -23,7 +23,7 @@ from .as_analysis import (
     opt_unphased_dp,
     prepare_inference_counts,
 )
-from .as_analysis_sc import _assert_obs_cells_var_snps
+from .as_analysis_sc import _assert_obs_cells_var_snps, _feature_counts
 
 logger = logging.getLogger(__name__)
 
@@ -156,6 +156,7 @@ def get_compared_imbalance(
         )
     )
 
+    adata = _feature_counts(adata)
     if phased:
         gt_array: NDArray[np.uint8] | None = (
             adata.var[sample].str.split("|", n=1).str[0].to_numpy(dtype=np.uint8)
@@ -209,7 +210,10 @@ def get_compared_imbalance(
 
         # Get shared snps -> get regions that meet cutoff
         shared_df = region_snp_df1[["region", "index", "N"]].merge(
-            region_snp_df2[["index", "N"]], on="index", suffixes=("1", "2")
+            region_snp_df2[["region", "index", "N"]],
+            on=["region", "index"],
+            suffixes=("1", "2"),
+            validate="one_to_one",
         )
 
         # Take into account pseudocounts added to total N
@@ -558,6 +562,7 @@ def get_compared_imbalance_diff_snps(
         )
     )
 
+    adata = _feature_counts(adata)
     # process counts on a per group basis to avoid recalculating
     group_dict: dict[str, Any] = {}
     group_data = namedtuple(

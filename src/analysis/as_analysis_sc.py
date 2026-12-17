@@ -59,6 +59,33 @@ def _assert_obs_cells_var_snps(adata: AnnData) -> None:
         )
 
 
+def _feature_counts(adata: AnnData) -> AnnData:
+    """Project regional fragment counts after fitting dispersion on unique sites."""
+    links = adata.uns.get("feature")
+    keys = ("feature_ref", "feature_alt")
+    if links is None or "fragment_column" not in links:
+        if any(key in adata.obsm for key in keys):
+            raise ValueError("Missing feature links for fragment counts")
+        return adata
+    if not all(key in adata.obsm for key in keys):
+        raise ValueError("Missing REF or ALT fragment counts for features")
+
+    columns = links["fragment_column"].to_numpy()
+    if (
+        not links["fragment_column"].is_unique
+        or (columns < 0).any()
+        or any((columns >= adata.obsm[key].shape[1]).any() for key in keys)
+    ):
+        raise ValueError("Invalid feature fragment column")
+    layers = {a: adata.obsm[f"feature_{a}"][:, columns] for a in ("ref", "alt")}
+    var = adata.var.iloc[links["index"].to_numpy()].copy()
+    var.index = pd.RangeIndex(len(var)).astype(str)
+    var["index"] = range(len(var))
+    feature = links[["region"]].reset_index(drop=True)
+    feature["index"] = range(len(feature))
+    return AnnData(obs=adata.obs.copy(), var=var, layers=layers, uns={"feature": feature})
+
+
 def adata_count_qc(
     adata: AnnData, z_cutoff: float | None = None, gt_error: Any | None = None
 ) -> AnnData:
@@ -89,9 +116,8 @@ def adata_count_qc(
         # Update valid regions and snps
         adata.uns["feature"] = (
             adata.uns["feature"]
-            .merge(adata.var[["index"]].reset_index(names="filt_index"), on="index")[
-                ["region", "filt_index"]
-            ]
+            .merge(adata.var[["index"]].reset_index(names="filt_index"), on="index")
+            .drop(columns="index")
             .rename(columns={"filt_index": "index"})
         )
 
@@ -153,6 +179,7 @@ def get_imbalance_sc(
     )
     disp: float = float(clamp_rho(disp_result["x"]))
 
+    adata = _feature_counts(adata)
     df_dict: dict[str, pd.DataFrame] = {}
 
     # Loop through groups
