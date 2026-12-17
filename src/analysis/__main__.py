@@ -383,30 +383,36 @@ def find_imbalance(
             raise typer.BadParameter(str(exc)) from exc
         return
 
-    run_ai_analysis(
-        count_file=counts,
-        **(
-            {"numeric_policy": numeric_policy.value}
-            if numeric_policy == NumericPolicyChoice.centered
-            else {}
-        ),
-        min_count=min,
-        model=model.value if model is not None else None,
-        pseudocount=pseudocount,
-        phased=phased,
-        out_file=out_file,
-        region_col=region_col,
-        groupby=groupby,
-        per_variant=per_variant,
-        scope=scope.value if scope is not None else None,
-        unit=unit.value if unit is not None else None,
-        dispersion_scope=dispersion_scope.value,
-        min_donor_observations=min_donor_observations,
-        expected_manifest_sha256=expected_manifest_sha256,
-        capture_offset_mode=capture_offset_mode.value,
-        capture_offset_file=capture_offset_file,
-        capture_offset_value=capture_offset_value,
-    )
+    try:
+        run_ai_analysis(
+            count_file=counts,
+            **(
+                {"numeric_policy": numeric_policy.value}
+                if numeric_policy == NumericPolicyChoice.centered
+                else {}
+            ),
+            min_count=min,
+            model=model.value if model is not None else None,
+            pseudocount=pseudocount,
+            phased=phased,
+            out_file=out_file,
+            region_col=region_col,
+            groupby=groupby,
+            per_variant=per_variant,
+            scope=scope.value if scope is not None else None,
+            unit=unit.value if unit is not None else None,
+            dispersion_scope=dispersion_scope.value,
+            min_donor_observations=min_donor_observations,
+            expected_manifest_sha256=expected_manifest_sha256,
+            capture_offset_mode=capture_offset_mode.value,
+            capture_offset_file=capture_offset_file,
+            capture_offset_value=capture_offset_value,
+        )
+    except (ValueError, RuntimeError) as exc:
+        # Rust reports genotype validation failures as RuntimeError.
+        if phased and "--phased requires" in str(exc):
+            raise typer.BadParameter(str(exc), param_hint="--phased") from exc
+        raise
 
 
 _SC_PHASE_HELP = (

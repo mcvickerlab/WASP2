@@ -1,4 +1,4 @@
-"""Execute archived Python on mixed GT and interior dispersion boundaries."""
+"""Check genotype eligibility and numeric parity for informative observations."""
 
 import contextlib
 import io
@@ -13,15 +13,15 @@ from analysis.run_analysis_per_donor import run_per_donor_analysis
 
 
 @pytest.mark.rust
-@pytest.mark.parametrize("gt", ["0|0", "1|1"])
+@pytest.mark.parametrize("gt", ["0|1", "1|0"])
 @pytest.mark.parametrize("pc", [0, 1])
 @pytest.mark.parametrize("scope", [None, "per-donor", "global"])
 @pytest.mark.historical_reference
-def test_mixed_numeric_genotypes_match_python(tmp_path, gt, pc, scope):
+def test_both_heterozygote_orientations_match_python(tmp_path, gt, pc, scope):
     import wasp2_rust
 
     frame = bulk_counts().drop(columns="gene")
-    frame["GT"] = "0|1" if gt == "0|0" else "1|0"
+    frame["GT"] = "0|1" if gt == "1|0" else "1|0"
     frame.loc[frame.index[1::2], "GT"] = gt
     with contextlib.redirect_stdout(io.StringIO()):
         expected = load_archive()["as_analysis"].get_imbalance(
@@ -53,15 +53,31 @@ def test_mixed_numeric_genotypes_match_python(tmp_path, gt, pc, scope):
 
 
 @pytest.mark.rust
-@pytest.mark.parametrize("gt", ["0/1", "A|G", ".|."])
+@pytest.mark.parametrize(
+    "gt",
+    [
+        "0/1",
+        "1/0",
+        "A|G",
+        ".|.",
+        "./.",
+        "0|.",
+        "0|2",
+        "0",
+        "0|garbage",
+        "0|1|0",
+        "0|0",
+        "1|1",
+        "0/0",
+        "1/1",
+    ],
+)
 @pytest.mark.parametrize("scope", [None, "per-donor", "global"])
-def test_malformed_mixed_genotypes_fail_like_python(tmp_path, gt, scope):
+def test_explicit_phasing_rejects_invalid_retained_genotypes(tmp_path, gt, scope):
     import wasp2_rust
 
     frame = bulk_counts().drop(columns="gene")
     frame.loc[0, "GT"] = gt
-    with contextlib.redirect_stdout(io.StringIO()), pytest.raises((ValueError, TypeError)):
-        load_archive()["as_analysis"].get_imbalance(frame.copy(), phased=True, region_col="region")
     path = tmp_path / "counts.tsv"
     if scope is None:
         frame.to_csv(path, sep="\t", index=False)
@@ -69,7 +85,7 @@ def test_malformed_mixed_genotypes_fail_like_python(tmp_path, gt, scope):
             wasp2_rust.analyze_imbalance_run(str(path), phased=True, region_col="region")
     else:
         frame.assign(donor_id="A").to_csv(path, sep="\t", index=False)
-        with pytest.raises((ValueError, TypeError)):
+        with pytest.raises(ValueError, match="Invalid GT"):
             run_per_donor_analysis(
                 path,
                 tmp_path / "result.tsv",
@@ -92,8 +108,8 @@ def test_numeric_gt_duplicates_preserve_pre_dedup_phase_decision(
 ):
     frame = bulk_counts().drop(columns="gene")
     frame["GT"] = orientation
+    frame.loc[1, "GT"] = "1|0" if orientation == "0|1" else "0|1"
     duplicate = frame.iloc[:1].copy()
-    duplicate["GT"] = "0|0" if orientation == "0|1" else "1|1"
     frame = pd.concat([frame, duplicate], ignore_index=True)
     from scripts.compare_archive_analysis import adapt_linear_reference
 
@@ -131,7 +147,7 @@ def test_numeric_gt_duplicates_preserve_pre_dedup_phase_decision(
     fit = pd.read_csv(paths["dispersion"], sep="\t").iloc[0]
     assert fit["fit_observations"] == len(frame) - 1
     qc = pd.read_csv(paths["qc"], sep="\t").iloc[0]
-    assert qc["input_rows"] == len(frame)
+    assert qc["input_rows"] == len(frame) - 1
     assert qc["eligible_test_rows"] == len(frame) - 1
     provenance = json.loads(paths["provenance"].read_text())
     assert provenance["donors"]["phasing"][0]["effective_phased"] is True

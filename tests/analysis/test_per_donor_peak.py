@@ -114,8 +114,8 @@ def test_per_donor_peak_analysis_rejects_nonphased_gt(tmp_path, monkeypatch):
     counts = tmp_path / "counts.tsv"
     _write_peak_counts(counts, bad_gt=True)
     frame = pd.read_csv(counts, sep="\t")
-    with pytest.raises(ValueError, match="invalid literal"):
-        peak_analysis._phase_fallback_reason(frame.loc[frame["sample"] == "donor_a"], True)
+    with pytest.raises(ValueError, match="Invalid GT .*donor_a.*chr1:1"):
+        peak_analysis._validate_phased_genotypes(frame.rename(columns={"sample": "donor_id"}))
 
 
 @pytest.mark.unit

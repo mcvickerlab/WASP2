@@ -281,21 +281,17 @@ def _genotype_qc(frame: pd.DataFrame) -> dict[str, int]:
     }
 
 
-def _phase_fallback_reason(frame: pd.DataFrame, requested: bool) -> str | None:
-    """Apply archived Python's checks after donor-local depth filtering."""
-    if not requested:
-        return "not_requested"
+def _validate_phased_genotypes(frame: pd.DataFrame) -> None:
+    """Require complete, phased heterozygotes after depth filtering."""
     if "GT" not in frame.columns:
-        return "missing_gt"
-    gt = frame["GT"]
-    if gt.nunique(dropna=False) <= 1:
-        return "identical_gt"
-    if not gt.isin(["0|1", "1|0"]).any():
-        return "no_numeric_phased_gt"
-    # The archive parses the first numeric allele only after these checks.
-    # Malformed mixed genotypes must not be silently treated as informative.
-    gt.str.split("|", n=1).str[0].astype("uint8")
-    return None
+        raise ValueError("--phased requires a GT column containing 0|1 or 1|0")
+    invalid = ~frame["GT"].isin(["0|1", "1|0"])
+    if invalid.any():
+        row = frame.loc[invalid].iloc[0]
+        raise ValueError(
+            f"Invalid GT {row['GT']!r} for donor {row['donor_id']} at {row['chrom']}:{row['pos']}. "
+            "--phased requires 0|1 or 1|0 at every retained observation"
+        )
 
 
 def _first_conflicting_group(
@@ -648,11 +644,7 @@ def _fit_dispersion(
     # Rust deduplicates within its region key. Preserve Python's SNP-feature
     # observations and keep identical sites in separate donors distinct.
     memberships = frame[region_col] if region_col is not None else [None] * len(frame)
-    phases = pd.Series(None, index=frame.index, dtype=object)
-    if phased:
-        for _, donor_frame in frame.groupby("donor_id", sort=False):
-            if _phase_fallback_reason(donor_frame, True) is None:
-                phases.loc[donor_frame.index] = donor_frame["GT"]
+    phases = frame["GT"] if phased else [None] * len(frame)
     fit_frame["_fit_identity"] = [
         json.dumps([donor, region, gt], ensure_ascii=True, separators=(",", ":"))
         for donor, region, gt in zip(frame["donor_id"], memberships, phases, strict=True)
@@ -1044,33 +1036,7 @@ def run_per_donor_analysis(
         )
 
     eligible_rows = frame.loc[frame["_total_count"] >= min_count].copy()
-    retained_groups = []
-    phase_decisions: dict[str, str | None] = {}
-    phase_source_frames: dict[str, pd.DataFrame] = {}
-    for donor_id, donor_rows in eligible_rows.groupby("donor_id", sort=False):
-        fallback_reason = _phase_fallback_reason(donor_rows, phased)
-        phase_decisions[str(donor_id)] = fallback_reason
-        identity = [*SNV_COLUMNS, "ref_count", "alt_count"]
-        if normalized_region_col is not None:
-            identity.append(normalized_region_col)
-        if phased and fallback_reason is None:
-            # Python parses the first allele before phase-aware deduplication.
-            # Distinct raw tokens such as 0|0/0|1 can become the same key.
-            normalized = donor_rows.loc[:, identity].copy()
-            # A private object label cannot overwrite a user-supplied column.
-            normalized[object()] = donor_rows["GT"].str.split("|", n=1).str[0].astype("uint8")
-            retained = donor_rows.loc[~normalized.duplicated(keep="first")]
-            if len(retained) != len(donor_rows.drop_duplicates([*identity, "GT"])):
-                # Preserve the original tokens for Rust's pre-dedup phase check.
-                # Rust then removes the same normalized duplicates; formatting
-                # and nuisance fitting use the retained observations below.
-                phase_source_frames[str(donor_id)] = donor_rows.copy()
-        else:
-            retained = donor_rows.drop_duplicates(identity, keep="first")
-        retained_groups.append(retained)
-    if retained_groups:
-        eligible_rows = pd.concat(retained_groups).sort_index(kind="stable")
-    fit_rows = eligible_rows.copy()
+    # Exact duplicate rows were removed on input, including GT in the key when phased.
     donor_qc = (
         frame.groupby("donor_id", sort=True)
         .agg(
@@ -1108,7 +1074,9 @@ def run_per_donor_analysis(
         raise RuntimeError("No donors met the minimum eligible-SNV observation requirement")
 
     eligible_rows = eligible_rows.loc[eligible_rows["donor_id"].isin(included_donors)].copy()
-    fit_rows = fit_rows.loc[fit_rows["donor_id"].isin(included_donors)].copy()
+    if phased:
+        _validate_phased_genotypes(eligible_rows)
+    fit_rows = eligible_rows.copy()
     staging = Path(tempfile.mkdtemp(prefix=f".{result_path.stem}.staging-", dir=result_path.parent))
     work = staging / "_work"
     work.mkdir()
@@ -1144,9 +1112,8 @@ def run_per_donor_analysis(
                 phased=phased,
                 numeric_policy=numeric_policy,
             )
-            fallback_reason = phase_decisions[donor_id]
             rust_region_col, _ = _prepare_analysis_table(
-                phase_source_frames.get(donor_id, donor_rows),
+                donor_rows,
                 work / "donor_counts.tsv",
                 unit=normalized_unit,
                 region_col=normalized_region_col,
@@ -1165,14 +1132,14 @@ def run_per_donor_analysis(
             if bool(run.get("requested_phased")) != phased:
                 raise RuntimeError(f"Rust donor run for {donor_id} changed requested_phased")
             effective_phased = bool(run.get("effective_phased"))
-            if effective_phased != (phased and fallback_reason is None):
+            if effective_phased != phased:
                 raise RuntimeError(f"Rust phasing decision disagrees with Python for {donor_id}")
             donor_phasing.append(
                 {
                     "donor_id": donor_id,
                     "requested_phased": phased,
                     "effective_phased": effective_phased,
-                    "fallback_reason": fallback_reason,
+                    "fallback_reason": None if phased else "not_requested",
                 }
             )
             donor_results = _format_donor_results(

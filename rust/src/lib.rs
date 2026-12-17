@@ -46,10 +46,11 @@ use mapping_filter::filter_bam_wasp;
 use pyo3::types::PyDict;
 
 fn parse_numeric_phased_gt(gt: &str) -> Option<u8> {
-    // Python parses the first allele after its table-wide phasing checks.
-    // Retain homozygous numeric GT too; the original string determines whether
-    // the table is informative, not the number of distinct first alleles.
-    gt.split('|').next()?.parse::<u8>().ok()
+    match gt {
+        "0|1" => Some(0),
+        "1|0" => Some(1),
+        _ => None,
+    }
 }
 
 // ============================================================================
@@ -1730,13 +1731,30 @@ mod tests {
     use super::parse_numeric_phased_gt;
 
     #[test]
-    fn test_parse_numeric_phased_gt_follows_python_first_allele() {
+    fn test_parse_numeric_phased_gt_requires_complete_heterozygote() {
         assert_eq!(parse_numeric_phased_gt("0|1"), Some(0));
         assert_eq!(parse_numeric_phased_gt("1|0"), Some(1));
 
-        assert_eq!(parse_numeric_phased_gt("0|0"), Some(0));
-        assert_eq!(parse_numeric_phased_gt("1|1"), Some(1));
-        for gt in ["A|G", "G|A", "0/1", "./.", ".|."] {
+        for gt in [
+            "",
+            "0",
+            "1",
+            "0|0",
+            "1|1",
+            "0/0",
+            "1/1",
+            "A|G",
+            "G|A",
+            "0/1",
+            "1/0",
+            "./.",
+            ".|.",
+            "0|.",
+            ".|1",
+            "0|2",
+            "0|garbage",
+            "0|1|0",
+        ] {
             assert_eq!(
                 parse_numeric_phased_gt(gt),
                 None,
