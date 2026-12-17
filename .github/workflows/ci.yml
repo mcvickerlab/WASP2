@@ -149,10 +149,11 @@ jobs:
             --ignore=tests/benchmarks \
             --ignore=tests/sanity
 
-      - name: Check sanity comparison completeness without historical data
+      - name: Check SNV mode and fixture handling without private data
         run: |
           source .venv/bin/activate
-          pytest tests/sanity/test_real_data_sanity.py::test_sanity_comparisons_require_complete_outputs -q
+          python -m pytest -q tests/sanity/test_fixture_contract.py \
+            tests/sanity/test_real_data_sanity.py::test_sanity_comparisons_require_complete_outputs
 
       - name: Measure native versus archived bulk inference (advisory timings)
         if: matrix.python-version == '3.11' && matrix.runner == 'ubuntu-24.04'
