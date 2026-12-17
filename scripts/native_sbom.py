@@ -47,7 +47,7 @@ def _source_components(manifest: Path) -> list[dict]:
         name = record.get("name")
         if (
             not isinstance(name, str)
-            or name not in {"htslib", "samtools", "bcftools", "bowtie2"}
+            or name not in {"htslib", "samtools", "bcftools", "bowtie2", "bedtools", "bwa"}
             or name in names
         ):
             raise ValueError("native manifest has an unexpected or duplicate component")
