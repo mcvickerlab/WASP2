@@ -3,7 +3,7 @@ from typing import Annotated
 
 import typer
 
-from wasp2.cli import create_version_callback, verbosity_callback
+from wasp2.cli import GroupedHelpCommand, create_version_callback, verbosity_callback
 from wasp2.combinatorics_indels import DEFAULT_MAX_INDEL_LEN, run_combinatorics_count_variants
 from wasp2.samples import normalize_names
 
@@ -84,7 +84,7 @@ def main(
     verbosity_callback(verbose, quiet)
 
 
-@app.command()
+@app.command(cls=GroupedHelpCommand)
 def count_variants(
     bam: Annotated[str, typer.Argument(help="BAM file")],
     variants: Annotated[str, typer.Argument(help="Variant file (VCF, VCF.GZ, BCF, or PGEN)")],
@@ -132,21 +132,14 @@ def count_variants(
             "--temp_loc",
             "--temp",
             "-t",
-            help=(
-                "Directory for keeping intermediary files. "
-                "Defaults to removing intermediary files using temp directory"
-            ),
+            help=("Keep intermediate files in this directory. By default they are removed."),
         ),
     ] = None,
     variant_mode: Annotated[
         VariantModeChoice,
         typer.Option(
             "--variants",
-            help=(
-                "Variant class mode: 'snv' (default, fast SNV-only counter), "
-                "'indel' (1-20 bp indels), or "
-                "'joint' (unified SNV + 1-20 bp indel counts)."
-            ),
+            help=("Analyze SNVs, indels up to 20 bp, or both (joint)."),
         ),
     ] = VariantModeChoice.snv,
     reference: Annotated[
@@ -167,6 +160,7 @@ def count_variants(
         typer.Option(
             "--admission-mode",
             rich_help_panel="Advanced counting options",
+            hidden=True,
             help=(
                 "Certified BAMs only. Select retained direct evidence. "
                 "'expanded-1b' (default) includes all admitted observations. "
@@ -180,9 +174,7 @@ def count_variants(
             "--emit-capture-offset",
             rich_help_panel="Experimental options",
             help=(
-                "Optional path to a calibrated capture-offset JSON (or numeric eta > 0, or 'none') "
-                "to append eta_capture_offset, theta_adjusted_1b, and +-10% sensitivity intervals in the "
-                "companion `.indel_combinatorics_counts.tsv` sidecar (raw integer counts in `counts.tsv` stay untouched)."
+                "Write adjusted estimates to the companion table using a calibration JSON file or a positive capture ratio. Raw counts stay unchanged."
             ),
         ),
     ] = None,
@@ -192,9 +184,7 @@ def count_variants(
             "--emit-haplotype-inferred/--no-emit-haplotype-inferred",
             rich_help_panel="Experimental options",
             help=(
-                "Append optional `haplotype_inferred_only_{ref,alt}_count` and "
-                "`combined_direct_plus_inferred_{ref,alt}_count` columns (requires BAM from "
-                "`wasp2-map filter-remapped --emit-haplotype-inferred`; default direct counts untouched)."
+                "Record evidence inferred from neighboring phased variants separately from direct allele counts."
             ),
         ),
     ] = False,
@@ -202,7 +192,7 @@ def count_variants(
         int | None,
         typer.Option(
             "--max-indel-len",
-            help="Maximum canonical indel length (1..=20 bp, default 20) in --variants {indel, joint}.",
+            help="Maximum indel length in bases, from 1 to 20 for indel and joint modes (default 20).",
             min=1,
         ),
     ] = None,
@@ -280,7 +270,8 @@ def count_variants(
         bool,
         typer.Option(
             "--use-rust/--no-rust",
-            help=("Use the required wasp2_rust BAM counter. Disabling Rust is unsupported."),
+            hidden=True,
+            help=("Retained for compatibility. The native counter is required."),
         ),
     ] = True,
     vcf_bed: Annotated[
@@ -298,6 +289,7 @@ def count_variants(
         bool,
         typer.Option(
             "--include-indels/--no-indels",
+            hidden=True,
             help=(
                 "Legacy flag: prefer `--variants {snv, indel, joint}`. "
                 "When passed with `--reference`, routes to `--variants joint`."
@@ -315,14 +307,14 @@ def count_variants(
         ),
     ] = True,
 ) -> None:
+    """Count REF and ALT evidence in a bulk alignment."""
     effective_mode = variant_mode.value
     if include_indels and effective_mode == "snv":
         if reference is not None:
             effective_mode = "joint"
         else:
             raise typer.BadParameter(
-                "Use `--variants joint --reference <ref.fa>` on a `wasp2-map filter-remapped` BAM "
-                "for unbiased combinatorics indel counting.",
+                "Use `--variants joint --reference <ref.fa>` to count SNVs and indels.",
                 param_hint="--include-indels",
             )
 
@@ -407,7 +399,7 @@ def count_variants(
     )
 
 
-@app.command()
+@app.command(cls=GroupedHelpCommand)
 def count_cohort(
     donor_manifest: Annotated[
         str,
@@ -436,6 +428,7 @@ def count_cohort(
         ),
     ] = True,
 ) -> None:
+    """Count SNV evidence across donors using a sample manifest."""
     result = run_count_cohort(
         donor_manifest=donor_manifest,
         variant_file=variants,
@@ -450,7 +443,7 @@ def count_cohort(
     )
 
 
-@app.command()
+@app.command(cls=GroupedHelpCommand)
 def count_variants_sc(
     bam: Annotated[str, typer.Argument(help="BAM file")],
     variants: Annotated[str, typer.Argument(help="Variant file (VCF, VCF.GZ, BCF, or PGEN)")],
@@ -507,10 +500,7 @@ def count_variants_sc(
             "--temp_loc",
             "--temp",
             "-t",
-            help=(
-                "Directory for keeping intermediary files. "
-                "Defaults to removing intermediary files using temp directory"
-            ),
+            help=("Keep intermediate files in this directory. By default they are removed."),
         ),
     ] = None,
     biallelic_only: Annotated[
@@ -527,10 +517,7 @@ def count_variants_sc(
         VariantModeChoice,
         typer.Option(
             "--variants",
-            help=(
-                "Variant class mode: 'snv' (default), 'indel' (1-20 bp indels), "
-                "or 'joint' (unified SNV + 1-20 bp indel per-cell counting)."
-            ),
+            help=("Analyze SNVs, indels up to 20 bp, or both (joint)."),
         ),
     ] = VariantModeChoice.snv,
     reference: Annotated[
@@ -547,6 +534,7 @@ def count_variants_sc(
         bool,
         typer.Option(
             "--indels/--snps-only",
+            hidden=True,
             help="Include biallelic indels (equivalent to --variants joint when --variants is 'snv').",
         ),
     ] = False,
@@ -554,11 +542,12 @@ def count_variants_sc(
         int,
         typer.Option(
             "--max-indel-len",
-            help="Maximum indel length (bp) when counting single-cell indels (default 20).",
+            help="Maximum indel length in bases, from 1 to 20 for indel and joint modes (default 20).",
             min=1,
         ),
     ] = DEFAULT_MAX_INDEL_LEN,
 ) -> None:
+    """Count REF and ALT evidence for each cell barcode."""
     from .run_counting_sc import run_count_variants_sc
 
     effective_mode = variant_mode.value

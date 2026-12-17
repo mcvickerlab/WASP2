@@ -3,7 +3,7 @@ from typing import Annotated
 
 import typer
 
-from wasp2.cli import create_version_callback, verbosity_callback
+from wasp2.cli import GroupedHelpCommand, create_version_callback, verbosity_callback
 from wasp2.combinatorics_indels import (
     DEFAULT_INDEL_INSERT_QUAL,
     DEFAULT_MAX_INDEL_LEN,
@@ -83,7 +83,7 @@ def main(
     verbosity_callback(verbose, quiet)
 
 
-@app.command()
+@app.command(cls=GroupedHelpCommand)
 def make_reads(
     bam: Annotated[str, typer.Argument(help="BAM file")],
     variants: Annotated[str, typer.Argument(help="Variant file (VCF, VCF.GZ, BCF, or PGEN)")],
@@ -135,11 +135,7 @@ def make_reads(
         VariantModeChoice,
         typer.Option(
             "--variants",
-            help=(
-                "Variant class mode: 'snv' (default, fast SNV-only pipeline), "
-                "'indel' (1-20 bp indels), or "
-                "'joint' (unified single-pass SNV + 1-20 bp indel pipeline)."
-            ),
+            help=("Analyze SNVs, indels up to 20 bp, or both (joint)."),
         ),
     ] = VariantModeChoice.snv,
     reference: Annotated[
@@ -167,6 +163,7 @@ def make_reads(
         bool,
         typer.Option(
             "--bam-unclipped-fallback",
+            rich_help_panel="Advanced mapping options",
             help=(
                 "Allow BAM-only unclipped template reconstruction when --fastq-r1/--fastq-r2 are "
                 "omitted (hard-clipped or missing-mate indel templates fail closed)."
@@ -177,10 +174,9 @@ def make_reads(
         IndelConstructorChoice,
         typer.Option(
             "--indel-constructor",
+            rich_help_panel="Advanced mapping options",
             help=(
-                "Counterfactual read-pair constructor for --variants {indel, joint}: "
-                "'twin5p' (default 2A 5'-anchored fixed-cycle twin) or "
-                "'shared-footprint' (2B length-cropped shared homologous footprint)."
+                "Choose how to reconstruct reads around indels. The default preserves read length. The alternative trims reads to the shared sequence span."
             ),
         ),
     ] = IndelConstructorChoice.twin5p,
@@ -188,16 +184,15 @@ def make_reads(
         IndelBackgroundPolicyChoice,
         typer.Option(
             "--indel-background-policy",
-            help=(
-                "Multi-variant & phase-background aggregation over active_dag 4-path focal swaps: "
-                "'marginalized' (default 3A), 'robust-agreement' (conservative 3C), or 'maximized' (3B)."
-            ),
+            rich_help_panel="Advanced mapping options",
+            help=("Choose how to combine evidence across possible neighboring genotypes."),
         ),
     ] = IndelBackgroundPolicyChoice.marginalized,
     mask_snvs_bed: Annotated[
         str | None,
         typer.Option(
             "--mask-snvs-bed",
+            rich_help_panel="Advanced mapping options",
             help=(
                 "Optional 0-based BED of held-out validating SNPs to IUPAC-mask symmetrically on "
                 "all target paths in --variants {indel, joint}."
@@ -208,10 +203,10 @@ def make_reads(
         IndelCaptureSupplementChoice,
         typer.Option(
             "--indel-capture-supplement",
+            metavar="MODE",
+            rich_help_panel="Experimental options",
             help=(
-                "Optional phasing-free pre-capture supplement for --variants {indel, joint}: "
-                "'none' (default, standard BAM-only window capture) or 'focal-patch' "
-                "('local-indel-patch-v1' symmetric REF/ALT focal patch index for S0-missed/clipped reads)."
+                "Use focal-patch with paired original FASTQs to look for missed or clipped reads at indels."
             ),
         ),
     ] = IndelCaptureSupplementChoice.none,
@@ -219,6 +214,7 @@ def make_reads(
         str | None,
         typer.Option(
             "--bwa-bin",
+            rich_help_panel="Advanced mapping options",
             help="Explicit `bwa` binary path when `--indel-capture-supplement focal-patch` is enabled.",
         ),
     ] = None,
@@ -244,6 +240,7 @@ def make_reads(
         bool,
         typer.Option(
             "--indels/--snps-only",
+            hidden=True,
             help=(
                 "Legacy flag: prefer `--variants {snv, indel, joint}`. "
                 "When `--indels` is passed with `--reference`, routes to `--variants joint`."
@@ -255,8 +252,7 @@ def make_reads(
         typer.Option(
             "--max-indel-len",
             help=(
-                "Maximum indel length to process (bp): defaults to 20 in --variants {indel, joint} "
-                "(supported 1..=20 bp) and 10 in legacy mode."
+                "Maximum indel length in bases, from 1 to 20 for indel and joint modes (default 20)."
             ),
             min=1,
         ),
@@ -275,6 +271,7 @@ def make_reads(
         int | None,
         typer.Option(
             "--insert-qual",
+            rich_help_panel="Advanced mapping options",
             help=(
                 "Phred quality for inferred extension bases (defaults to 20 in --variants {indel, joint} "
                 "and 30 in --variants snv)."
@@ -296,7 +293,7 @@ def make_reads(
         ),
     ] = 64,
     threads: Annotated[
-        int, typer.Option("--threads", help="Threads for BAM I/O and Rust evaluation", min=1)
+        int, typer.Option("--threads", help="Number of threads for alignment processing.", min=1)
     ] = 1,
 ) -> None:
     """Generate reads with swapped alleles for remapping."""
@@ -307,7 +304,7 @@ def make_reads(
         else:
             raise typer.BadParameter(
                 "Use `--variants joint --reference <ref.fa>` (with `--fastq-r1/--fastq-r2` or "
-                "`--bam-unclipped-fallback`) for unbiased combinatorics indel remapping.",
+                "`--bam-unclipped-fallback`) for indel remapping.",
                 param_hint="--indels",
             )
 
@@ -361,7 +358,7 @@ def make_reads(
         raise typer.BadParameter(str(exc)) from exc
 
 
-@app.command()
+@app.command(cls=GroupedHelpCommand)
 def filter_remapped(
     remapped_bam: Annotated[str, typer.Argument(help="remapped BAM File")],
     to_remap_bam: Annotated[
@@ -377,7 +374,7 @@ def filter_remapped(
             "--wasp-data-json",
             "--json",
             "-j",
-            help="json containing wasp file info to load bundle or to_remap_bam + keep_bam",
+            help="Read the mapping settings and input paths saved by make-reads.",
         ),
     ] = None,
     out_bam: Annotated[
@@ -387,43 +384,44 @@ def filter_remapped(
             "--outbam",
             "--out",
             "-o",
-            help="File to output filt bam. Will be created in default name and loc if not provided",
+            help="Write filtered alignments to this BAM file.",
         ),
     ] = None,
     remap_keep_bam: Annotated[
         str | None,
         typer.Option(
-            "--remap_keep_bam", help="Also output remapped bam file containing kept reads"
+            "--remap_keep_bam", help="Also write the retained remapped alignments to this BAM file."
         ),
     ] = None,
     remap_keep_file: Annotated[
         str | None,
-        typer.Option("--remap_keep_file", help="Also output txt file with kept read names"),
+        typer.Option(
+            "--remap_keep_file", help="Also write the names of retained reads to this text file."
+        ),
     ] = None,
     indel_constructor: Annotated[
         IndelConstructorChoice | None,
         typer.Option(
             "--indel-constructor",
-            help="Optional check/override for combinatorics indel constructor ('twin5p' or 'shared-footprint').",
+            rich_help_panel="Advanced mapping options",
+            help="Check or override the indel reconstruction method saved by make-reads.",
         ),
     ] = None,
     indel_background_policy: Annotated[
         IndelBackgroundPolicyChoice | None,
         typer.Option(
             "--indel-background-policy",
-            help=(
-                "Optional override for multi-variant background policy ('marginalized', "
-                "'robust-agreement', or 'maximized') on combinatorics bundles."
-            ),
+            rich_help_panel="Advanced mapping options",
+            help=("Choose how to combine evidence across possible neighboring genotypes."),
         ),
     ] = None,
     emit_haplotype_inferred: Annotated[
         bool,
         typer.Option(
             "--emit-haplotype-inferred/--no-emit-haplotype-inferred",
+            rich_help_panel="Experimental options",
             help=(
-                "Optional hierarchical phase-weighted channel (`WH`/`WT` tags, `<= ln 49`); "
-                "default direct focal counts (`WI`/`WA`) remain strictly `eps_sw = 0.50`."
+                "Record evidence inferred from neighboring phased variants separately from direct allele counts."
             ),
         ),
     ] = False,
@@ -431,6 +429,7 @@ def filter_remapped(
         bool | None,
         typer.Option(
             "--v7a-repeat-completion/--no-v7a-repeat-completion",
+            hidden=True,
             help=(
                 "Zero-subprocess spaced exact-block paired-anchor repeat "
                 "competitor-search completion across Q_obs, Q_cf(b), and Q_red(b)."
@@ -441,11 +440,9 @@ def filter_remapped(
         bool,
         typer.Option(
             "--complete-repeat-searches/--no-complete-repeat-searches",
+            rich_help_panel="Experimental options",
             help=(
-                "Opt-in heuristic candidate discovery (default: False): run internal second-pass "
-                "`bwa mem -P -a -c 5000 -y 100 -L 5,5` only on residual unenumerated repeat query "
-                "pairs (`fail-closed` at >= 4,500 hits). Heuristic BWA-MEM candidate discovery only "
-                "— never exhaustive whole-genome search."
+                "Run a second BWA search for unresolved repeat placements. This search is heuristic."
             ),
         ),
     ] = False,
@@ -453,16 +450,18 @@ def filter_remapped(
         str | None,
         typer.Option(
             "--bwa-index",
+            rich_help_panel="Experimental options",
             help="Optional BWA index prefix for --complete-repeat-searches (defaults to Step 1 --reference).",
         ),
     ] = None,
     threads: Annotated[
-        int, typer.Option("--threads", help="Threads for BAM I/O and Rust evaluation", min=1)
+        int, typer.Option("--threads", help="Number of threads for alignment processing.", min=1)
     ] = 1,
     use_rust: Annotated[
         bool,
         typer.Option(
             "--use-rust/--no-rust",
+            hidden=True,
             help="Deprecated compatibility option; remapping filtering always requires Rust.",
         ),
     ] = True,
@@ -470,15 +469,13 @@ def filter_remapped(
         int,
         typer.Option(
             "--same-locus-slop",
-            help=(
-                "Tolerance (bp) for 'same locus' test in SNV mode (default 0). "
-                "Combinatorics indel/joint bundles automatically use exact Pair-HMM + active_dag scoring."
-            ),
+            rich_help_panel="Advanced mapping options",
+            help=("Allow this many bases of displacement when checking SNV remapping."),
             min=0,
         ),
     ] = 0,
 ) -> None:
-    """Filter remapped reads using WASP SNV or combinatorics indel/joint algorithm."""
+    """Filter reads after remapping to reduce allele-dependent mapping bias."""
     if wasp_data_json is not None:
         import json
         from pathlib import Path

@@ -3,7 +3,7 @@ from typing import Annotated
 
 import typer
 
-from wasp2.cli import create_version_callback, verbosity_callback
+from wasp2.cli import GroupedHelpCommand, create_version_callback, verbosity_callback
 
 from .experimental_context_bb import EXPERIMENTAL_BANNER
 from .run_analysis import run_ai_analysis
@@ -90,7 +90,7 @@ def main(
     verbosity_callback(verbose, quiet)
 
 
-@app.command()
+@app.command(cls=GroupedHelpCommand)
 def find_imbalance(
     ctx: typer.Context,
     counts: Annotated[
@@ -112,10 +112,7 @@ def find_imbalance(
             "--ps",
             "--pseudo",
             "--pseudocount",
-            help=(
-                "Pseudocount added when measuring allelic imbalance. Defaults to 1 "
-                "for both donor-local and legacy analysis."
-            ),
+            help=("Count added to each allele before testing (default 1)."),
         ),
     ] = None,
     out_file: Annotated[
@@ -134,9 +131,7 @@ def find_imbalance(
         typer.Option(
             "--phased",
             help=(
-                "Calculate allelic imbalance using the phased haplotype model. "
-                "Genotype info must phased and included in allelic count data!"
-                "\nBy default, calculates unphased AI assuming equal liklihood for each haplotype."
+                "Use phased heterozygous genotypes for haplotype inference. The default ignores phase."
             ),
         ),
     ] = False,
@@ -166,11 +161,7 @@ def find_imbalance(
             "--group",
             "--parent_col",
             "--parent",
-            help=(
-                "Report allelic imbalance by parent group instead of feature level in RNA-seq counts. "
-                "Name of parent column; groups SNPs in Rust before deduplication and fitting. "
-                "(Default: Report by feature level instead of parent level)"
-            ),
+            help=("Group RNA features by the specified parent column before testing."),
         ),
     ] = None,
     per_variant: Annotated[
@@ -190,6 +181,7 @@ def find_imbalance(
         AnalysisScopeChoice | None,
         typer.Option(
             "--scope",
+            rich_help_panel="Per-donor analysis",
             help=(
                 "Analyze each donor independently. Requires --unit and canonical donor_id; "
                 "standalone legacy tables may use sample instead."
@@ -200,6 +192,7 @@ def find_imbalance(
         AnalysisUnitChoice | None,
         typer.Option(
             "--unit",
+            rich_help_panel="Per-donor analysis",
             help="With --scope per-donor, test SNVs or features. Peak is an alias for feature.",
         ),
     ] = None,
@@ -207,6 +200,7 @@ def find_imbalance(
         DispersionScopeChoice,
         typer.Option(
             "--dispersion-scope",
+            rich_help_panel="Per-donor analysis",
             help="With --scope per-donor, fit dispersion across all eligible rows or per donor.",
         ),
     ] = DispersionScopeChoice.per_donor,
@@ -215,6 +209,7 @@ def find_imbalance(
         typer.Option(
             "--min-donor-observations",
             min=1,
+            rich_help_panel="Per-donor analysis",
             help="With --scope per-donor, exclude donors below this number of eligible unique SNVs.",
         ),
     ] = 50,
@@ -222,6 +217,7 @@ def find_imbalance(
         str | None,
         typer.Option(
             "--expected-manifest-sha256",
+            rich_help_panel="Per-donor analysis",
             help="With --scope per-donor, require a locked bundle manifest with this SHA-256 digest.",
         ),
     ] = None,
@@ -229,10 +225,9 @@ def find_imbalance(
         CaptureOffsetModeChoice,
         typer.Option(
             "--capture-offset-mode",
+            rich_help_panel="Experimental options",
             help=(
-                "Experimental opt-in capture-offset mode (default 'none' leaves default significance "
-                "tests 100% unchanged): 'none', 'sidecar' (loads per-indel eta_capture_offset/se_log_eta), "
-                "'fixed-eta', or 'fixed-log-eta'."
+                "Adjust the test for differences in allele capture. By default no adjustment is applied."
             ),
         ),
     ] = CaptureOffsetModeChoice.none,
@@ -240,6 +235,7 @@ def find_imbalance(
         str | None,
         typer.Option(
             "--capture-offset-file",
+            rich_help_panel="Experimental options",
             help="Sidecar TSV/JSON supplying per-indel eta_capture_offset (and optional se_log_eta) for --capture-offset-mode sidecar.",
         ),
     ] = None,
@@ -247,6 +243,7 @@ def find_imbalance(
         float | None,
         typer.Option(
             "--capture-offset-value",
+            rich_help_panel="Experimental options",
             help="Numeric eta (> 0) for --capture-offset-mode fixed-eta or log(eta) for fixed-log-eta.",
         ),
     ] = None,
@@ -254,6 +251,7 @@ def find_imbalance(
         bool,
         typer.Option(
             "--experimental-context-calibration",
+            rich_help_panel="Experimental options",
             help=(
                 f"[{EXPERIMENTAL_BANNER}] Enable experimental context-aware Beta-Binomial "
                 "null centering and predictive dispersion calibration for 1-20 bp indels "
@@ -265,6 +263,7 @@ def find_imbalance(
         str | None,
         typer.Option(
             "--reference",
+            rich_help_panel="Experimental options",
             help="Indexed reference FASTA (.fai required) for --experimental-context-calibration.",
         ),
     ] = None,
@@ -272,6 +271,7 @@ def find_imbalance(
         ContextCalibrationModeChoice | None,
         typer.Option(
             "--calibration-mode",
+            rich_help_panel="Experimental options",
             help=(
                 "Context calibration mode for --experimental-context-calibration: "
                 "'matched-control' (requires --matched-control-counts) or 'loco-in-assay'."
@@ -282,6 +282,7 @@ def find_imbalance(
         str | None,
         typer.Option(
             "--matched-control-counts",
+            rich_help_panel="Experimental options",
             help=("Matched gDNA or ChIP Input count TSV for --calibration-mode matched-control."),
         ),
     ] = None,
@@ -289,6 +290,7 @@ def find_imbalance(
         str | None,
         typer.Option(
             "--anchor-dispersion-counts",
+            rich_help_panel="Experimental options",
             help=(
                 "Optional canonical 1:1 SNP count TSV used to anchor target-assay "
                 "Beta-Binomial dispersion under --experimental-context-calibration."
@@ -300,7 +302,7 @@ def find_imbalance(
         typer.Option(
             "--numeric-policy",
             help=(
-                "Use original-csv for compatibility or centered for single dispersion. "
+                "Use original-csv for compatibility or centered with the single model. "
                 "Centered requires positive counts after pseudocounts and at most "
                 "65,535 adjusted observations per region."
             ),
@@ -310,6 +312,7 @@ def find_imbalance(
         bool,
         typer.Option(
             "--fixed-family-fdr",
+            rich_help_panel="Experimental options",
             help=(
                 "Retain < min_count hypotheses in the Benjamini-Hochberg multiplicity "
                 "family with pval=1.0 under --experimental-context-calibration."
@@ -317,6 +320,7 @@ def find_imbalance(
         ),
     ] = False,
 ) -> None:
+    """Test allelic imbalance in bulk or per-donor counts."""
     if scope is None:
         # Compare parameter sources so explicit defaults are never silently ignored.
         for name in (
@@ -422,14 +426,12 @@ _SC_PHASE_HELP = (
 )
 
 
-@app.command()
+@app.command(cls=GroupedHelpCommand)
 def find_imbalance_sc(
-    counts: Annotated[str, typer.Argument(help="Count File")],
+    counts: Annotated[str, typer.Argument(help="Single-cell allele counts in H5AD format.")],
     bc_map: Annotated[
         str,
-        typer.Argument(
-            help="Two Column TSV file mapping specific barcodes to some grouping/celltype. Each line following format [BARCODE]\\t[GROUP]"
-        ),
+        typer.Argument(help="Two-column TSV with one cell barcode and its group per line."),
     ],
     min: Annotated[
         int | None,
@@ -455,7 +457,7 @@ def find_imbalance_sc(
             "--sample",
             "--samp",
             "-s",
-            help="Use heterozygous genotypes for this sample in count file. Automatically parses if data contains 0 or 1 sample. REQUIRED IF COUNT DATA CONTAINS MULTIPLE SAMPLES.",
+            help="Select the genotype sample. Required when the count file contains multiple samples.",
         ),
     ] = None,
     groups: Annotated[
@@ -500,6 +502,7 @@ def find_imbalance_sc(
         ),
     ] = None,
 ) -> None:
+    """Test allelic imbalance within each group of cells."""
     try:
         from .run_analysis_sc import run_ai_analysis_sc
     except (ImportError, ModuleNotFoundError) as error:
@@ -521,14 +524,12 @@ def find_imbalance_sc(
         raise typer.BadParameter(str(exc)) from exc
 
 
-@app.command()
+@app.command(cls=GroupedHelpCommand)
 def compare_imbalance(
-    counts: Annotated[str, typer.Argument(help="Count File")],
+    counts: Annotated[str, typer.Argument(help="Single-cell allele counts in H5AD format.")],
     bc_map: Annotated[
         str,
-        typer.Argument(
-            help="Two Column TSV file mapping specific barcodes to some grouping/celltype. Each line following format [BARCODE]\\t[GROUP]"
-        ),
+        typer.Argument(help="Two-column TSV with one cell barcode and its group per line."),
     ],
     min: Annotated[
         int | None,
@@ -554,7 +555,7 @@ def compare_imbalance(
             "--sample",
             "--samp",
             "-s",
-            help="Use heterozygous genotypes for this sample in count file. Automatically parses if data contains 0 or 1 sample. REQUIRED IF COUNT DATA CONTAINS MULTIPLE SAMPLES.",
+            help="Select the genotype sample. Required when the count file contains multiple samples.",
         ),
     ] = None,
     groups: Annotated[
@@ -606,6 +607,7 @@ def compare_imbalance(
         ),
     ] = NumericPolicyChoice.original_csv,
 ) -> None:
+    """Compare allelic imbalance between groups of cells."""
     try:
         from .run_compare_ai import run_ai_comparison
     except (ImportError, ModuleNotFoundError) as error:
