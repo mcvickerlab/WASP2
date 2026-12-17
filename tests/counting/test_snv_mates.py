@@ -64,7 +64,7 @@ def test_conflict_is_local_to_one_cell_and_name(tmp_path, reverse):
     assert stats["chr1"]["reads_skipped_barcode_no_index"] == 2
 
 
-def test_only_eligible_opposite_mates_can_withhold_a_vote(tmp_path):
+def test_all_eligible_primary_calls_participate_in_conflicts(tmp_path):
     rows = [
         ("low", "A", 65, "G", 2),
         ("low", "A", 129, "A", 35),
@@ -82,9 +82,11 @@ def test_only_eligible_opposite_mates_can_withhold_a_vote(tmp_path):
             ]
         )
     path = _write_bam(tmp_path, rows)
-    assert wasp2_rust.BamCounter(path).count_alleles(SITES, 10) == [(6, 0, 0), (0, 0, 0)]
+    # Only the low-quality pair and the two nonprimary controls agree in bulk.
+    # Single-cell counting also excludes the discordant duplicate-marked record.
+    assert wasp2_rust.BamCounter(path).count_alleles(SITES, 10) == [(3, 0, 0), (0, 0, 0)]
     assert wasp2_rust.BamCounterSC(path).count_bc_alleles(CELL_SITES, CELLS, 10) == [
-        (0, 0, 6, 0, 0)
+        (0, 0, 4, 0, 0)
     ]
 
 
@@ -138,12 +140,27 @@ def test_python_cell_votes_and_diagnostics_match_native(tmp_path, reverse):
         count_bc_snp_alleles(bam, CELLS, "chr1", sites, reference)
 
     counts, stats = wasp2_rust.BamCounterSC(path).count_bc_alleles_with_stats(CELL_SITES, CELLS)
-    assert counts == [(0, 1, 1, 1, 1)]
-    assert reference.ref_count == reference.alt_count == reference.other_count == {(0, 1): 1}
-    assert reference.reads_counted["chr1"] == stats["chr1"]["reads_counted"] == 3
+    assert counts == [(0, 1, 0, 2, 0)]
+    assert reference.ref_count == reference.other_count == {}
+    assert reference.alt_count == {(0, 1): 2}
+    assert reference.reads_counted["chr1"] == stats["chr1"]["reads_counted"] == 2
     assert reference.num_barcodes["chr1"] == stats["chr1"]["num_barcodes"] == 1
     assert (
         reference.reads_skipped_prev_counted["chr1"]
         == stats["chr1"]["reads_skipped_prev_counted"]
         == 12
+    )
+
+
+@pytest.mark.parametrize("bases, expected", [("AGG", None), ("CGG", (0, 1, 0)), ("CAA", (1, 0, 0))])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_fragment_reduction_is_order_independent(tmp_path, bases, expected, reverse):
+    rows = [("same", "A", 65, base, 35) for base in bases]
+    path = _write_bam(tmp_path, rows[::-1] if reverse else rows)
+    assert wasp2_rust.BamCounter(path).count_alleles(SITES) == [
+        expected or (0, 0, 0),
+        (0, 0, 0),
+    ]
+    assert wasp2_rust.BamCounterSC(path).count_bc_alleles(CELL_SITES, CELLS) == (
+        [(0, 0, *expected)] if expected else []
     )

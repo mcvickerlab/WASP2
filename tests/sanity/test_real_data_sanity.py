@@ -74,6 +74,20 @@ class TestAlleleCounts:
         assert len(set(region_keys)) == len(region_keys), "Duplicate input sites"
         assert set(region_keys) == set(expected), "Count site identities differ from the baseline"
 
+        # Keep the unmodified historical table as an exact control. This
+        # RNA fixture has secondary alignments, so independently project
+        # the archived Python counter onto primary records for native parity.
+        from tests.test_rust_python_counting_parity import python_count_snp_alleles
+
+        (chrom,) = {site[0] for site in regions}
+        snps = [site[1:] for site in regions]
+        bam = str(sanity_data["bam"])
+        legacy = python_count_snp_alleles(bam, chrom, snps, aligned_only=True)
+        assert {(c, pos): (r, a, o) for c, pos, r, a, o in legacy} == expected
+        primary = python_count_snp_alleles(bam, chrom, snps, primary_only=True)
+        expected = {(c, pos): (r, a, o) for c, pos, r, a, o in primary}
+        assert set(expected) == set(region_keys)
+
         mismatches = []
         for (chrom, pos), (ref_count, alt_count, other_count) in zip(
             region_keys, counts, strict=True
@@ -409,13 +423,24 @@ def test_sanity_comparisons_require_complete_outputs(tmp_path, monkeypatch, case
     expected_analysis = tmp_path / "analysis.tsv"
     expected_analysis.write_text("region\tref_count\talt_count\tpval\nchr1_10\t3\t2\t0.5\n")
     data = {
-        "bam": tmp_path / "unused.bam",
+        "bam": tmp_path / "input.bam",
         "vcf": vcf,
         "expected_counts": expected_counts,
         "expected_analysis": expected_analysis,
     }
     expectation = nullcontext() if case.startswith("complete-") else pytest.raises(AssertionError)
     if case in {"complete-counts", "truncated-counts", "different-sites"}:
+        import pysam
+
+        header = {"SQ": [{"SN": "chr1", "LN": 100}]}
+        with pysam.AlignmentFile(data["bam"], "wb", header=header) as bam:
+            for i, base in enumerate("AAAGG"):
+                read = pysam.AlignedSegment()
+                read.query_name = str(i)
+                read.reference_id, read.reference_start = 0, 9
+                read.query_sequence, read.cigarstring = base, "1M"
+                bam.write(read)
+        pysam.index(str(data["bam"]))
         counts = [] if case == "truncated-counts" else [(3, 2, 0)]
         monkeypatch.setattr(
             wasp2_rust,

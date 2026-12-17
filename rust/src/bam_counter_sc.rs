@@ -7,7 +7,10 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::bam_counter::{extract_wi_wa_call, record_ws_is_zero, Allele, FragmentVote};
+use crate::bam_counter::{
+    extract_wi_wa_call, fragment_key, invalid_mate_identity, record_ws_is_zero, snv_eligible,
+    Allele, FragmentKey, FragmentVote,
+};
 use crate::cigar_utils::find_query_position;
 
 /// Per-cell (single-cell) BAM allele counter using rust-htslib with batched fetching.
@@ -269,7 +272,7 @@ impl BamCounterSC {
             return Ok((counts, stats.into_map()));
         }
 
-        let mut seen_by_cell: FxHashMap<usize, FxHashSet<Vec<u8>>> = FxHashMap::default();
+        let mut seen_by_cell: FxHashMap<usize, FxHashSet<FragmentKey>> = FxHashMap::default();
 
         // Reuse ONE Record buffer across all fetches on this chromosome to avoid
         // per-read allocations. `record` persists across `bam.fetch(...)` calls.
@@ -304,7 +307,7 @@ impl BamCounterSC {
 
             // 0-based reference position used for query-position lookup.
             let target_ref_pos = start;
-            type CellVotes<'a> = FxHashMap<Vec<u8>, (FragmentVote, &'a str)>;
+            type CellVotes<'a> = FxHashMap<FragmentKey, (FragmentVote, &'a str)>;
             let mut votes: FxHashMap<usize, CellVotes<'_>> = FxHashMap::default();
 
             while let Some(res) = bam.read(&mut record) {
@@ -318,11 +321,7 @@ impl BamCounterSC {
                         continue;
                     }
                 }
-                if record.is_unmapped()
-                    || record.is_secondary()
-                    || record.is_supplementary()
-                    || record.is_duplicate()
-                {
+                if !snv_eligible(&record, true) {
                     continue;
                 }
 
@@ -344,15 +343,20 @@ impl BamCounterSC {
                     }
                 };
                 let seen = seen_by_cell.entry(bc_idx).or_default();
-                if seen.contains(record.qname()) {
+                let key = fragment_key(&record)?;
+                if seen.contains(&key) {
                     stats.reads_skipped_prev_counted += 1;
                     continue;
                 }
                 let cell = votes.entry(bc_idx).or_default();
-                let previous = cell.get_mut(record.qname());
+                if !region_is_indel && invalid_mate_identity(&record) {
+                    cell.insert(key, (FragmentVote::invalid_mate(), barcode.as_str()));
+                    continue;
+                }
+                let previous = cell.get_mut(&key);
                 if previous.is_some() {
                     stats.reads_skipped_prev_counted += 1;
-                    if region_is_indel || !record.is_paired() {
+                    if region_is_indel {
                         continue;
                     }
                 }
@@ -400,18 +404,17 @@ impl BamCounterSC {
                 };
 
                 if let Some((vote, _)) = previous {
-                    vote.observe_mate(&record, allele);
+                    vote.observe(allele);
                 } else {
-                    let mut vote = FragmentVote::new(allele);
-                    if !region_is_indel {
-                        vote.observe_mate(&record, allele);
-                    }
-                    cell.insert(record.qname().to_vec(), (vote, barcode.as_str()));
+                    cell.insert(key, (FragmentVote::new(allele), barcode.as_str()));
                 }
             }
             for (bc_idx, cell) in votes {
                 let seen = seen_by_cell.entry(bc_idx).or_default();
                 for (name, (vote, barcode)) in cell {
+                    if vote.has_invalid_mate() {
+                        continue;
+                    }
                     seen.insert(name);
                     if let Some(allele) = vote.resolve() {
                         allele.count(counts.entry((region.snp_idx, bc_idx)).or_default());
