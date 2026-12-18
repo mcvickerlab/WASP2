@@ -28,9 +28,9 @@ pub struct VariantCounts {
     pub ref_count: u32,
     pub alt_count: u32,
     pub region: String,
-    /// First numeric allele, parsed as in archived Python after phasing checks.
+    /// First allele of a complete phased biallelic heterozygote.
     pub gt: Option<u8>,
-    /// Original GT token for Python's table-wide diversity/heterozygosity checks.
+    /// Original GT token for validation diagnostics.
     pub raw_gt: Option<String>,
 }
 
@@ -307,30 +307,15 @@ fn deduplicate_variants(variants: Vec<VariantCounts>, phased: bool) -> Result<Ve
     Ok(result)
 }
 
-fn effective_phased(variants: &[VariantCounts], requested_phased: bool) -> Result<bool> {
-    if !requested_phased {
-        return Ok(false);
-    }
-    let unique: HashSet<_> = variants.iter().map(|v| v.raw_gt.as_deref()).collect();
-    let informative = variants
-        .iter()
-        .any(|v| matches!(v.raw_gt.as_deref(), Some("0|1" | "1|0")));
-    if unique.len() <= 1 || !informative {
-        eprintln!("No informative numeric phased GT found: switching to unphased model");
-        return Ok(false);
-    }
-    // Once Python enables phasing it parses every retained GT, and fails on
-    // malformed mixed input. Do not silently change likelihoods per region.
-    for variant in variants {
-        anyhow::ensure!(
-            matches!(variant.gt, Some(0 | 1)),
-            "Invalid GT {:?} at {}:{} for phased analysis; provide numeric phased genotypes or run unphased",
-            variant.raw_gt,
-            variant.chrom,
-            variant.pos
-        );
-    }
-    Ok(true)
+fn validate_phased_gt(variant: &VariantCounts) -> Result<()> {
+    anyhow::ensure!(
+        matches!(variant.gt, Some(0 | 1)),
+        "Invalid GT {:?} at {}:{}. --phased requires 0|1 or 1|0 at every retained observation",
+        variant.raw_gt,
+        variant.chrom,
+        variant.pos
+    );
+    Ok(())
 }
 
 /// Sigmoid function (inverse logit): expit(x) = 1 / (1 + e^-x)
@@ -1503,7 +1488,10 @@ fn prepare_analysis(
 
     eprintln!("Processing {} variants after filtering", filtered.len());
 
-    let phased = effective_phased(&filtered, config.phased)?;
+    let phased = config.phased;
+    if phased {
+        filtered.iter().try_for_each(validate_phased_gt)?;
+    }
 
     // Deduplicate variants for Python parity.
     // Python's get_imbalance() does: df[keep_cols].drop_duplicates()
@@ -1969,26 +1957,13 @@ pub fn analyze_imbalance_with_offset(
     let mut kept_offs = Vec::with_capacity(variants.len());
     let mut dedup_seen: HashSet<DedupeKey> = HashSet::new();
 
-    let informative_phased = config.phased
-        && variants
-            .iter()
-            .any(|v| matches!(v.raw_gt.as_deref(), Some("0|1" | "1|0")));
-    if informative_phased {
-        for v in &variants {
-            anyhow::ensure!(
-                matches!(v.gt, Some(0 | 1)),
-                "Invalid GT {:?} at {}:{} for phased offset analysis",
-                v.raw_gt,
-                v.chrom,
-                v.pos
-            );
-        }
-    }
-
     for (v, off) in variants.into_iter().zip(offsets) {
         let raw_n = checked_depth(&v)?;
         if raw_n < config.min_count {
             continue;
+        }
+        if config.phased {
+            validate_phased_gt(&v)?;
         }
         let key = DedupeKey {
             chrom: v.chrom.clone(),
@@ -1999,7 +1974,7 @@ pub fn analyze_imbalance_with_offset(
             ref_count: v.ref_count,
             alt_count: v.alt_count,
             n: raw_n,
-            gt: if informative_phased { v.gt } else { None },
+            gt: if config.phased { v.gt } else { None },
         };
         if dedup_seen.insert(key) {
             kept_vars.push(v);
@@ -2123,7 +2098,7 @@ pub fn analyze_imbalance_with_offset(
                 let idx = indices[pos_in_region];
                 let (eta_i, se_i) = kept_offs[idx];
                 let eta_z = (eta_i.ln() + z_var * se_i).exp();
-                if informative_phased && all_gt {
+                if config.phased && all_gt {
                     let g_raw = kept_vars[idx].gt.unwrap_or(0);
                     let g_norm = if flip0 { 1 - g_raw } else { g_raw };
                     let (th_ref, th_alt) = if g_norm == 0 {
@@ -2676,44 +2651,40 @@ mod tests {
     }
 
     #[test]
-    fn test_effective_phased_follows_python_table_checks() {
-        let both = vec![vc_peak(100, 18, 4, Some(0)), vc_peak(200, 5, 15, Some(1))];
-        assert!(effective_phased(&both, true).unwrap());
-        assert!(!effective_phased(&both, false).unwrap());
-
-        let none = vec![vc_peak(100, 18, 4, None), vc_peak(200, 5, 15, None)];
-        assert!(!effective_phased(&none, true).unwrap());
-
-        let same = vec![vc_peak(100, 18, 4, Some(0)), vc_peak(200, 12, 8, Some(0))];
-        assert!(!effective_phased(&same, true).unwrap());
-
-        let partial = vec![vc_peak(100, 18, 4, Some(0)), vc_peak(200, 12, 8, None)];
-        assert!(effective_phased(&partial, true).is_err());
-        let mut numeric = same;
-        numeric[1].raw_gt = Some("0|0".to_string());
-        assert!(effective_phased(&numeric, true).unwrap());
-    }
-
-    #[test]
-    fn test_analyze_imbalance_all_same_numeric_gt_falls_back_to_unphased() {
-        let variants = vec![vc_peak(100, 18, 4, Some(0)), vc_peak(200, 12, 8, Some(0))];
-        let phased_cfg = AnalysisConfig {
-            min_count: 0,
+    fn test_explicit_phasing_accepts_either_orientation_after_depth_filtering() {
+        let config = AnalysisConfig {
+            min_count: 10,
             pseudocount: 0,
             method: AnalysisMethod::Single,
             phased: true,
             numeric_policy: NumericPolicy::Wide,
         };
-        let unphased_cfg = AnalysisConfig {
-            phased: false,
-            ..phased_cfg.clone()
-        };
+        for gt in [0, 1] {
+            let variants = vec![
+                vc_peak(100, 18, 4, Some(gt)),
+                vc_peak(200, 12, 8, Some(gt)),
+                vc_peak(300, 1, 2, None),
+            ];
+            let result = analyze_imbalance_detailed(variants, &config).unwrap();
+            assert!(result.effective_phased);
+            assert_eq!(result.results[0].snp_count, 2);
+        }
+    }
 
-        let phased = analyze_imbalance(variants.clone(), &phased_cfg).unwrap();
-        let unphased = analyze_imbalance(variants, &unphased_cfg).unwrap();
-        assert_eq!(phased.len(), 1);
-        assert_eq!(unphased.len(), 1);
-        assert_result_close(&phased[0], &unphased[0]);
+    #[test]
+    fn test_explicit_phasing_rejects_missing_gt_in_standard_and_offset_analysis() {
+        let config = AnalysisConfig {
+            min_count: 10,
+            pseudocount: 0,
+            method: AnalysisMethod::Single,
+            phased: true,
+            numeric_policy: NumericPolicy::Wide,
+        };
+        for gt in [None, Some(0)] {
+            let variants = vec![vc_peak(100, 18, 4, gt), vc_peak(200, 12, 8, None)];
+            assert!(analyze_imbalance(variants.clone(), &config).is_err());
+            assert!(analyze_imbalance_with_offset(variants, vec![(1.0, 0.0); 2], &config).is_err());
+        }
     }
 
     #[test]

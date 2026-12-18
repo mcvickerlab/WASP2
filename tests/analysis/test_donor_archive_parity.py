@@ -350,45 +350,17 @@ def test_overlapping_donor_features_match_python(tmp_path, dispersion_scope, pha
 @pytest.mark.rust
 @pytest.mark.parametrize("scope", ["global", "per-donor"])
 @pytest.mark.parametrize("pc", [0, 1])
-@pytest.mark.parametrize(
-    "case,reason",
-    [
-        ("missing", "missing_gt"),
-        ("same_forward", "identical_gt"),
-        ("same_reverse", "identical_gt"),
-        ("alleles", "no_numeric_phased_gt"),
-        ("unphased", "no_numeric_phased_gt"),
-        ("filtered", "identical_gt"),
-        ("informative", None),
-    ],
-)
-@pytest.mark.historical_reference
-def test_donor_phasing_matches_archive_fallback(tmp_path, scope, pc, case, reason):
-    import contextlib
-    import io
-
-    from scripts.compare_archive_analysis import load_archive
-
+@pytest.mark.parametrize("case", ["same_forward", "same_reverse", "filtered", "informative"])
+def test_donor_phasing_honors_requested_model(tmp_path, scope, pc, case):
     base = bulk_counts().drop(columns="gene")
-    if case == "missing":
-        base = base.drop(columns="GT")
-    elif case in {"same_forward", "same_reverse"}:
+    if case in {"same_forward", "same_reverse"}:
         base["GT"] = "0|1" if case == "same_forward" else "1|0"
-    elif case == "alleles":
-        base["GT"] = base["GT"].replace({"0|1": "A|G", "1|0": "G|A"})
-    elif case == "unphased":
-        base["GT"] = base["GT"].replace({"0|1": "0/1", "1|0": "1/0"})
     elif case == "filtered":
-        base.loc[base["GT"] == "1|0", ["ref_count", "alt_count"]] = 0
+        exclude = base["GT"] == "1|0"
+        base.loc[exclude, ["ref_count", "alt_count"]] = 0
+        base.loc[exclude, "GT"] = "./."
     file = tmp_path / "counts.tsv"
     base.assign(donor_id="donorA").to_csv(file, sep="\t", index=False)
-    with contextlib.redirect_stdout(io.StringIO()):
-        expected = load_archive()["as_analysis"].get_imbalance(
-            csv_reference_input(tmp_path, base),
-            region_col="region",
-            phased=True,
-            pseudocount=pc,
-        )
     paths = run_per_donor_analysis(
         file,
         tmp_path / "results.tsv",
@@ -399,26 +371,47 @@ def test_donor_phasing_matches_archive_fallback(tmp_path, scope, pc, case, reaso
         dispersion_scope=scope,
         min_donor_observations=4,
     )
-    actual = pd.read_csv(paths["results"], sep="\t").rename(columns={"feature_id": "region"})
-    comparison = compare_frames(expected, actual)
-    assert comparison["status"] == "PASS", comparison
+    assert pd.read_csv(paths["results"], sep="\t")["snp_count"].sum() == (
+        6 if case == "filtered" else 12
+    )
     provenance = json.loads(paths["provenance"].read_text())
     assert provenance["analysis"]["phased"] is True
     assert provenance["donors"]["phasing"] == [
         {
             "donor_id": "donorA",
             "requested_phased": True,
-            "effective_phased": reason is None,
-            "fallback_reason": reason,
+            "effective_phased": True,
+            "fallback_reason": None,
         }
     ]
+
+
+@pytest.mark.rust
+@pytest.mark.parametrize("scope", ["global", "per-donor"])
+@pytest.mark.parametrize("gt", [None, "A|G", "0/1", "./.", "0|0"])
+def test_donor_phasing_rejects_uninformative_tables(tmp_path, scope, gt):
+    base = bulk_counts().drop(columns="gene")
+    base = base.drop(columns="GT") if gt is None else base.assign(GT=gt)
+    file = tmp_path / "counts.tsv"
+    base.assign(donor_id="donorA").to_csv(file, sep="\t", index=False)
+    with pytest.raises(ValueError, match="--phased requires"):
+        run_per_donor_analysis(
+            file,
+            tmp_path / "results.tsv",
+            unit="feature",
+            region_col="region",
+            phased=True,
+            dispersion_scope=scope,
+            min_donor_observations=4,
+        )
+    assert not (tmp_path / "results.tsv").exists()
 
 
 @pytest.mark.rust
 def test_donor_phasing_decisions_are_independent(tmp_path):
     base = bulk_counts().drop(columns="gene")
     first = base.assign(donor_id="informative")
-    second = base.assign(donor_id="fallback", GT="0|1")
+    second = base.assign(donor_id="one_orientation", GT="0|1")
     file = tmp_path / "counts.tsv"
     pd.concat([first, second]).to_csv(file, sep="\t", index=False)
     paths = run_per_donor_analysis(
@@ -433,8 +426,8 @@ def test_donor_phasing_decisions_are_independent(tmp_path):
     provenance = json.loads(paths["provenance"].read_text())
     decisions = {row["donor_id"]: row for row in provenance["donors"]["phasing"]}
     assert decisions["informative"]["effective_phased"] is True
-    assert decisions["fallback"]["effective_phased"] is False
-    assert decisions["fallback"]["fallback_reason"] == "identical_gt"
+    assert decisions["one_orientation"]["effective_phased"] is True
+    assert decisions["one_orientation"]["fallback_reason"] is None
 
 
 @pytest.mark.rust
@@ -496,7 +489,7 @@ def test_distinct_repeated_snp_observations_match_archive(tmp_path, unit, phased
 
 @pytest.mark.rust
 @pytest.mark.historical_reference
-def test_fallback_duplicate_gt_is_ignored_after_phase_decision(tmp_path):
+def test_unphased_duplicate_gt_is_ignored(tmp_path):
     import contextlib
     import io
 
@@ -512,20 +505,20 @@ def test_fallback_duplicate_gt_is_ignored_after_phase_decision(tmp_path):
         expected = load_archive()["as_analysis"].get_imbalance(
             csv_reference_input(tmp_path, base),
             region_col="region",
-            phased=True,
+            phased=False,
         )
     paths = run_per_donor_analysis(
         file,
         tmp_path / "results.tsv",
         unit="feature",
         region_col="region",
-        phased=True,
+        phased=False,
         min_donor_observations=4,
     )
     actual = pd.read_csv(paths["results"], sep="\t").rename(columns={"feature_id": "region"})
     assert compare_frames(expected, actual)["status"] == "PASS"
     provenance = json.loads(paths["provenance"].read_text())
-    assert provenance["donors"]["phasing"][0]["fallback_reason"] == "no_numeric_phased_gt"
+    assert provenance["donors"]["phasing"][0]["fallback_reason"] == "not_requested"
     assert pd.read_csv(paths["dispersion"], sep="\t")["fit_observations"].item() == 12
 
 
@@ -686,3 +679,25 @@ def test_global_wide_fit_keeps_low_depth_donor_on_same_numeric_policy(tmp_path):
     observed = pd.read_csv(paths["results"], sep="\t")
     observed = observed.loc[observed["donor_id"] == "low"].rename(columns={"feature_id": "region"})
     assert compare_frames(pd.DataFrame(wide["results"]), observed)["status"] == "PASS"
+
+
+@pytest.mark.rust
+@pytest.mark.parametrize("scope", ["global", "per-donor"])
+def test_excluded_donor_does_not_control_phasing(tmp_path, scope):
+    valid = bulk_counts().drop(columns="gene").assign(donor_id="selected", GT="0|1")
+    excluded = valid.iloc[:1].assign(donor_id="excluded", GT="./.", ref_count=12, alt_count=8)
+    results = []
+    for name, frame in [("one", valid), ("two", pd.concat([valid, excluded]))]:
+        file = tmp_path / f"{name}.tsv"
+        frame.to_csv(file, sep="\t", index=False)
+        paths = run_per_donor_analysis(
+            file,
+            tmp_path / f"{name}.out.tsv",
+            unit="feature",
+            region_col="region",
+            phased=True,
+            dispersion_scope=scope,
+            min_donor_observations=4,
+        )
+        results.append(pd.read_csv(paths["results"], sep="\t"))
+    pd.testing.assert_frame_equal(*results)

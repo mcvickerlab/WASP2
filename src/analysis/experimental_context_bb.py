@@ -733,18 +733,15 @@ def _deduplicate_rows(
 
 
 def _resolve_effective_phased(rows: list[AnnotatedCountRow], requested_phased: bool) -> bool:
-    """Match `rust/src/analysis.rs::effective_phased` table-wide phasing validation."""
-    if not requested_phased or not rows:
+    """Require valid phased genotypes on every retained observation when requested."""
+    if not requested_phased:
         return False
-    unique_raw = {r.raw_gt for r in rows}
-    informative = any(r.raw_gt in ("0|1", "1|0") for r in rows)
-    if len(unique_raw) <= 1 or not informative:
-        return False
-    for r in rows:
-        if r.gt_num not in (0, 1):
+    for row in rows:
+        gt = _parse_numeric_phased_gt(row.raw_gt)
+        if gt is None or row.gt_num != gt:
             raise ValueError(
-                f"Invalid GT {r.raw_gt!r} at {r.chrom}:{r.pos} for phased analysis; "
-                "provide numeric phased genotypes (0|1 or 1|0) or run unphased."
+                f"Invalid GT {row.raw_gt!r} at {row.chrom}:{row.pos}. "
+                "--phased requires 0|1 or 1|0 at every retained observation"
             )
     return True
 
