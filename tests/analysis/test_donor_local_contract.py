@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import re
 from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
@@ -497,6 +498,76 @@ def test_run_ai_analysis_forwards_model_scope_unit_matrix(
     assert observed["model"] == model
     assert observed["dispersion_scope"] == dispersion_scope
     assert observed["pseudocount"] == 1
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "option,value",
+    [
+        ("--unit", "snv"),
+        ("--dispersion-scope", "global"),
+        ("--dispersion-scope", "per-donor"),
+        ("--min-donor-observations", "50"),
+        ("--min-donor-observations", "999999"),
+        ("--expected-manifest-sha256", "a" * 64),
+    ],
+)
+def test_donor_options_require_explicit_scope_before_dispatch(
+    monkeypatch: pytest.MonkeyPatch, option: str, value: str
+) -> None:
+    def unexpected_run(**kwargs: Any) -> None:
+        pytest.fail("Invalid donor options reached analysis")
+
+    monkeypatch.setattr(analysis_cli, "run_ai_analysis", unexpected_run)
+    runner = CliRunner(env={"COLUMNS": "240", "NO_COLOR": "1"})
+    result = runner.invoke(analysis_cli.app, ["find-imbalance", "missing.tsv", option, value])
+    output = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+    assert result.exit_code == 2, output
+    assert option in output
+    assert "--scope" in output and "per-donor" in output
+    assert "Traceback" not in output
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    "options,scope",
+    [
+        ([], None),
+        (["--scope", "per-donor", "--unit", "snv"], "per-donor"),
+        (
+            [
+                "--scope",
+                "per-donor",
+                "--unit",
+                "snv",
+                "--dispersion-scope=per-donor",
+                "--min-donor-observations=50",
+            ],
+            "per-donor",
+        ),
+    ],
+)
+def test_cli_preserves_donor_defaults(
+    monkeypatch: pytest.MonkeyPatch, options: list[str], scope: str | None
+) -> None:
+    observed: dict[str, Any] = {}
+    monkeypatch.setattr(analysis_cli, "run_ai_analysis", observed.update)
+    result = CliRunner().invoke(analysis_cli.app, ["find-imbalance", "counts.tsv", *options])
+    assert result.exit_code == 0, result.output
+    assert observed["scope"] == scope
+    assert observed["dispersion_scope"] == "per-donor"
+    assert observed["min_donor_observations"] == 50
+
+
+@pytest.mark.unit
+def test_cli_donor_scope_requires_unit() -> None:
+    runner = CliRunner(env={"COLUMNS": "240", "NO_COLOR": "1"})
+    result = runner.invoke(
+        analysis_cli.app, ["find-imbalance", "missing.tsv", "--scope", "per-donor"]
+    )
+    output = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+    assert result.exit_code == 2, output
+    assert "--unit" in output
 
 
 @pytest.mark.unit

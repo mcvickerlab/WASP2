@@ -92,6 +92,7 @@ def main(
 
 @app.command()
 def find_imbalance(
+    ctx: typer.Context,
     counts: Annotated[
         str,
         typer.Argument(help="Count table, locked count bundle, or count_manifest.json."),
@@ -199,14 +200,14 @@ def find_imbalance(
         AnalysisUnitChoice | None,
         typer.Option(
             "--unit",
-            help="Statistical unit: snv or feature. peak is an alias for feature.",
+            help="With --scope per-donor, test SNVs or features. Peak is an alias for feature.",
         ),
     ] = None,
     dispersion_scope: Annotated[
         DispersionScopeChoice,
         typer.Option(
             "--dispersion-scope",
-            help="Fit dispersion globally across eligible donor-SNV rows or per donor.",
+            help="With --scope per-donor, fit dispersion across all eligible rows or per donor.",
         ),
     ] = DispersionScopeChoice.per_donor,
     min_donor_observations: Annotated[
@@ -214,14 +215,14 @@ def find_imbalance(
         typer.Option(
             "--min-donor-observations",
             min=1,
-            help="Exclude donors with fewer eligible unique SNV observations.",
+            help="With --scope per-donor, exclude donors below this number of eligible unique SNVs.",
         ),
     ] = 50,
     expected_manifest_sha256: Annotated[
         str | None,
         typer.Option(
             "--expected-manifest-sha256",
-            help="Require a locked bundle manifest with this SHA-256 digest.",
+            help="With --scope per-donor, require a locked bundle manifest with this SHA-256 digest.",
         ),
     ] = None,
     capture_offset_mode: Annotated[
@@ -316,6 +317,25 @@ def find_imbalance(
         ),
     ] = False,
 ) -> None:
+    if scope is None:
+        # Compare parameter sources so explicit defaults are never silently ignored.
+        for name in (
+            "unit",
+            "dispersion_scope",
+            "min_donor_observations",
+            "expected_manifest_sha256",
+        ):
+            source = ctx.get_parameter_source(name)
+            if source is not None and source.name == "COMMANDLINE":
+                raise typer.BadParameter(
+                    "Requires --scope per-donor and --unit snv, feature or peak.",
+                    param_hint="--" + name.replace("_", "-"),
+                )
+    elif unit is None:
+        raise typer.BadParameter(
+            "Choose --unit snv, feature or peak.", param_hint="--scope per-donor"
+        )
+
     has_exp_opts = (
         experimental_context_calibration
         or reference is not None
