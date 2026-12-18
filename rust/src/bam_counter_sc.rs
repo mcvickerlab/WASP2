@@ -7,7 +7,7 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::HashMap;
 use std::path::Path;
 
-use crate::bam_counter::{extract_wi_wa_call, record_ws_is_zero};
+use crate::bam_counter::{extract_wi_wa_call, record_ws_is_zero, Allele, FragmentVote};
 use crate::cigar_utils::find_query_position;
 
 /// Per-cell (single-cell) BAM allele counter using rust-htslib with batched fetching.
@@ -232,19 +232,8 @@ impl BamCounterSC {
 
     /// Process a single chromosome SNP-major with a per-SNP narrow fetch.
     ///
-    /// This is a direct mirror of the Python reference `count_bc_snp_alleles`
-    /// (`src/counting/count_alleles_sc.py`):
-    ///
-    /// ```text
-    /// for variant in input_order:
-    ///     for read in eligible_alignments(variant):
-    ///         cell = lookup_barcode(read)
-    ///         if cell is None or read.query_name in seen[cell]: continue
-    ///         if classify_and_count(read, variant, cell):
-    ///             seen[cell].add(read.query_name)
-    /// ```
-    ///
-    /// Each fragment votes at its first classifiable site in input order.
+    /// Resolve paired calls within each cell at the first classifiable site.
+    /// A REF/ALT conflict consumes the fragment without emitting a count.
     /// A deletion or missing base leaves the fragment available for later sites.
     ///
     /// Returns a map keyed by (snp_idx, bc_idx) -> (ref, alt, other).
@@ -274,7 +263,7 @@ impl BamCounterSC {
 
         let mut counts: ScCounts = FxHashMap::default();
         let mut stats = ScChromStats::default();
-        let mut barcodes: FxHashSet<String> = FxHashSet::default();
+        let mut barcodes: FxHashSet<&str> = FxHashSet::default();
 
         if regions.is_empty() {
             return Ok((counts, stats.into_map()));
@@ -315,6 +304,8 @@ impl BamCounterSC {
 
             // 0-based reference position used for query-position lookup.
             let target_ref_pos = start;
+            type CellVotes<'a> = FxHashMap<Vec<u8>, (FragmentVote, &'a str)>;
+            let mut votes: FxHashMap<usize, CellVotes<'_>> = FxHashMap::default();
 
             while let Some(res) = bam.read(&mut record) {
                 match res {
@@ -345,8 +336,8 @@ impl BamCounterSC {
                     }
                 };
                 // Map barcode -> index via bc_dict; skip barcodes not present (matches Python).
-                let bc_idx = match bc_dict.get(cb) {
-                    Some(i) => *i,
+                let (barcode, &bc_idx) = match bc_dict.get_key_value(cb) {
+                    Some(entry) => entry,
                     None => {
                         stats.reads_skipped_barcode_no_index += 1;
                         continue;
@@ -357,74 +348,77 @@ impl BamCounterSC {
                     stats.reads_skipped_prev_counted += 1;
                     continue;
                 }
-                if record.seq_len() == 0 {
-                    stats.reads_skipped_no_sequence += 1;
-                    continue;
-                }
-
-                // Native `WI`/`WA` combinatorics tag path (handles indels + certified cluster SNVs per cell barcode):
-                if let Some(call_s) = extract_wi_wa_call(&record, &target_lid) {
-                    let entry = counts.entry((region.snp_idx, bc_idx)).or_insert((0, 0, 0));
-                    if call_s == "REF" {
-                        entry.0 += 1;
-                    } else {
-                        entry.1 += 1;
-                    }
-                    barcodes.insert(cb.to_string());
-                    stats.reads_counted += 1;
-                    seen.insert(record.qname().to_vec());
-                    continue;
-                }
-                if record_ws_is_zero(&record) || region_is_indel {
-                    continue;
-                }
-
-                // matches_only query-position lookup; None for deletions / non-match.
-                // CRITICAL: on None we continue WITHOUT inserting into `seen`.
-                let qpos = match find_query_position(&record, target_ref_pos) {
-                    Some(q) => q,
-                    None => {
-                        stats.reads_skipped_no_aln_pos += 1;
+                let cell = votes.entry(bc_idx).or_default();
+                let previous = cell.get_mut(record.qname());
+                if previous.is_some() {
+                    stats.reads_skipped_prev_counted += 1;
+                    if region_is_indel || !record.is_paired() {
                         continue;
                     }
-                };
-
-                let quals = record.qual();
-                if min_qual > 0 && (qpos >= quals.len() || quals[qpos] < min_qual) {
+                }
+                if record.seq_len() == 0 {
+                    if previous.is_none() {
+                        stats.reads_skipped_no_sequence += 1;
+                    }
                     continue;
                 }
 
-                let seq = record.seq();
-                if qpos >= seq.len() {
-                    stats.reads_skipped_seq_error += 1;
-                    continue;
-                }
-
-                // Single-base classification via seq[qpos], mirroring Python's
-                // `seq[qpos] == ref / == alt / else other`. scATAC SNPs are
-                // single-base ref/alt, so this is the byte-identical path.
-                let base: &[u8] = match seq[qpos] {
-                    b'A' => b"A",
-                    b'C' => b"C",
-                    b'G' => b"G",
-                    b'T' => b"T",
-                    b'N' => b"N",
-                    _ => b"",
-                };
-
-                let entry = counts.entry((region.snp_idx, bc_idx)).or_insert((0, 0, 0));
-                if base == region.ref_allele.as_bytes() {
-                    entry.0 += 1;
-                } else if base == region.alt_allele.as_bytes() {
-                    entry.1 += 1;
+                let allele = if let Some(call) = extract_wi_wa_call(&record, &target_lid) {
+                    Allele::certified(call)
                 } else {
-                    entry.2 += 1;
-                }
+                    if record_ws_is_zero(&record) || region_is_indel {
+                        continue;
+                    }
+                    let Some(qpos) = find_query_position(&record, target_ref_pos) else {
+                        if previous.is_none() {
+                            stats.reads_skipped_no_aln_pos += 1;
+                        }
+                        continue;
+                    };
+                    let quals = record.qual();
+                    if min_qual > 0
+                        && (qpos >= quals.len() || quals[qpos] == 255 || quals[qpos] < min_qual)
+                    {
+                        continue;
+                    }
+                    let seq = record.seq();
+                    if qpos >= seq.len() {
+                        if previous.is_none() {
+                            stats.reads_skipped_seq_error += 1;
+                        }
+                        continue;
+                    }
+                    let base: &[u8] = match seq[qpos] {
+                        b'A' => b"A",
+                        b'C' => b"C",
+                        b'G' => b"G",
+                        b'T' => b"T",
+                        b'N' => b"N",
+                        _ => b"",
+                    };
+                    Allele::classify(base, &region.ref_allele, &region.alt_allele)
+                };
 
-                // Mark seen ONLY after a successful classification (owning copy on success).
-                barcodes.insert(cb.to_string());
-                stats.reads_counted += 1;
-                seen.insert(record.qname().to_vec());
+                if let Some((vote, _)) = previous {
+                    vote.observe_mate(&record, allele);
+                } else {
+                    let mut vote = FragmentVote::new(allele);
+                    if !region_is_indel {
+                        vote.observe_mate(&record, allele);
+                    }
+                    cell.insert(record.qname().to_vec(), (vote, barcode.as_str()));
+                }
+            }
+            for (bc_idx, cell) in votes {
+                let seen = seen_by_cell.entry(bc_idx).or_default();
+                for (name, (vote, barcode)) in cell {
+                    seen.insert(name);
+                    if let Some(allele) = vote.resolve() {
+                        allele.count(counts.entry((region.snp_idx, bc_idx)).or_default());
+                        barcodes.insert(barcode);
+                        stats.reads_counted += 1;
+                    }
+                }
             }
             stats.num_snps += 1;
         }

@@ -206,7 +206,14 @@ def test_three_way_single_cell_counting(tmp_path, scenario, reverse, threads):
         for layer, value in zip(actual, [ref, alt, other], strict=True):
             if value:
                 layer[snp, bc] = value
-    if scenario == "cross_cell":
+    if scenario == "paired":
+        # The archive kept the first REF. Opposite mates now cancel at this
+        # site and cannot vote again at the next site on either chromosome.
+        first = snps[0][0]
+        alt = {(first, 1): 2, (first + 2, 1): 2}
+        assert expected[0] == [{(first, 0): 3, (first + 2, 0): 3}, alt, {}]
+        assert expected[1] == actual == [{(first, 0): 2, (first + 2, 0): 2}, alt, {}]
+    elif scenario == "cross_cell":
         # The archived fixture gave the two records different cell barcodes.
         # Its chromosome-wide name key dropped the first ALT vote in cell B.
         first = snps[0][0]

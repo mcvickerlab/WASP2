@@ -7,6 +7,7 @@ import os
 import timeit
 from collections import defaultdict
 from collections.abc import Iterator
+from dataclasses import dataclass
 
 import anndata as ad
 import numpy as np
@@ -352,6 +353,14 @@ def count_bc_snp_alleles_rust(
             getattr(sc_counts, name)[chrom] += value
 
 
+@dataclass
+class _FragmentVote:
+    barcode: str
+    first: str
+    read1: str | None = None
+    read2: str | None = None
+
+
 def count_bc_snp_alleles(
     bam: AlignmentFile,
     bc_dict: dict[str, int],
@@ -378,6 +387,9 @@ def count_bc_snp_alleles(
     bc_set = set()
 
     for idx, pos, ref, alt in snp_list:
+        # Defer each first call until both ends can be checked at this site.
+        votes: dict[tuple[int, str | None], _FragmentVote] = {}
+        is_snv = len(ref) == len(alt) == 1
         for read in bam.fetch(chrom, pos - 1, pos):
             if read.is_unmapped or read.is_secondary or read.is_supplementary or read.is_duplicate:
                 continue
@@ -398,28 +410,31 @@ def count_bc_snp_alleles(
                 sc_counts.reads_skipped_prev_counted[chrom] += 1
                 continue
 
+            vote = votes.get(fragment)
+            paired_end = is_snv and read.is_paired and read.is_read1 != read.is_read2
+            if vote is not None:
+                sc_counts.reads_skipped_prev_counted[chrom] += 1
+                if not paired_end:
+                    continue
+
             seq = read.query_sequence
             if seq is None:
-                sc_counts.reads_skipped_no_sequence[chrom] += 1
+                if vote is None:
+                    sc_counts.reads_skipped_no_sequence[chrom] += 1
                 continue
 
             # Binary search for alignment position
             qpos = find_read_aln_pos(read, pos - 1)
             if qpos is None:
-                sc_counts.reads_skipped_no_aln_pos[chrom] += 1
+                if vote is None:
+                    sc_counts.reads_skipped_no_aln_pos[chrom] += 1
                 continue
 
             try:
-                if seq[qpos] == ref:
-                    sc_counts.ref_count[(idx, bc_dict[read_bc])] += 1
-                elif seq[qpos] == alt:
-                    sc_counts.alt_count[(idx, bc_dict[read_bc])] += 1
-                else:
-                    sc_counts.other_count[(idx, bc_dict[read_bc])] += 1
-
+                base = seq[qpos]
             except (TypeError, IndexError) as e:
-                # Narrow exception handling: only catch sequence access errors
-                # Log the actual exception for debugging unexpected errors
+                if vote is not None:
+                    continue
                 sc_counts.reads_skipped_seq_error[chrom] += 1
                 logger.debug(
                     "Skipping read %s: sequence access error at %s:%d (qpos=%s): %s",
@@ -430,10 +445,29 @@ def count_bc_snp_alleles(
                     e,
                 )
                 continue
+
+            if vote is None:
+                vote = votes[fragment] = _FragmentVote(read_bc, base)
+            if paired_end:
+                if read.is_read1 and vote.read1 is None:
+                    vote.read1 = base
+                elif read.is_read2 and vote.read2 is None:
+                    vote.read2 = base
+
+        for fragment, vote in votes.items():
+            # A REF/ALT conflict consumes the fragment even without a count.
+            read_set.add(fragment)
+            if ref != alt and (vote.read1, vote.read2) in ((ref, alt), (alt, ref)):
+                continue
+            key = (idx, fragment[0])
+            if vote.first == ref:
+                sc_counts.ref_count[key] += 1
+            elif vote.first == alt:
+                sc_counts.alt_count[key] += 1
             else:
-                read_set.add(fragment)
-                bc_set.add(read_bc)
-                sc_counts.reads_counted[chrom] += 1
+                sc_counts.other_count[key] += 1
+            bc_set.add(vote.barcode)
+            sc_counts.reads_counted[chrom] += 1
 
         sc_counts.num_snps[chrom] += 1  # Put here in case of error
     sc_counts.num_barcodes[chrom] = len(bc_set)  # Add unique barcodes

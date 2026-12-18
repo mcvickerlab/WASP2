@@ -35,6 +35,77 @@ pub(crate) fn extract_wi_wa_call<'a>(record: &'a bam::Record, target_lid: &str) 
     None
 }
 
+#[derive(Clone, Copy)]
+pub(crate) enum Allele {
+    Ref,
+    Alt,
+    Other,
+}
+
+impl Allele {
+    pub(crate) fn certified(call: &str) -> Self {
+        if call == "REF" {
+            Self::Ref
+        } else {
+            Self::Alt
+        }
+    }
+
+    pub(crate) fn classify(base: &[u8], reference: &str, alternate: &str) -> Self {
+        if base == reference.as_bytes() {
+            Self::Ref
+        } else if base == alternate.as_bytes() {
+            Self::Alt
+        } else {
+            Self::Other
+        }
+    }
+
+    pub(crate) fn count(self, totals: &mut (u32, u32, u32)) {
+        match self {
+            Self::Ref => totals.0 += 1,
+            Self::Alt => totals.1 += 1,
+            Self::Other => totals.2 += 1,
+        }
+    }
+}
+
+// Keep the first eligible call unless opposite primary mates contradict each
+// other at this SNV. Repeated records for one end cannot impersonate its mate.
+pub(crate) struct FragmentVote {
+    first: Allele,
+    mates: [Option<Allele>; 2],
+}
+
+impl FragmentVote {
+    pub(crate) fn new(first: Allele) -> Self {
+        Self {
+            first,
+            mates: [None; 2],
+        }
+    }
+
+    pub(crate) fn observe_mate(&mut self, record: &bam::Record, allele: Allele) {
+        if record.is_paired()
+            && record.is_first_in_template() != record.is_last_in_template()
+            && !record.is_unmapped()
+            && !record.is_secondary()
+            && !record.is_supplementary()
+            && !record.is_duplicate()
+        {
+            self.mates[usize::from(record.is_last_in_template())].get_or_insert(allele);
+        }
+    }
+
+    pub(crate) fn resolve(self) -> Option<Allele> {
+        use Allele::{Alt, Ref};
+        match self.mates {
+            [Some(Ref), Some(Alt)] | [Some(Alt), Some(Ref)] => None,
+            _ => Some(self.first),
+        }
+    }
+}
+
 /// BAM allele counter preserving archived Python SNP encounter order.
 #[pyclass]
 pub struct BamCounter {
@@ -434,7 +505,7 @@ impl BamCounter {
         Ok(counts)
     }
 
-    /// SNP order takes priority over BAM order. The first usable base wins.
+    /// SNP order takes priority over BAM order. Resolve mates at the first usable site.
     /// The seen-name set includes mates and persists across all SNPs on a chromosome.
     fn process_chromosome_snps(
         &self,
@@ -459,49 +530,52 @@ impl BamCounter {
                 );
                 break;
             }
-            let mut site_counts = (0u32, 0u32, 0u32);
+            let mut votes: FxHashMap<Vec<u8>, FragmentVote> = FxHashMap::default();
+            let lid = format!(
+                "{chrom}:{}:{}:{}",
+                region.pos, region.ref_allele, region.alt_allele
+            );
+            let debug_limit = debug_sites
+                .get(&(chrom.to_string(), region.pos))
+                .copied()
+                .unwrap_or(0);
             for record in bam.records() {
                 let record = record.map_err(|e| {
                     PyErr::new::<pyo3::exceptions::PyIOError, _>(format!("Failed to read BAM: {e}"))
                 })?;
-                if record_ws_is_zero(&record) {
-                    let lid = format!(
-                        "{}:{}:{}:{}",
-                        chrom, region.pos, region.ref_allele, region.alt_allele
-                    );
-                    if let Some(call_s) = extract_wi_wa_call(&record, &lid) {
-                        if seen_reads.insert(record.qname().to_vec()) {
-                            if call_s == "REF" {
-                                site_counts.0 += 1;
-                            } else {
-                                site_counts.1 += 1;
-                            }
-                        }
-                    }
-                    continue;
-                }
                 if seen_reads.contains(record.qname()) {
                     continue;
                 }
-                if let Some(base) = get_base_at_position(&record, target, min_qual) {
-                    // A skipped, deleted or low-quality base leaves the fragment eligible.
-                    seen_reads.insert(record.qname().to_vec());
-                    if base as u8 == region.ref_allele.as_bytes()[0] {
-                        site_counts.0 += 1;
-                    } else if base as u8 == region.alt_allele.as_bytes()[0] {
-                        site_counts.1 += 1;
-                    } else {
-                        site_counts.2 += 1;
+                let allele = if record_ws_is_zero(&record) {
+                    let Some(call) = extract_wi_wa_call(&record, &lid) else {
+                        continue;
+                    };
+                    Allele::certified(call)
+                } else {
+                    let Some(base) = get_base_at_position(&record, target, min_qual) else {
+                        continue;
+                    };
+                    if votes.len() < debug_limit && !votes.contains_key(record.qname()) {
+                        eprintln!(
+                            "[DEBUG VARIANT] {chrom}:{} read={} -> idx={idx} base={base}",
+                            region.pos,
+                            String::from_utf8_lossy(record.qname())
+                        );
                     }
-                    if let Some(limit) = debug_sites.get(&(chrom.to_string(), region.pos)) {
-                        if site_counts.0 + site_counts.1 + site_counts.2 <= *limit as u32 {
-                            eprintln!(
-                                "[DEBUG VARIANT] {chrom}:{} read={} -> idx={idx} base={base}",
-                                region.pos,
-                                String::from_utf8_lossy(record.qname())
-                            );
-                        }
-                    }
+                    Allele::classify(&[base as u8], &region.ref_allele, &region.alt_allele)
+                };
+                votes
+                    .entry(record.qname().to_vec())
+                    .or_insert_with(|| FragmentVote::new(allele))
+                    .observe_mate(&record, allele);
+            }
+
+            let mut site_counts = (0u32, 0u32, 0u32);
+            for (name, vote) in votes {
+                // Conflicts consume the same first-site assignment as agreements.
+                seen_reads.insert(name);
+                if let Some(allele) = vote.resolve() {
+                    allele.count(&mut site_counts);
                 }
             }
             counts.insert(*idx, site_counts);
@@ -552,7 +626,9 @@ fn get_base_at_position(
         // Check if this is a valid match (not a deletion/insertion)
         if qpos >= 0 && rpos >= 0 && rpos == target_pos as i64 {
             // Optional quality filtering (min_qual=0 means no filtering like WASP2)
-            if min_qual > 0 && qual[qpos as usize] < min_qual {
+            if qpos as usize >= seq.len()
+                || (min_qual > 0 && (qual[qpos as usize] == 255 || qual[qpos as usize] < min_qual))
+            {
                 return None;
             }
 
