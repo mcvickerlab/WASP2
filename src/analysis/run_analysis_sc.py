@@ -102,6 +102,8 @@ def process_adata_inputs(
 
     # Check genotype and phasing input
     if "samples" not in adata.uns_keys():
+        if phased is True:
+            raise ValueError("--phased requires sample genotypes in the count file")
         if sample is not None:
             raise KeyError(f"Sample '{sample}' provided, but no samples found in count data")
 
@@ -127,11 +129,14 @@ def process_adata_inputs(
                 f"Please input a sample from list: {sample_list}"
             )
         else:
-            if not any(i in ["1|0", "0|1", "1/0", "0/1"] for i in adata.var[sample].unique()):
+            if sample not in adata.var:
+                raise ValueError(f"Missing genotype column for sample {sample!r}")
+            heterozygous = adata.var[sample].isin(["1|0", "0|1", "1/0", "0/1"])
+            if not heterozygous.any():
                 raise ValueError(f"Heterozygous genotypes not found for sample: {sample}.")
 
             # Copy (not view) avoids implicit-modification warning downstream.
-            adata = adata[:, adata.var[sample].isin(["1|0", "0|1", "1/0", "0/1"])].copy()
+            adata = adata[:, heterozygous].copy()
             adata.var = adata.var.reset_index(drop=True)
 
             # Have to reindex the regions after filtering GT's
@@ -146,17 +151,20 @@ def process_adata_inputs(
 
                 adata.var["index"] = adata.var.index
 
-    # Check phasing if True or None
+    # Either orientation is sufficient. Only retained heterozygotes contribute.
     if phased is not False:
-        if {"0|1", "1|0"} == set(adata.var[sample].unique()):
-            phased = True
-        else:
-            phased = False
-            warning_msg = (
-                f"Phased model selected for unphased genotypes ({adata.var[sample].unique()}). "
-                "Switching to unphased model"
+        all_phased = set(adata.var[sample].unique()) <= {"0|1", "1|0"}
+        if not all_phased:
+            if phased is True:
+                raise ValueError(
+                    f"--phased requires all heterozygotes for sample {sample!r} to be phased. "
+                    "Use --unphased for mixed or unphased genotypes."
+                )
+            warnings.warn(
+                f"Unphased heterozygotes found for sample {sample!r}. Switching to unphased model.",
+                stacklevel=2,
             )
-            warnings.warn(warning_msg, stacklevel=2)
+        phased = all_phased
 
     # Add groups if barcode mapping provided
     if bc_map is not None:

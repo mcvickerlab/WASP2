@@ -389,6 +389,13 @@ def find_imbalance(
     )
 
 
+_SC_PHASE_HELP = (
+    "By default use phasing when all retained heterozygotes are phased (0|1 or 1|0). "
+    "Mixed or unphased genotypes use the unphased model. "
+    "--phased requires phased genotypes. --unphased ignores phase."
+)
+
+
 @app.command()
 def find_imbalance_sc(
     counts: Annotated[str, typer.Argument(help="Count File")],
@@ -439,7 +446,7 @@ def find_imbalance_sc(
         bool | None,
         typer.Option(
             "--phased/--unphased",
-            help="If genotypes are phased use phasing information to measure imbalance. Otherwise assume all haplotypes are equally likely. Autoparses genotype data by default.",
+            help=_SC_PHASE_HELP,
         ),
     ] = None,
     out_file: Annotated[
@@ -472,17 +479,20 @@ def find_imbalance_sc(
     except (ImportError, ModuleNotFoundError) as error:
         raise typer.BadParameter("Single-cell analysis requires: pip install wasp2") from error
 
-    run_ai_analysis_sc(
-        count_file=counts,
-        bc_map=bc_map,
-        min_count=min,
-        pseudocount=pseudocount,
-        phase=phased,
-        sample=sample,
-        groups=groups,
-        out_file=out_file,
-        z_cutoff=z_cutoff,
-    )
+    try:
+        run_ai_analysis_sc(
+            count_file=counts,
+            bc_map=bc_map,
+            min_count=min,
+            pseudocount=pseudocount,
+            phase=phased,
+            sample=sample,
+            groups=groups,
+            out_file=out_file,
+            z_cutoff=z_cutoff,
+        )
+    except (ValueError, KeyError) as exc:
+        raise typer.BadParameter(str(exc)) from exc
 
 
 @app.command()
@@ -535,7 +545,7 @@ def compare_imbalance(
         bool | None,
         typer.Option(
             "--phased/--unphased",
-            help="If genotypes are phased use phasing information to measure imbalance. Otherwise assume all haplotypes are equally likely. Autoparses genotype data by default.",
+            help=_SC_PHASE_HELP,
         ),
     ] = None,
     out_file: Annotated[
@@ -575,15 +585,18 @@ def compare_imbalance(
     except (ImportError, ModuleNotFoundError) as error:
         raise typer.BadParameter("Single-cell comparison requires: pip install wasp2") from error
 
-    run_ai_comparison(
-        count_file=counts,
-        numeric_policy=numeric_policy.value,
-        bc_map=bc_map,
-        min_count=min,
-        pseudocount=pseudocount,
-        phase=phased,
-        sample=sample,
-        groups=groups,
-        out_file=out_file,
-        z_cutoff=z_cutoff,
-    )
+    try:
+        run_ai_comparison(
+            count_file=counts,
+            numeric_policy=numeric_policy.value,
+            bc_map=bc_map,
+            min_count=min,
+            pseudocount=pseudocount,
+            phase=phased,
+            sample=sample,
+            groups=groups,
+            out_file=out_file,
+            z_cutoff=z_cutoff,
+        )
+    except (ValueError, KeyError) as exc:
+        raise typer.BadParameter(str(exc)) from exc

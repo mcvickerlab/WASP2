@@ -6,6 +6,7 @@ These tests cover statistical compatibility on synthetic counts, not calibration
 """
 
 import json
+import re
 from pathlib import Path
 
 import numpy as np
@@ -103,16 +104,21 @@ def test_automatic_sample_selection_filters_like_explicit_selection(phased):
     [
         (["0|1", "1|0"] * 3, True),
         (["0|1", "1|0", "0/1", "1/0", "0|1", "1|0"], False),
-        (["0|1"] * 6, False),
+        (["0|1"] * 6, True),
+        (["1|0"] * 6, True),
         (["0/1", "1/0"] * 3, False),
     ],
 )
-def test_single_cell_phasing_requires_exact_archived_genotype_set(
+def test_single_cell_phasing_uses_retained_heterozygotes(
     sample, requested_phase, genotypes, expected_phase
 ):
     current = single_cell_counts().T.copy()
     current.var["sample1"] = genotypes
-    if requested_phase is not False and not expected_phase:
+    if requested_phase is True and not expected_phase:
+        with pytest.raises(ValueError, match="--phased"):
+            process_adata_inputs(current, sample=sample, phased=requested_phase)
+        return
+    if requested_phase is None and not expected_phase:
         with pytest.warns(UserWarning, match="Switching to unphased model"):
             prepared = process_adata_inputs(current, sample=sample, phased=requested_phase)
     else:
@@ -128,7 +134,7 @@ def test_mixed_phasing_matches_unphased_archived_inference(sample, mode):
     historical = single_cell_counts()
     historical.obs["sample1"] = ["0|1", "1|0", "0/1", "1/0", "0|1", "1|0"]
     with pytest.warns(UserWarning, match="Switching to unphased model"):
-        prepared = process_adata_inputs(historical.T.copy(), sample=sample, phased=True)
+        prepared = process_adata_inputs(historical.T.copy(), sample=sample, phased=None)
     archive = load_archive()
     reference = {
         "single": archive["as_analysis_sc"].get_imbalance_sc,
@@ -175,6 +181,10 @@ def test_outlier_filtering_matches_archived_feature_reindexing(cutoff):
 def test_missing_genotypes_force_unphased_and_missing_groups_fail(phased):
     current = single_cell_counts().T.copy()
     del current.uns["samples"]
+    if phased is True:
+        with pytest.raises(ValueError, match="--phased"):
+            process_adata_inputs(current.copy(), phased=phased)
+        return
     prepared = process_adata_inputs(current.copy(), phased=phased)
     assert prepared.phased is False
     assert prepared.sample is None
@@ -350,7 +360,7 @@ def test_single_cell_cli_reads_current_count_layout(tmp_path, command):
 
 @pytest.mark.parametrize("command", ["find-imbalance-sc", "compare-imbalance"])
 @pytest.mark.parametrize("explicit_sample", [False, True])
-def test_single_cell_cli_mixed_phasing_selects_unphased_inference(
+def test_single_cell_cli_mixed_phasing_requires_auto_or_unphased(
     tmp_path, command, explicit_sample
 ):
     from analysis.__main__ import app
@@ -360,15 +370,41 @@ def test_single_cell_cli_mixed_phasing_selects_unphased_inference(
     counts, groups = tmp_path / "counts.h5ad", tmp_path / "groups.tsv"
     current.write_h5ad(counts)
     groups.write_text("cell0\tA\ncell1\tA\ncell2\tB\ncell3\tB\n")
-    arguments = [command, str(counts), str(groups), "--phased", "-o", str(tmp_path / "ai.tsv")]
+    arguments = [command, str(counts), str(groups), "-o", str(tmp_path / "ai.tsv")]
     if explicit_sample:
         arguments.extend(["--sample", "sample1"])
+    runner = CliRunner(env={"COLUMNS": "240", "NO_COLOR": "1"})
+    rejected = runner.invoke(app, [*arguments, "--phased"])
+    assert rejected.exit_code == 2
+    assert "--phased" in re.sub(r"\x1b\[[0-9;]*m", "", rejected.output)
+    assert not list(tmp_path.glob("ai_*.tsv"))
     with pytest.warns(UserWarning, match="Switching to unphased model"):
         result = CliRunner().invoke(app, arguments)
     assert result.exit_code == 0, result.output + repr(result.exception)
     files = sorted(tmp_path.glob("ai_*.tsv"))
     assert len(files) == (2 if command == "find-imbalance-sc" else 1)
     assert all(not pd.read_csv(file, sep="\t").empty for file in files)
+
+
+@pytest.mark.parametrize("command", ["find-imbalance-sc", "compare-imbalance"])
+@pytest.mark.parametrize("orientation", ["0|1", "1|0"])
+def test_single_cell_cli_one_orientation_uses_phased_inference(tmp_path, command, orientation):
+    from analysis.__main__ import app
+
+    current = single_cell_counts().T.copy()
+    current.var["sample1"] = orientation
+    counts, groups = tmp_path / "counts.h5ad", tmp_path / "groups.tsv"
+    current.write_h5ad(counts)
+    groups.write_text("cell0\tA\ncell1\tA\ncell2\tB\ncell3\tB\n")
+    outputs = {}
+    for mode, flags in (("auto", []), ("phased", ["--phased"]), ("unphased", ["--unphased"])):
+        args = [command, str(counts), str(groups), *flags, "-o", str(tmp_path / f"{mode}.tsv")]
+        result = CliRunner().invoke(app, args)
+        assert result.exit_code == 0, result.output + repr(result.exception)
+        outputs[mode] = [p.read_bytes() for p in sorted(tmp_path.glob(f"{mode}_*.tsv"))]
+        assert len(outputs[mode]) == (2 if command == "find-imbalance-sc" else 1)
+    assert outputs["auto"] == outputs["phased"]
+    assert outputs["phased"] != outputs["unphased"]
 
 
 @pytest.mark.parametrize("total,narrow", [(65534, True), (65535, False), (65536, False)])
