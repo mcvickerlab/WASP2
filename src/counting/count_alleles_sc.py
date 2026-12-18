@@ -356,9 +356,8 @@ def count_bc_snp_alleles_rust(
 @dataclass
 class _FragmentVote:
     barcode: str
-    first: str
-    read1: str | None = None
-    read2: str | None = None
+    base: str
+    conflict: bool = False
 
 
 def count_bc_snp_alleles(
@@ -388,7 +387,8 @@ def count_bc_snp_alleles(
 
     for idx, pos, ref, alt in snp_list:
         # Defer each first call until both ends can be checked at this site.
-        votes: dict[tuple[int, str | None], _FragmentVote] = {}
+        votes: dict[tuple[int, str, str | None], _FragmentVote] = {}
+        invalid_mates = set()
         is_snv = len(ref) == len(alt) == 1
         for read in bam.fetch(chrom, pos - 1, pos):
             if read.is_unmapped or read.is_secondary or read.is_supplementary or read.is_duplicate:
@@ -405,16 +405,19 @@ def count_bc_snp_alleles(
                 sc_counts.reads_skipped_barcode_no_index[chrom] += 1
                 continue
 
-            fragment = (bc_dict[read_bc], read.query_name)
+            group = read.get_tag("RG") if read.has_tag("RG") else ""
+            fragment = (bc_dict[read_bc], group, read.query_name)
             if fragment in read_set:
                 sc_counts.reads_skipped_prev_counted[chrom] += 1
                 continue
 
+            if is_snv and read.is_paired and read.is_read1 == read.is_read2:
+                invalid_mates.add(fragment)
+                continue
             vote = votes.get(fragment)
-            paired_end = is_snv and read.is_paired and read.is_read1 != read.is_read2
             if vote is not None:
                 sc_counts.reads_skipped_prev_counted[chrom] += 1
-                if not paired_end:
+                if not is_snv:
                     continue
 
             seq = read.query_sequence
@@ -448,21 +451,22 @@ def count_bc_snp_alleles(
 
             if vote is None:
                 vote = votes[fragment] = _FragmentVote(read_bc, base)
-            if paired_end:
-                if read.is_read1 and vote.read1 is None:
-                    vote.read1 = base
-                elif read.is_read2 and vote.read2 is None:
-                    vote.read2 = base
+            elif base in (ref, alt):
+                if vote.base in (ref, alt) and base != vote.base:
+                    vote.conflict = True
+                vote.base = base
 
         for fragment, vote in votes.items():
+            if fragment in invalid_mates:
+                continue
             # A REF/ALT conflict consumes the fragment even without a count.
             read_set.add(fragment)
-            if ref != alt and (vote.read1, vote.read2) in ((ref, alt), (alt, ref)):
+            if vote.conflict:
                 continue
             key = (idx, fragment[0])
-            if vote.first == ref:
+            if vote.base == ref:
                 sc_counts.ref_count[key] += 1
-            elif vote.first == alt:
+            elif vote.base == alt:
                 sc_counts.alt_count[key] += 1
             else:
                 sc_counts.other_count[key] += 1

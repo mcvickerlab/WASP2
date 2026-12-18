@@ -157,6 +157,18 @@ class BamCounter:
     """
 
     def __init__(self, bam_path: str) -> None: ...
+    def count_indels_context(
+        self,
+        sites: list[tuple[str, int, str, str, list[tuple[str, str]]]],
+        min_qual: int = 0,
+        trace: bool = False,
+    ) -> tuple[list[list[int]], list[tuple[int, str, str, str, str]]]: ...
+    def count_direct_fragments(
+        self,
+        sites: list[tuple[str, int, str, str, list[tuple[str, str]]]],
+        barcodes: list[str] | None = None,
+        min_qual: int = 0,
+    ) -> list[tuple[int, int, str, str, str, str]]: ...
     def count_alleles(
         self,
         regions: list[tuple[str, int, str, str]],

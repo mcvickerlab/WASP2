@@ -70,40 +70,41 @@ impl Allele {
     }
 }
 
-// Keep the first eligible call unless opposite primary mates contradict each
-// other at this SNV. Repeated records for one end cannot impersonate its mate.
-pub(crate) struct FragmentVote {
-    first: Allele,
-    mates: [Option<Allele>; 2],
+mod context;
+pub(crate) use context::FragmentVote;
+
+/// Scoped to one chromosome and, for single-cell counting, one barcode.
+/// Untagged reads share the empty read-group namespace.
+pub(crate) type FragmentKey = (String, String);
+
+pub(crate) fn fragment_key(record: &bam::Record) -> PyResult<FragmentKey> {
+    let group = match record.aux(b"RG") {
+        Ok(Aux::String(group)) => group,
+        _ => "",
+    };
+    let name = std::str::from_utf8(record.qname())
+        .map_err(|_| pyo3::exceptions::PyValueError::new_err("invalid fragment identifier"))?;
+    if name.is_empty() || name == "*" {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "missing fragment identifier",
+        ));
+    }
+    Ok((group.to_owned(), name.to_owned()))
 }
 
-impl FragmentVote {
-    pub(crate) fn new(first: Allele) -> Self {
-        Self {
-            first,
-            mates: [None; 2],
-        }
-    }
+/// The paired-end counter needs exactly one end bit on paired records.
+/// Withhold the whole fragment at this target regardless of record order.
+pub(crate) fn invalid_mate_identity(record: &bam::Record) -> bool {
+    record.is_paired() && record.is_first_in_template() == record.is_last_in_template()
+}
 
-    pub(crate) fn observe_mate(&mut self, record: &bam::Record, allele: Allele) {
-        if record.is_paired()
-            && record.is_first_in_template() != record.is_last_in_template()
-            && !record.is_unmapped()
-            && !record.is_secondary()
-            && !record.is_supplementary()
-            && !record.is_duplicate()
-        {
-            self.mates[usize::from(record.is_last_in_template())].get_or_insert(allele);
-        }
-    }
-
-    pub(crate) fn resolve(self) -> Option<Allele> {
-        use Allele::{Alt, Ref};
-        match self.mates {
-            [Some(Ref), Some(Alt)] | [Some(Alt), Some(Ref)] => None,
-            _ => Some(self.first),
-        }
-    }
+/// Direct SNVs use mapped primary alignments. Preserve the existing duplicate
+/// policy for each assay and leave the SNV QC-failure policy unchanged.
+pub(crate) fn snv_eligible(record: &bam::Record, single_cell: bool) -> bool {
+    !record.is_unmapped()
+        && !record.is_secondary()
+        && !record.is_supplementary()
+        && !(single_cell && record.is_duplicate())
 }
 
 /// BAM allele counter preserving archived Python SNP encounter order.
@@ -142,6 +143,54 @@ impl BamCounter {
         }
 
         Ok(BamCounter { bam_path })
+    }
+
+    /// Direct, fragment-level evidence on a common reference alignment.
+    /// Each site is (chrom, POS1, REF, ALT, [(left, right), ...]).
+    /// Pass flanks with the focal allele removed. Both alleles are evaluated
+    /// on every background. No certificate, phased focal label or truth tag is read.
+    /// Returns per-site counts (REF, ALT, AMBIGUOUS, OTHER, INSUFFICIENT)
+    /// and optional rows (site index, read group, query name, state, reason).
+    #[pyo3(signature = (sites, min_qual=0, trace=false))]
+    fn count_indels_context(
+        &self,
+        py: Python<'_>,
+        sites: Vec<context::Site>,
+        min_qual: u8,
+        trace: bool,
+    ) -> PyResult<context::ResultRows> {
+        py.detach(|| context::count(&self.bam_path, sites, min_qual, trace))
+    }
+
+    /// Direct evidence from ordinary alignments, once per locus and fragment.
+    /// An optional cell whitelist adds CB to the fragment key (no UMI collapse).
+    #[pyo3(signature = (sites, barcodes=None, min_qual=0))]
+    fn count_direct_fragments(
+        &self,
+        py: Python<'_>,
+        sites: Vec<context::Site>,
+        barcodes: Option<Vec<String>>,
+        min_qual: u8,
+    ) -> PyResult<Vec<context::CellVote>> {
+        let cells = barcodes
+            .map(|barcodes| {
+                let mut cells = std::collections::HashMap::new();
+                for (i, cb) in barcodes.into_iter().enumerate() {
+                    if cb.trim().is_empty() || cells.insert(cb, i).is_some() {
+                        return Err(pyo3::exceptions::PyValueError::new_err(
+                            "empty or duplicate barcode",
+                        ));
+                    }
+                }
+                if cells.is_empty() {
+                    return Err(pyo3::exceptions::PyValueError::new_err(
+                        "empty barcode whitelist",
+                    ));
+                }
+                Ok(cells)
+            })
+            .transpose()?;
+        py.detach(|| context::fragments(&self.bam_path, sites, min_qual, cells.as_ref()))
     }
 
     /// Count alleles at variant positions (SNPs and INDELs).
@@ -506,7 +555,7 @@ impl BamCounter {
     }
 
     /// SNP order takes priority over BAM order. Resolve mates at the first usable site.
-    /// The seen-name set includes mates and persists across all SNPs on a chromosome.
+    /// The seen-fragment set includes mates and persists across all SNPs on a chromosome.
     fn process_chromosome_snps(
         &self,
         chrom: &str,
@@ -517,7 +566,7 @@ impl BamCounter {
         let mut bam = bam::IndexedReader::from_path(&self.bam_path).map_err(|e| {
             PyErr::new::<pyo3::exceptions::PyIOError, _>(format!("Failed to open BAM: {e}"))
         })?;
-        let mut seen_reads: FxHashSet<Vec<u8>> = FxHashSet::default();
+        let mut seen_reads: FxHashSet<FragmentKey> = FxHashSet::default();
         let mut counts = FxHashMap::default();
         for (idx, region) in regions {
             let target = region.pos.checked_sub(1).ok_or_else(|| {
@@ -530,7 +579,7 @@ impl BamCounter {
                 );
                 break;
             }
-            let mut votes: FxHashMap<Vec<u8>, FragmentVote> = FxHashMap::default();
+            let mut votes: FxHashMap<FragmentKey, FragmentVote> = FxHashMap::default();
             let lid = format!(
                 "{chrom}:{}:{}:{}",
                 region.pos, region.ref_allele, region.alt_allele
@@ -543,7 +592,15 @@ impl BamCounter {
                 let record = record.map_err(|e| {
                     PyErr::new::<pyo3::exceptions::PyIOError, _>(format!("Failed to read BAM: {e}"))
                 })?;
-                if seen_reads.contains(record.qname()) {
+                if !snv_eligible(&record, false) {
+                    continue;
+                }
+                let key = fragment_key(&record)?;
+                if seen_reads.contains(&key) {
+                    continue;
+                }
+                if invalid_mate_identity(&record) {
+                    votes.insert(key, FragmentVote::invalid_mate());
                     continue;
                 }
                 let allele = if record_ws_is_zero(&record) {
@@ -555,7 +612,7 @@ impl BamCounter {
                     let Some(base) = get_base_at_position(&record, target, min_qual) else {
                         continue;
                     };
-                    if votes.len() < debug_limit && !votes.contains_key(record.qname()) {
+                    if votes.len() < debug_limit && !votes.contains_key(&key) {
                         eprintln!(
                             "[DEBUG VARIANT] {chrom}:{} read={} -> idx={idx} base={base}",
                             region.pos,
@@ -565,13 +622,16 @@ impl BamCounter {
                     Allele::classify(&[base as u8], &region.ref_allele, &region.alt_allele)
                 };
                 votes
-                    .entry(record.qname().to_vec())
-                    .or_insert_with(|| FragmentVote::new(allele))
-                    .observe_mate(&record, allele);
+                    .entry(key)
+                    .and_modify(|vote| vote.observe(allele))
+                    .or_insert_with(|| FragmentVote::new(allele));
             }
 
             let mut site_counts = (0u32, 0u32, 0u32);
             for (name, vote) in votes {
+                if vote.has_invalid_mate() {
+                    continue;
+                }
                 // Conflicts consume the same first-site assignment as agreements.
                 seen_reads.insert(name);
                 if let Some(allele) = vote.resolve() {
