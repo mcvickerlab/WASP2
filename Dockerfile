@@ -1,21 +1,34 @@
 # syntax=docker/dockerfile:1
-# WASP2 Multi-stage Dockerfile
-# Builds Rust extension and packages for Nextflow DSL2 modules
-# Uses cargo-chef for Rust dependency caching and BuildKit cache mounts
+# WASP2 Multi-stage Dockerfile (Wolfi / Chainguard glibc)
+# Preserves exact scientific dependency versions (Python 3.13, Rust 1.88, HTSlib/Samtools/BCFtools 1.25,
+# pysam 0.24.1 + HTSlib/Samtools 1.24.1, Bowtie2 2.5.5, bedtools 2.31.1, bwa 0.7.18) on glibc
+# under unchanged Release security gates (0 CRITICAL, 0 HIGH, no ignore-unfixed).
 
 # ============================================================================
-# Stage 1: Install cargo-chef
+# Stage 1: Install cargo-chef (Wolfi glibc + pinned Rust 1.88)
 # ============================================================================
-FROM rust:1.88-trixie@sha256:f2a17efbe58b00470be6e73dbea79705a789ee20ee8de2dcdaf73c0c6091f1db AS chef
-RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
-    && rm -rf /var/lib/apt/lists/* \
+FROM cgr.dev/chainguard/wolfi-base@sha256:349d1adbd25aa286f696c7b98fecf82e61949dffb6bc10f408958125ef678464 AS chef
+# RUN includes in-scope build arguments in its cache key. CI uses one UTC
+# date for the build and its matching builder scan, including scheduled runs.
+ARG DEBIAN_REFRESH
+ENV CARGO_BUILD_JOBS=2
+RUN apk update && apk upgrade --no-cache \
+    && apk add --no-cache \
+        rust-1.88 \
+        build-base \
+        ca-certificates \
+        curl \
+        bzip2 \
+        bash \
+    && rustc --version && cargo --version \
     && cargo install cargo-chef --version 0.1.77 --locked
 WORKDIR /build
 
 # ============================================================================
-# Stage 2: Plan — generate dependency recipe (only depends on Cargo.toml/lock)
+# Stage 2: Plan — generate dependency recipe
 # ============================================================================
 FROM chef AS planner
+RUN apk add --no-cache coreutils
 COPY scripts/prepare_remediated_hts_sys.sh /tmp/prepare_remediated_hts_sys.sh
 RUN bash /tmp/prepare_remediated_hts_sys.sh /opt/wasp2/hts-sys-1.23.3
 WORKDIR /build/rust
@@ -29,23 +42,30 @@ RUN printf '\n[patch.crates-io]\nhts-sys = { path = "/opt/wasp2/hts-sys-1.23.3" 
 # Stage 3: Cook + Build — compile deps (cached), then compile source
 # ============================================================================
 FROM chef AS rust-builder
-
-# Install build dependencies
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    python3-dev \
-    python3-pip \
-    libclang-dev \
-    libbz2-dev \
-    liblzma-dev \
-    zlib1g-dev \
-    pkg-config \
+RUN apk update && apk add --no-cache \
+    python-3.13 \
+    python-3.13-dev \
+    py3.13-pip \
+    clang \
+    bzip2-dev \
+    xz-dev \
+    zlib-dev \
+    pkgconf \
     cmake \
-    && rm -rf /var/lib/apt/lists/*
+    && ln -sf /usr/bin/python3.13 /usr/local/bin/python3 \
+    && ln -sf /usr/bin/python3.13 /usr/local/bin/python \
+    && libclang_so=$(find /usr/lib -maxdepth 3 \( -type f -o -type l \) -name 'libclang.so*' | sort | head -n 1) \
+    && test -n "$libclang_so" \
+    && test -r "$libclang_so" \
+    && libclang_dir=$(dirname "$libclang_so") \
+    && test -d "$libclang_dir" \
+    && mkdir -p /opt/wasp2 \
+    && ln -sfn "$libclang_dir" /opt/wasp2/libclang \
+    && ls /opt/wasp2/libclang/libclang.so* >/dev/null
+ENV LIBCLANG_PATH=/opt/wasp2/libclang
 
-# Install maturin (before source copy so this layer is cached)
-RUN pip3 install --break-system-packages --no-cache-dir "maturin==1.14.1"
+RUN python3 -m pip install --break-system-packages --no-cache-dir "maturin==1.14.1"
 
-# Cook dependencies — this layer only rebuilds when Cargo.toml/lock changes
 COPY --from=planner /opt/wasp2/hts-sys-1.23.3 /opt/wasp2/hts-sys-1.23.3
 WORKDIR /build/rust
 COPY --from=planner /build/recipe.json /build/recipe.json
@@ -55,7 +75,6 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/build/rust/target \
     cargo chef cook --release --locked --recipe-path /build/recipe.json
 
-# Copy full source and build wheel against remediated hts-sys (HTSlib 1.23.3)
 WORKDIR /build
 COPY rust/ rust/
 COPY --from=planner /build/rust/Cargo.toml /build/rust/Cargo.lock /build/rust/
@@ -70,32 +89,58 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     maturin build --release --locked -m rust/Cargo.toml -o /wheels
 
 # ============================================================================
-# Stage 4: Patched command-line HTS tools and remediated pysam wheel
+# Stage 4: Patched command-line HTS/bio tools and remediated pysam wheel
 # ============================================================================
-FROM python:3.13-slim-trixie@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7 AS hts-tools-builder
-RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
-    && apt-get install -y --no-install-recommends \
-    build-essential bzip2 ca-certificates curl pkg-config \
-    libbz2-dev liblzma-dev zlib1g-dev libcurl4-openssl-dev libssl-dev \
-    libdeflate-dev libncurses-dev libgsl-dev \
-    && rm -rf /var/lib/apt/lists/* \
-    && pip install --no-cache-dir cython setuptools wheel
+FROM cgr.dev/chainguard/wolfi-base@sha256:349d1adbd25aa286f696c7b98fecf82e61949dffb6bc10f408958125ef678464 AS hts-tools-builder
+ARG DEBIAN_REFRESH
+ENV MAKE_JOBS=2
+RUN apk update && apk upgrade --no-cache \
+    && apk add --no-cache \
+        python-3.13 \
+        python-3.13-dev \
+        py3.13-pip \
+        build-base \
+        bzip2 \
+        ca-certificates \
+        curl \
+        pkgconf \
+        bzip2-dev \
+        xz-dev \
+        zlib-dev \
+        curl-dev \
+        openssl-dev \
+        libdeflate-dev \
+        ncurses-dev \
+        gsl-dev \
+        bash \
+        unzip \
+        coreutils \
+        grep \
+        autoconf \
+        automake \
+        posix-libc-utils \
+    && ln -sf /usr/bin/python3.13 /usr/local/bin/python3 \
+    && ln -sf /usr/bin/python3.13 /usr/local/bin/python \
+    && python3 -m pip install --break-system-packages --no-cache-dir cython setuptools wheel
 COPY scripts/install_bowtie2_release.py /tmp/install_bowtie2_release.py
 RUN python3 /tmp/install_bowtie2_release.py /opt/wasp2/bowtie2
 COPY scripts/build_hts_tools.sh /tmp/build_hts_tools.sh
 RUN bash /tmp/build_hts_tools.sh
+COPY scripts/build_bio_tools.sh /tmp/build_bio_tools.sh
+RUN bash /tmp/build_bio_tools.sh
 COPY scripts/build_remediated_pysam.sh /tmp/build_remediated_pysam.sh
 RUN bash /tmp/build_remediated_pysam.sh /opt/wasp2/wheels
 
 # ============================================================================
-# Stage 5: Runtime image
+# Stage 5: Runtime image (Wolfi glibc minimal)
 # ============================================================================
-FROM python:3.13-slim-trixie@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7
+FROM cgr.dev/chainguard/wolfi-base@sha256:349d1adbd25aa286f696c7b98fecf82e61949dffb6bc10f408958125ef678464
 
 # Version: keep in sync with rust/Cargo.toml (single source of truth)
 # Run scripts/check-version-consistency.sh to verify
 ARG VERSION=1.5.0
 ARG REVISION=unknown
+ARG DEBIAN_REFRESH
 
 LABEL org.opencontainers.image.source="https://github.com/mcvickerlab/WASP2"
 LABEL org.opencontainers.image.description="WASP2: Allele-specific analysis of NGS data with Rust acceleration"
@@ -106,77 +151,65 @@ LABEL org.opencontainers.image.version="${VERSION}"
 LABEL org.opencontainers.image.revision="${REVISION}"
 LABEL maintainer="Jeff Jaureguy <jeffpjaureguy@gmail.com>"
 
-# Install runtime deps + temporary build deps for pybedtools C++ extension
-# Combined into one RUN to minimize layers; build tools purged at the end
-RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get upgrade -y \
-    && apt-get install -y --no-install-recommends \
-    # PID 1 init for proper signal handling (Nextflow/HPC)
-    tini \
-    # Bioinformatics tools
-    bedtools \
-    bwa \
-    # Dependencies for the separately built HTS tools
-    libbz2-1.0 \
-    liblzma5 \
-    zlib1g \
-    libcurl4t64 \
-    libssl3t64 \
-    libdeflate0 \
-    libncursesw6 \
-    libgsl28 \
-    libgslcblas0 \
-    perl \
-    # Procps for ps command (Nextflow needs it)
-    procps \
-    # Temporary: build tools for pybedtools C++ extension
-    g++ \
-    zlib1g-dev \
-    && rm -rf /var/lib/apt/lists/*
+# Install permanent runtime dependencies only
+RUN apk update && apk upgrade --no-cache \
+    && apk add --no-cache \
+        python-3.13 \
+        tini \
+        libbz2-1 \
+        xz \
+        zlib \
+        libcurl-openssl4 \
+        libdeflate-libs \
+        ncurses \
+        gsl \
+        perl \
+        procps \
+        libstdc++ \
+        bash \
+        shadow \
+    && mkdir -p /usr/local/bin \
+    && ln -sf /usr/bin/python3.13 /usr/local/bin/python3 \
+    && ln -sf /usr/bin/python3.13 /usr/local/bin/python
 
 COPY --from=hts-tools-builder /opt/wasp2/hts-tools/ /opt/wasp2/hts-tools/
 COPY --from=hts-tools-builder /opt/wasp2/native-sources.json /opt/wasp2/native-sources.json
 COPY --from=hts-tools-builder /opt/wasp2/bowtie2/ /opt/wasp2/bowtie2/
-ENV PATH="/opt/wasp2/bowtie2/bin:/opt/wasp2/hts-tools/bin:${PATH}"
+ENV PATH="/opt/wasp2/bowtie2/bin:/opt/wasp2/hts-tools/bin:/usr/local/bin:${PATH}"
 RUN printf '%s\n' /opt/wasp2/hts-tools/lib > /etc/ld.so.conf.d/wasp2-hts.conf \
     && ldconfig
 
-# Copy remediated pysam and wasp2 wheels from builders and install, then purge build tools
+# Install remediated pysam and wasp2 wheels with temporary build tools in a single layer
 COPY --from=hts-tools-builder /opt/wasp2/wheels/*.whl /tmp/
 COPY --from=rust-builder /wheels/*.whl /tmp/
 RUN --mount=type=cache,target=/root/.cache/pip \
-    pip install --no-deps /tmp/pysam-*.whl \
-    && for wheel in /tmp/wasp2-*.whl; do pip install "${wheel}[export]" || exit; done \
+    apk add --no-cache build-base zlib-dev python-3.13-dev py3.13-pip \
+    && python3 -m pip install --break-system-packages --no-deps /tmp/pysam-*.whl \
+    && for wheel in /tmp/wasp2-*.whl; do CFLAGS="-std=gnu17" python3 -m pip install --break-system-packages "${wheel}[export]" || exit; done \
     && python3 -c 'import pysam.version as v; assert v.__htslib_version__ == "1.24.1" and v.__samtools_version__ == "1.24.1", (v.__htslib_version__, v.__samtools_version__)' \
-    # Runtime dependencies do not require pip, setuptools, or vendored build helpers
-    # (python -m venv still bootstraps pip on demand from stdlib ensurepip).
-    && python3 -m pip uninstall -y setuptools pip \
+    && { python3 -m pip uninstall --break-system-packages -y setuptools pip || true; } \
     && rm -rf /tmp/*.whl \
-    && apt-get purge -y --auto-remove g++ zlib1g-dev \
-    && rm -rf /var/lib/apt/lists/* \
+    && apk del --no-cache build-base zlib-dev python-3.13-dev py3.13-pip \
     && ! command -v g++
 
 WORKDIR /app
 
-# Verify non-Python tools are available (Python tools skipped during build
-# because Polars uses AVX2 instructions that fail under QEMU emulation
-# on ARM64 CI runners building linux/amd64 images)
 RUN samtools --version && bcftools --version && bedtools --version \
     && samtools --version | grep -Fx 'samtools 1.25' \
     && samtools --version | grep -Fx 'Using htslib 1.25' \
     && bcftools --version | grep -Fx 'bcftools 1.25' \
     && bcftools --version | grep -Fx 'Using htslib 1.25' \
     && tabix --version | grep -Fx 'tabix (htslib) 1.25' \
-    && bcftools plugin --list | grep -Fx fill-tags
+    && bcftools plugin --list | grep -Fx fill-tags \
+    && bedtools --version | grep -F 'v2.31.1' \
+    && (bwa 2>&1 || true) | grep -F 'Version: 0.7.18'
 
-# Create non-root user for security
 RUN groupadd -g 1000 wasp2 && \
     useradd -u 1000 -g wasp2 -m -s /sbin/nologin wasp2 && \
     mkdir -p /data && chown wasp2:wasp2 /data
 
-# Switch to non-root user
 USER wasp2
 
-# Bundle test data and smoke test for container validation (~300K)
 COPY --chown=wasp2:wasp2 tests/shared_data/chr_test.fa \
      tests/shared_data/chr_test.fa.fai \
      tests/shared_data/variants.vcf \
@@ -190,19 +223,14 @@ COPY --chown=wasp2:wasp2 tests/shared_data/chr_test.fa \
 COPY --chown=wasp2:wasp2 scripts/container_smoke_test.sh \
      scripts/native_sbom.py /opt/wasp2/scripts/
 
-# Prevent Python from writing bytecode and ensure output is unbuffered
 ENV WASP2_TEST_EXPORTS=1 \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1
 
-# Set working directory for Nextflow
 WORKDIR /data
 
-# Health check
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
     CMD wasp2-count --version || exit 1
 
 ENTRYPOINT ["tini", "--"]
-
-# Default command
 CMD ["wasp2-count", "--help"]

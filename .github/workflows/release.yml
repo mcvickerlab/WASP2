@@ -516,6 +516,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069  # v4.4.1
+      - name: Set Debian package cache date
+        id: debian
+        run: echo "date=$(date -u +%F)" >> "$GITHUB_OUTPUT"
       - name: Build local release image
         id: build_image
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc  # v7.4.0
@@ -525,6 +528,7 @@ jobs:
           platforms: ${{ matrix.platform }}
           tags: wasp2:release-smoke-${{ matrix.tag }}
           build-args: |
+            DEBIAN_REFRESH=${{ steps.debian.outputs.date }}
             VERSION=${{ needs.validate.outputs.version }}
             REVISION=${{ github.sha }}
           cache-from: type=gha,scope=release-${{ matrix.tag }}
@@ -562,6 +566,7 @@ jobs:
           load: true
           platforms: ${{ matrix.platform }}
           tags: wasp2:builder-scan
+          build-args: DEBIAN_REFRESH=${{ steps.debian.outputs.date }}
           cache-from: type=gha,scope=release-${{ matrix.tag }}
       - name: Scan build dependency vulnerabilities
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
