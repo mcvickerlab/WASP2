@@ -52,12 +52,9 @@ class WaspDataFiles:
         if self.samples is None:
             self.is_phased = False  # No phasing without a sample selection.
 
-        # Check if variant file is phased (only works for VCF/BCF, not PGEN)
-        if (
-            self.is_phased is None
-            and self.samples
-            and (len(self.samples) > 1 or not single_sample_snv)
-        ):
+        # SNV mapping checks selected calls during conversion. A file prefix
+        # may contain unrelated sites or homozygotes with no phase information.
+        if self.is_phased is None and self.samples and not single_sample_snv:
             variant_path = Path(self.variant_file)
             suffix = variant_path.suffix.lower()
             if suffix in (".vcf", ".bcf") or str(variant_path).lower().endswith(".vcf.gz"):

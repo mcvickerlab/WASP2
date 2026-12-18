@@ -324,6 +324,14 @@ fn remap_all_chromosomes_single(
     Ok((stats.pairs_processed, stats.haplotypes_generated))
 }
 
+fn multi_sample_bed_error(error: anyhow::Error) -> PyErr {
+    if error.is::<multi_sample::ConflictingGenotypes>() {
+        PyValueError::new_err(error.to_string())
+    } else {
+        PyRuntimeError::new_err(format!("Failed to parse multi-sample BED: {error}"))
+    }
+}
+
 #[pyfunction]
 #[pyo3(signature = (bam_path, intersect_bed, chrom, out_fq, num_samples, max_seqs=64))]
 fn remap_chromosome_multi_single(
@@ -335,7 +343,7 @@ fn remap_chromosome_multi_single(
     max_seqs: usize,
 ) -> PyResult<(usize, usize)> {
     let variants = multi_sample::parse_intersect_bed_multi(intersect_bed, num_samples)
-        .map_err(|e| PyRuntimeError::new_err(format!("Failed to parse multi-sample BED: {e}")))?;
+        .map_err(multi_sample_bed_error)?;
     let stats = multi_sample::swap_alleles_for_chrom_multi_single(
         bam_path, &variants, chrom, out_fq, max_seqs,
     )
@@ -1362,6 +1370,19 @@ fn single_sample_snv_bed(
 }
 
 #[pyfunction]
+fn multi_sample_snv_bed(
+    vcf_path: &str,
+    bed_path: &str,
+    samples: Vec<String>,
+    biallelic_only: bool,
+) -> PyResult<()> {
+    let selected: Vec<_> = samples.iter().map(String::as_str).collect();
+    snv_phase::export_selected(vcf_path, bed_path, &selected, Some(true), biallelic_only)
+        .map(|_| ())
+        .map_err(|e| PyValueError::new_err(format!("{e:#}")))
+}
+
+#[pyfunction]
 #[pyo3(signature = (vcf_path, bed_path, samples=None, het_only=true, include_indels=false, max_indel_len=10, include_genotypes=true, biallelic_only=true))]
 fn vcf_to_bed_py(
     vcf_path: &str,
@@ -1422,7 +1443,7 @@ fn parse_intersect_bed_multi(
     use pyo3::types::{PyDict, PyList};
 
     let variants = multi_sample::parse_intersect_bed_multi(intersect_bed, num_samples)
-        .map_err(|e| PyRuntimeError::new_err(format!("Failed to parse multi-sample BED: {e}")))?;
+        .map_err(multi_sample_bed_error)?;
 
     // Convert to Python dict
     let py_dict = PyDict::new(py);
@@ -1502,7 +1523,7 @@ fn remap_chromosome_multi(
 ) -> PyResult<(usize, usize)> {
     // Parse multi-sample intersection file
     let variants = multi_sample::parse_intersect_bed_multi(intersect_bed, num_samples)
-        .map_err(|e| PyRuntimeError::new_err(format!("Failed to parse multi-sample BED: {e}")))?;
+        .map_err(multi_sample_bed_error)?;
 
     // Process chromosome
     let stats = multi_sample::swap_alleles_for_chrom_multi(
@@ -1597,6 +1618,7 @@ fn wasp2_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
 
     // VCF/BCF to BED conversion using noodles (5-6x faster than bcftools)
     m.add_function(wrap_pyfunction!(single_sample_snv_bed, m)?)?;
+    m.add_function(wrap_pyfunction!(multi_sample_snv_bed, m)?)?;
     m.add_function(wrap_pyfunction!(vcf_to_bed_py, m)?)?;
 
     // Remapping module - parser (IMPLEMENTED)
