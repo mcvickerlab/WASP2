@@ -3,7 +3,7 @@
 
 .PHONY: all build install test test-quick test-sanity lint format clean help
 .PHONY: download-sanity-data sanity-data-local rust-build rust-test
-.PHONY: test-mapping-parity
+.PHONY: test-mapping-parity test-sanity-verified
 
 # Configuration
 PYTHON ?= python
@@ -79,6 +79,11 @@ test-integration:  ## Run integration tests
 
 test-sanity:  ## Run sanity tests with real chr21 data
 	$(PYTEST) $(TESTS_DIR)/sanity -v --tb=short -x
+
+test-sanity-verified:  ## Verify and test the private HG00731 reconstruction
+	@test -n "$$WASP2_SANITY_DATA_DIR" || { echo "Set WASP2_SANITY_DATA_DIR to the private fixture directory" >&2; exit 1; }
+	$(PYTHON) scripts/verify_sanity_fixture.py "$$WASP2_SANITY_DATA_DIR"
+	$(PYTHON) -m pytest $(TESTS_DIR)/sanity $(TESTS_DIR)/test_rust_python_counting_parity.py -ra
 
 test-all:  ## Run all tests including sanity and slow tests
 	$(PYTEST) $(TESTS_DIR) -v --tb=short \

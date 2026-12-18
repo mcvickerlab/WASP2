@@ -156,7 +156,7 @@ class TestFastqGeneration:
             threads=1,
             compression_threads=1,
             compress_output=False,
-            indel_mode=True,
+            indel_mode=False,
         )
 
         # Extract read names from generated FASTQ
@@ -222,7 +222,7 @@ class TestFastqGeneration:
             threads=1,
             compression_threads=1,
             compress_output=False,
-            indel_mode=True,
+            indel_mode=False,
         )
 
         # Count reads in each file
@@ -352,7 +352,7 @@ class TestPipelineIntegration:
             threads=1,
             compression_threads=1,
             compress_output=False,
-            indel_mode=True,
+            indel_mode=False,
         )
 
         assert stats["total_reads"] > 0

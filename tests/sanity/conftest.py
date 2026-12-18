@@ -55,7 +55,7 @@ def pytest_configure(config: pytest.Config) -> None:
 
 def is_sanity_data_available() -> bool:
     """Check if all sanity data files are present."""
-    return all((SANITY_DATA_DIR / f).exists() for f in SANITY_FILES)
+    return all((SANITY_DATA_DIR / f).is_file() for f in SANITY_FILES)
 
 
 def download_sanity_data(
@@ -178,9 +178,12 @@ def download_sanity_data(
 def sanity_data_dir() -> Path:
     """Return path to sanity test data directory.
 
-    Skips test if data is not available.
+    Skip only when no directory was explicitly requested.
     """
     if not is_sanity_data_available():
+        if "WASP2_SANITY_DATA_DIR" in os.environ:
+            missing = [name for name in SANITY_FILES if not (SANITY_DATA_DIR / name).is_file()]
+            pytest.fail(f"Incomplete sanity data in {SANITY_DATA_DIR}: {', '.join(missing)}")
         pytest.skip(
             "Sanity data not available. Run 'make download-sanity-data' "
             "after configuring a reviewed archive URL and SHA-256."

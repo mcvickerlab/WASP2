@@ -6,6 +6,7 @@ count_snp_alleles function is loaded, avoiding unrelated legacy imports.
 """
 
 import ast
+import os
 from pathlib import Path
 
 import pysam
@@ -13,7 +14,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 SHARED_DATA = ROOT / "tests" / "shared_data"
-SANITY_DATA = ROOT / "tests" / "sanity" / "data"
+SANITY_DATA = Path(os.environ.get("WASP2_SANITY_DATA_DIR", ROOT / "tests" / "sanity" / "data"))
 
 
 # ---------------------------------------------------------------------------
@@ -152,7 +153,9 @@ class TestCountingParitySanity:
 
     @pytest.fixture
     def sanity_data(self):
-        if not SANITY_DATA.exists() or not (SANITY_DATA / "chr21.bam").exists():
+        if not (SANITY_DATA / "chr21.bam").is_file():
+            if "WASP2_SANITY_DATA_DIR" in os.environ:
+                pytest.fail(f"Missing chr21.bam in {SANITY_DATA}")
             pytest.skip("Sanity test data not available (run 'make download-sanity-data')")
         return {
             "bam": SANITY_DATA / "chr21.bam",
