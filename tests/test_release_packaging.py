@@ -333,7 +333,7 @@ def test_every_external_release_job_requires_publication_gate():
 def test_release_pull_requests_cannot_skip_metadata_or_test_only_changes():
     workflow = (ROOT / ".github/workflows/release.yml").read_text()
     trigger = workflow.split("  pull_request:\n", 1)[1].split("\nconcurrency:", 1)[0]
-    assert "branches: [master, dev]" in trigger
+    assert "branches: [master]" in trigger
     assert "paths:" not in trigger and "paths-ignore:" not in trigger
 
 
