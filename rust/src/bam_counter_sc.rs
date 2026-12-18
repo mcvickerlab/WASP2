@@ -18,7 +18,7 @@ use crate::cigar_utils::find_query_position;
 /// `src/counting/count_alleles_sc.py`.
 ///
 /// Parity invariants (must hold vs. the Python reference):
-///   * per-chromosome qname dedup (a read is counted at most once per chromosome)
+///   * a query name contributes at most once per cell and chromosome
 ///   * each read is assigned to the EARLIEST-overlap SNP by encounter index
 ///   * SNP single-base classification via `record.seq()[qpos]` (A/C/G/T/N)
 ///   * barcode read from the `CB` aux tag; reads with no CB are skipped
@@ -236,26 +236,16 @@ impl BamCounterSC {
     /// (`src/counting/count_alleles_sc.py`):
     ///
     /// ```text
-    /// read_set = set()                       # global across this chromosome
-    /// for idx, pos, ref, alt in snp_list:    # SNP-major, INPUT ORDER
-    ///     for read in bam.fetch(chrom, pos-1, pos):   # narrow 1bp window
-    ///         if read.query_name in read_set: continue
-    ///         read_bc = read.get_tag("CB") else continue
-    ///         if read_bc not in bc_dict: continue
-    ///         qpos = find_read_aln_pos(read, pos-1)   # matches_only semantics
-    ///         if qpos is None: continue               # NO read_set insert (deletion case)
-    ///         base = seq[qpos]
-    ///         classify ref/alt/other; counts[(idx, bc)] += 1
-    ///         read_set.add(read.query_name)           # mark seen ONLY after success
+    /// for variant in input_order:
+    ///     for read in eligible_alignments(variant):
+    ///         cell = lookup_barcode(read)
+    ///         if cell is None or read.query_name in seen[cell]: continue
+    ///         if classify_and_count(read, variant, cell):
+    ///             seen[cell].add(read.query_name)
     /// ```
     ///
-    /// Because the SNP loop is in input order and a qname is added to `read_set`
-    /// only after a successful classification, each qname is assigned to the
-    /// EARLIEST classifiable SNP across all of its alignments — identical to
-    /// Python. The earlier read-major scan + per-qname best-map is no longer
-    /// needed and is removed. Crucially, when `find_query_position` returns
-    /// `None` (deletion / non-match), we `continue` WITHOUT inserting the qname
-    /// into `seen`, so a later SNP can still classify it (byte-identity).
+    /// Each fragment votes at its first classifiable site in input order.
+    /// A deletion or missing base leaves the fragment available for later sites.
     ///
     /// Returns a map keyed by (snp_idx, bc_idx) -> (ref, alt, other).
     fn process_chromosome_reads(
@@ -290,8 +280,7 @@ impl BamCounterSC {
             return Ok((counts, stats.into_map()));
         }
 
-        // Global per-chromosome qname dedup set, mirroring Python's `read_set`.
-        let mut seen: FxHashSet<Vec<u8>> = FxHashSet::default();
+        let mut seen_by_cell: FxHashMap<usize, FxHashSet<Vec<u8>>> = FxHashMap::default();
 
         // Reuse ONE Record buffer across all fetches on this chromosome to avoid
         // per-read allocations. `record` persists across `bam.fetch(...)` calls.
@@ -346,14 +335,6 @@ impl BamCounterSC {
                     continue;
                 }
 
-                // Borrowed qname (&[u8], no allocation); dedup BEFORE any allocation.
-                let qname = record.qname();
-                // Already counted this qname at an earlier SNP on this chromosome.
-                if seen.contains(qname) {
-                    stats.reads_skipped_prev_counted += 1;
-                    continue;
-                }
-
                 // Read the CB (cell barcode) aux tag; skip reads without one.
                 // Borrowed &str (no allocation); map to index then drop the borrow.
                 let cb = match record.aux(b"CB") {
@@ -364,7 +345,6 @@ impl BamCounterSC {
                     }
                 };
                 // Map barcode -> index via bc_dict; skip barcodes not present (matches Python).
-                // bc_idx is a copied usize, so the `cb`/qname borrows end here.
                 let bc_idx = match bc_dict.get(cb) {
                     Some(i) => *i,
                     None => {
@@ -372,6 +352,11 @@ impl BamCounterSC {
                         continue;
                     }
                 };
+                let seen = seen_by_cell.entry(bc_idx).or_default();
+                if seen.contains(record.qname()) {
+                    stats.reads_skipped_prev_counted += 1;
+                    continue;
+                }
                 if record.seq_len() == 0 {
                     stats.reads_skipped_no_sequence += 1;
                     continue;

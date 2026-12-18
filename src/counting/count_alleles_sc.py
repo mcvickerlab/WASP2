@@ -381,11 +381,6 @@ def count_bc_snp_alleles(
         for read in bam.fetch(chrom, pos - 1, pos):
             if read.is_unmapped or read.is_secondary or read.is_supplementary or read.is_duplicate:
                 continue
-            # If already counted allele or pair in read
-            if read.query_name in read_set:
-                sc_counts.reads_skipped_prev_counted[chrom] += 1
-                continue
-
             # Check if there is a read barcode
             try:
                 read_bc = str(read.get_tag("CB"))
@@ -396,6 +391,11 @@ def count_bc_snp_alleles(
             # If barcode not in dict
             if read_bc not in bc_dict:
                 sc_counts.reads_skipped_barcode_no_index[chrom] += 1
+                continue
+
+            fragment = (bc_dict[read_bc], read.query_name)
+            if fragment in read_set:
+                sc_counts.reads_skipped_prev_counted[chrom] += 1
                 continue
 
             seq = read.query_sequence
@@ -431,7 +431,7 @@ def count_bc_snp_alleles(
                 )
                 continue
             else:
-                read_set.add(read.query_name)
+                read_set.add(fragment)
                 bc_set.add(read_bc)
                 sc_counts.reads_counted[chrom] += 1
 

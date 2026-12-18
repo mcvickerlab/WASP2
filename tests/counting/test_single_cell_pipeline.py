@@ -141,7 +141,8 @@ def archive_counter():
 
 @pytest.mark.rust
 @pytest.mark.parametrize(
-    "scenario", ["overlap", "paired", "deletion", "skip", "barcodes", "missing_sequence"]
+    "scenario",
+    ["overlap", "paired", "cross_cell", "deletion", "skip", "barcodes", "missing_sequence"],
 )
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("threads", [1, 4])
@@ -157,10 +158,12 @@ def test_three_way_single_cell_counting(tmp_path, scenario, reverse, threads):
         for chrom in [0, 1]:
             for i in range(6):
                 read = pysam.AlignedSegment(out.header)
-                read.query_name = "pair" if scenario == "paired" and i < 2 else f"read{i}"
+                read.query_name = (
+                    "pair" if scenario in ("paired", "cross_cell") and i < 2 else f"read{i}"
+                )
                 read.reference_id, read.reference_start = chrom, 90 + i
                 read.mapping_quality, read.flag = 60, 0
-                if scenario == "paired" and i < 2:
+                if scenario in ("paired", "cross_cell") and i < 2:
                     read.flag = 65 if i == 0 else 129
                     read.next_reference_id = chrom
                     read.next_reference_start = 91 if i == 0 else 90
@@ -173,6 +176,8 @@ def test_three_way_single_cell_counting(tmp_path, scenario, reverse, threads):
                     read.set_tag(
                         "CB", "unknown" if scenario == "barcodes" and i == 1 else ["A", "B"][i % 2]
                     )
+                if scenario == "paired" and i < 2:
+                    read.set_tag("CB", "A")
                 out.write(read)
     pysam.index(str(bam_path))
     snps = [(0, 101, "A", "G"), (1, 111, "A", "G")]
@@ -201,7 +206,15 @@ def test_three_way_single_cell_counting(tmp_path, scenario, reverse, threads):
         for layer, value in zip(actual, [ref, alt, other], strict=True):
             if value:
                 layer[snp, bc] = value
-    assert expected[0] == expected[1] == actual
+    if scenario == "cross_cell":
+        # The archived fixture gave the two records different cell barcodes.
+        # Its chromosome-wide name key dropped the first ALT vote in cell B.
+        first = snps[0][0]
+        ref = {(first, 0): 3, (first + 2, 0): 3}
+        assert expected[0] == [ref, {(first, 1): 2, (first + 2, 1): 2}, {}]
+        assert expected[1] == actual == [ref, {(first, 1): 3, (first + 2, 1): 3}, {}]
+    else:
+        assert expected[0] == expected[1] == actual
 
 
 @pytest.mark.parametrize("value", [0, 65535, 65536, 70000, 2**32])
@@ -445,3 +458,42 @@ def test_native_count_stats_match_python_reference(tmp_path, threads):
     regions = list(variants.select(["index", "chrom", "pos", "ref", "alt"]).iter_rows())
     coo, _ = counter.count_bc_alleles_with_stats(regions, {"cell": 0}, 0, threads)
     assert sorted(coo) == sorted(counter.count_bc_alleles(regions, {"cell": 0}, 0, threads))
+
+
+@pytest.mark.parametrize("threads", [1, 4])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_reused_fragment_names_are_local_to_the_cell(tmp_path, threads, reverse):
+    native = pytest.importorskip("wasp2_rust")
+    path = tmp_path / "cells.bam"
+    cells = {"A": 0, "B": 1}
+    header = {"SQ": [{"SN": "chr1", "LN": 1000}]}
+    records = [("A", "A"), ("B", "G")]
+    if reverse:
+        records.reverse()
+    with pysam.AlignmentFile(path, "wb", header=header) as bam:
+        for barcode, base in records:
+            for flag in (65, 129):
+                read = pysam.AlignedSegment(bam.header)
+                read.query_name = "shared-name"
+                read.reference_id, read.reference_start, read.flag = 0, 90, flag
+                read.cigarstring, read.query_sequence = "30M", base * 30
+                read.query_qualities = [30] * 30
+                read.set_tag("CB", barcode)
+                bam.write(read)
+    pysam.index(str(path))
+    sites = [(0, 101, "A", "G"), (1, 111, "A", "G")]
+    reference = CountStatsSC()
+    with pysam.AlignmentFile(path) as bam:
+        count_bc_snp_alleles(bam, cells, "chr1", iter(sites), reference)
+    regions = [(idx, "chr1", pos, ref, alt) for idx, pos, ref, alt in sites]
+    votes, stats = native.BamCounterSC(str(path)).count_bc_alleles_with_stats(
+        regions, cells, 0, threads
+    )
+    assert sorted(votes) == [(0, 0, 1, 0, 0), (0, 1, 0, 1, 0)]
+    assert reference.ref_count[(0, 0)] == reference.alt_count[(0, 1)] == 1
+    assert reference.reads_counted["chr1"] == stats["chr1"]["reads_counted"] == 2
+    assert (
+        reference.reads_skipped_prev_counted["chr1"]
+        == stats["chr1"]["reads_skipped_prev_counted"]
+        == 6
+    )
