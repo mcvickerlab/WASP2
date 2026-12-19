@@ -664,14 +664,9 @@ pub fn match_uncaptured_pairs_csr(
     Ok((rescued, ambig))
 }
 
-#[pyfunction]
-#[pyo3(signature = (contigs_py, pairs_py, num_threads=6))]
-pub fn match_focal_patch_v2_csr_batch_py<'py>(
-    py: Python<'py>,
-    contigs_py: &Bound<'py, PyList>,
-    pairs_py: &Bound<'py, PyList>,
-    num_threads: usize,
-) -> PyResult<Bound<'py, PyDict>> {
+pub fn extract_patch_contigs_from_pylist(
+    contigs_py: &Bound<'_, PyList>,
+) -> PyResult<Vec<PatchContigEntry>> {
     let mut contigs = Vec::with_capacity(contigs_py.len());
     for (idx, item) in contigs_py.iter().enumerate() {
         let d = item.cast::<PyDict>()?;
@@ -724,6 +719,18 @@ pub fn match_focal_patch_v2_csr_batch_py<'py>(
                 .into_bytes(),
         });
     }
+    Ok(contigs)
+}
+
+#[pyfunction]
+#[pyo3(signature = (contigs_py, pairs_py, num_threads=6))]
+pub fn match_focal_patch_v2_csr_batch_py<'py>(
+    py: Python<'py>,
+    contigs_py: &Bound<'py, PyList>,
+    pairs_py: &Bound<'py, PyList>,
+    num_threads: usize,
+) -> PyResult<Bound<'py, PyDict>> {
+    let contigs = extract_patch_contigs_from_pylist(contigs_py)?;
 
     let mut pairs = Vec::with_capacity(pairs_py.len());
     for item in pairs_py.iter() {

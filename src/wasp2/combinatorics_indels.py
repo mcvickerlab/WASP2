@@ -1601,6 +1601,11 @@ def run_combinatorics_make_reads(
                 for v_as in (_s0_proper_pair_as_fast(qn_k),)
                 if v_as is not None
             }
+            s0_prim_mates.clear()
+            s0_prim_as_geom.clear()
+            clean_offtarget_skip.clear()
+            skip_for_patch_sorted = sorted(skip_for_patch)
+            skip_for_patch.clear()
             s0_wanted_pre = sorted(indel_qname_to_clusters.keys())
             cand_tsv_early = state_dir / "candidate_indel_fastq.tsv"
             n_uncap_fq, csr_wall_s, resc_tuples, missing_early = (
@@ -1608,7 +1613,7 @@ def run_combinatorics_make_reads(
                     str(Path(fastq_r1).resolve()),
                     str(Path(fastq_r2).resolve()),
                     s0_wanted_pre,
-                    sorted(skip_for_patch),
+                    skip_for_patch_sorted,
                     s0_as_dict,
                     v2_spec["csr_contigs"],
                     str(cand_tsv_early),
@@ -1616,6 +1621,8 @@ def run_combinatorics_make_reads(
                     max(1, int(threads)),
                 )
             )
+            s0_as_dict.clear()
+            del skip_for_patch_sorted
             if missing_early:
                 raise ValueError(
                     f"Missing {len(missing_early)} BAM QNAMEs in --fastq-r1/--fastq-r2 (e.g. {missing_early[0]!r})"

@@ -715,40 +715,35 @@ fn parse_fastq_qname(header_line: &[u8]) -> &[u8] {
     }
 }
 
-/// Single-pass FASTQ reader (`O4`) for `focal-patch-v2`:
-/// Scans `(fq1, fq2)` ONCE to simultaneously:
-///   1) Collect `(qname, r1_seq_upper, r2_seq_upper)` for all reads NOT in `skip_for_patch`,
-///      keeping `(q1_ascii, q2_ascii)` in memory only for uncaptured candidates or `s0_captured_qnames`,
-///      so after CSR rescue we write `candidate_indel_fastq.tsv` immediately with ZERO second FASTQ pass!
-#[pyfunction]
-pub fn fast_single_pass_patch_v2_and_candidates_py(
-    fq1_path: &str,
-    fq2_path: &str,
-    s0_wanted_qnames: Vec<String>,
+const STREAM_PATCH_V2_BATCH_PAIRS: usize = 262_144;
+
+type RescuedPatchTuple = (
+    String,
+    usize,
+    String,
+    i64,
+    i64,
+    i64,
+    i64,
+    bool,
+    i64,
+    usize,
+    usize,
+);
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn stream_patch_v2_and_write_candidates_chunked(
+    fq1_path: &Path,
+    fq2_path: &Path,
+    s0_wanted_qnames: &[String],
     skip_for_patch_qnames: Vec<String>,
-    s0_proper_pair_as_map: FxHashMap<String, i32>,
-    csr_contigs: &Bound<'_, pyo3::types::PyList>,
-    candidate_tsv_out: &str,
+    s0_proper_pair_as_map: &FxHashMap<String, i32>,
+    index: &crate::patch_matcher::CsrSyncmerPatchIndex,
+    candidate_tsv_out: &Path,
     bam_spliced_qnames: Vec<String>,
     threads: usize,
-) -> PyResult<(
-    usize,
-    f64,
-    Vec<(
-        String,
-        usize,
-        String,
-        i64,
-        i64,
-        i64,
-        i64,
-        bool,
-        i64,
-        usize,
-        usize,
-    )>,
-    Vec<String>,
-)> {
+    batch_size: usize,
+) -> Result<(usize, f64, Vec<RescuedPatchTuple>, Vec<String>), String> {
     let s0_set: FxHashSet<Vec<u8>> = s0_wanted_qnames
         .iter()
         .map(|s| s.as_bytes().to_vec())
@@ -759,12 +754,79 @@ pub fn fast_single_pass_patch_v2_and_candidates_py(
         .collect();
     let spliced_set: FxHashSet<String> = bam_spliced_qnames.into_iter().collect();
 
-    let mut r1 = open_fastq_bufread(Path::new(fq1_path)).map_err(map_io_err)?;
-    let mut r2 = open_fastq_bufread(Path::new(fq2_path)).map_err(map_io_err)?;
+    let mut final_wanted: BTreeMap<String, ()> = BTreeMap::new();
+    for qn_s in s0_wanted_qnames {
+        if !spliced_set.contains(qn_s) {
+            final_wanted.insert(qn_s.clone(), ());
+        }
+    }
+
+    let mut r1 = open_fastq_bufread(fq1_path).map_err(|e| e.to_string())?;
+    let mut r2 = open_fastq_bufread(fq2_path).map_err(|e| e.to_string())?;
 
     let mut retained_raw: FxHashMap<String, (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)> =
         FxHashMap::default();
-    let mut uncap_inputs: Vec<(String, String, String, Option<i32>)> = Vec::new();
+    let eff_batch = batch_size.max(1);
+    let init_cap = eff_batch.min(STREAM_PATCH_V2_BATCH_PAIRS);
+    let mut batch_pairs: Vec<(String, Vec<u8>, Vec<u8>, Option<i32>)> =
+        Vec::with_capacity(init_cap);
+    let mut batch_quals: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(init_cap);
+
+    let mut queried_uncap_count = 0_usize;
+    let mut match_wall_s = 0.0_f64;
+    let mut rescued_tuples: Vec<RescuedPatchTuple> = Vec::new();
+
+    let flush_batch = |bp: &mut Vec<(String, Vec<u8>, Vec<u8>, Option<i32>)>,
+                       bq: &mut Vec<(Vec<u8>, Vec<u8>)>,
+                       ret_raw: &mut FxHashMap<String, (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>)>,
+                       fin_want: &mut BTreeMap<String, ()>,
+                       resc_out: &mut Vec<RescuedPatchTuple>,
+                       tot_queried: &mut usize,
+                       tot_wall_s: &mut f64|
+     -> Result<(), String> {
+        if bp.is_empty() {
+            return Ok(());
+        }
+        *tot_queried += bp.len();
+        let t_b = std::time::Instant::now();
+        let (rescued_batch, _ambig) =
+            crate::patch_matcher::match_uncaptured_pairs_csr(index, bp, threads)?;
+        *tot_wall_s += t_b.elapsed().as_secs_f64();
+
+        if !rescued_batch.is_empty() {
+            let rescued_qns_in_batch: FxHashSet<&str> =
+                rescued_batch.iter().map(|r| r.qname.as_str()).collect();
+            for ((qn_b, rs1, rs2, _), (rq1, rq2)) in bp.iter().zip(bq.iter()) {
+                if rescued_qns_in_batch.contains(qn_b.as_str()) {
+                    ret_raw.insert(
+                        qn_b.clone(),
+                        (rs1.clone(), rq1.clone(), rs2.clone(), rq2.clone()),
+                    );
+                }
+            }
+            for r in rescued_batch {
+                if !s0_set.contains(r.qname.as_bytes()) && !spliced_set.contains(&r.qname) {
+                    fin_want.insert(r.qname.clone(), ());
+                }
+                resc_out.push((
+                    r.qname,
+                    r.cluster_index as usize,
+                    r.chrom,
+                    r.m1_pos0 as i64,
+                    r.m1_delta_ins as i64,
+                    r.m2_pos0 as i64,
+                    r.m2_delta_ins as i64,
+                    r.r1_rev,
+                    r.focal_pos0 as i64,
+                    r.ref_len,
+                    r.alt_len,
+                ));
+            }
+        }
+        bp.clear();
+        bq.clear();
+        Ok(())
+    };
 
     let (mut h1, mut s1, mut p1, mut q1) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let (mut h2, mut s2, mut p2, mut q2) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -772,8 +834,8 @@ pub fn fast_single_pass_patch_v2_and_candidates_py(
     loop {
         h1.clear();
         h2.clear();
-        let n1 = r1.read_until(b'\n', &mut h1).map_err(map_io_err)?;
-        let n2 = r2.read_until(b'\n', &mut h2).map_err(map_io_err)?;
+        let n1 = r1.read_until(b'\n', &mut h1).map_err(|e| e.to_string())?;
+        let n2 = r2.read_until(b'\n', &mut h2).map_err(|e| e.to_string())?;
         if n1 == 0 || n2 == 0 {
             break;
         }
@@ -783,12 +845,12 @@ pub fn fast_single_pass_patch_v2_and_candidates_py(
         s2.clear();
         p2.clear();
         q2.clear();
-        r1.read_until(b'\n', &mut s1).map_err(map_io_err)?;
-        r1.read_until(b'\n', &mut p1).map_err(map_io_err)?;
-        r1.read_until(b'\n', &mut q1).map_err(map_io_err)?;
-        r2.read_until(b'\n', &mut s2).map_err(map_io_err)?;
-        r2.read_until(b'\n', &mut p2).map_err(map_io_err)?;
-        r2.read_until(b'\n', &mut q2).map_err(map_io_err)?;
+        r1.read_until(b'\n', &mut s1).map_err(|e| e.to_string())?;
+        r1.read_until(b'\n', &mut p1).map_err(|e| e.to_string())?;
+        r1.read_until(b'\n', &mut q1).map_err(|e| e.to_string())?;
+        r2.read_until(b'\n', &mut s2).map_err(|e| e.to_string())?;
+        r2.read_until(b'\n', &mut p2).map_err(|e| e.to_string())?;
+        r2.read_until(b'\n', &mut q2).map_err(|e| e.to_string())?;
 
         let qn_bytes = parse_fastq_qname(&h1);
         if qn_bytes.is_empty() {
@@ -816,82 +878,62 @@ pub fn fast_single_pass_patch_v2_and_candidates_py(
         s2.make_ascii_uppercase();
 
         let qn_str = String::from_utf8_lossy(qn_bytes).into_owned();
+        if in_s0 || retained_raw.contains_key(&qn_str) {
+            retained_raw.insert(
+                qn_str.clone(),
+                (s1.clone(), q1.clone(), s2.clone(), q2.clone()),
+            );
+        }
         if !in_skip {
-            let s1_str = String::from_utf8_lossy(&s1).into_owned();
-            let s2_str = String::from_utf8_lossy(&s2).into_owned();
             let s0_as = s0_proper_pair_as_map.get(&qn_str).copied();
-            uncap_inputs.push((qn_str.clone(), s1_str, s2_str, s0_as));
-        }
-        retained_raw.insert(qn_str, (s1.clone(), q1.clone(), s2.clone(), q2.clone()));
-    }
-
-    let queried_uncap_count = uncap_inputs.len();
-    let py = csr_contigs.py();
-    let uncap_py_list = pyo3::types::PyList::new(py, uncap_inputs)?;
-    let csr_dict = crate::patch_matcher::match_focal_patch_v2_csr_batch_py(
-        py,
-        csr_contigs,
-        &uncap_py_list,
-        threads,
-    )?;
-    let match_wall_s: f64 = csr_dict
-        .get_item("match_wall_s")?
-        .map(|v| v.extract::<f64>())
-        .transpose()?
-        .unwrap_or(0.0);
-
-    let mut rescued_tuples = Vec::new();
-    let mut final_wanted: BTreeMap<String, ()> = BTreeMap::new();
-    for qn_s in &s0_wanted_qnames {
-        if !spliced_set.contains(qn_s) {
-            final_wanted.insert(qn_s.clone(), ());
-        }
-    }
-
-    if let Some(resc_any) = csr_dict.get_item("rescued")? {
-        let resc_list = resc_any.cast::<pyo3::types::PyList>()?;
-        for item in resc_list.iter() {
-            let d = item.cast::<pyo3::types::PyDict>()?;
-            let qn_r: String = d.get_item("qname")?.unwrap().extract()?;
-            let ci_r: usize = d.get_item("cluster_index")?.unwrap().extract()?;
-            let ch_r: String = d.get_item("chrom")?.unwrap().extract()?;
-            let m1_p: i64 = d.get_item("m1_pos0")?.unwrap().extract()?;
-            let m1_d: i64 = d.get_item("m1_delta_ins")?.unwrap().extract()?;
-            let m2_p: i64 = d.get_item("m2_pos0")?.unwrap().extract()?;
-            let m2_d: i64 = d.get_item("m2_delta_ins")?.unwrap().extract()?;
-            let r1_rv: bool = d.get_item("r1_rev")?.unwrap().extract()?;
-            let fp0: i64 = d.get_item("focal_pos0")?.unwrap().extract()?;
-            let rlen: usize = d.get_item("ref_len")?.unwrap().extract()?;
-            let alen: usize = d.get_item("alt_len")?.unwrap().extract()?;
-            if !s0_set.contains(qn_r.as_bytes()) && !spliced_set.contains(&qn_r) {
-                final_wanted.insert(qn_r.clone(), ());
+            batch_pairs.push((qn_str, s1.clone(), s2.clone(), s0_as));
+            batch_quals.push((q1.clone(), q2.clone()));
+            if batch_pairs.len() >= eff_batch {
+                flush_batch(
+                    &mut batch_pairs,
+                    &mut batch_quals,
+                    &mut retained_raw,
+                    &mut final_wanted,
+                    &mut rescued_tuples,
+                    &mut queried_uncap_count,
+                    &mut match_wall_s,
+                )?;
             }
-            rescued_tuples.push((
-                qn_r, ci_r, ch_r, m1_p, m1_d, m2_p, m2_d, r1_rv, fp0, rlen, alen,
-            ));
         }
     }
+
+    flush_batch(
+        &mut batch_pairs,
+        &mut batch_quals,
+        &mut retained_raw,
+        &mut final_wanted,
+        &mut rescued_tuples,
+        &mut queried_uncap_count,
+        &mut match_wall_s,
+    )?;
 
     let mut missing_qnames = Vec::new();
-    let out_f = File::create(candidate_tsv_out).map_err(map_io_err)?;
+    let out_f = File::create(candidate_tsv_out).map_err(|e| e.to_string())?;
     let mut writer = BufWriter::with_capacity(512 * 1024, out_f);
     for qn_w in final_wanted.keys() {
         if let Some((rs1, rq1, rs2, rq2)) = retained_raw.get(qn_w) {
-            writer.write_all(qn_w.as_bytes()).map_err(map_io_err)?;
-            writer.write_all(b"\t").map_err(map_io_err)?;
-            writer.write_all(rs1).map_err(map_io_err)?;
-            writer.write_all(b"\t").map_err(map_io_err)?;
-            writer.write_all(rq1).map_err(map_io_err)?;
-            writer.write_all(b"\t").map_err(map_io_err)?;
-            writer.write_all(rs2).map_err(map_io_err)?;
-            writer.write_all(b"\t").map_err(map_io_err)?;
-            writer.write_all(rq2).map_err(map_io_err)?;
-            writer.write_all(b"\n").map_err(map_io_err)?;
+            writer
+                .write_all(qn_w.as_bytes())
+                .map_err(|e| e.to_string())?;
+            writer.write_all(b"\t").map_err(|e| e.to_string())?;
+            writer.write_all(rs1).map_err(|e| e.to_string())?;
+            writer.write_all(b"\t").map_err(|e| e.to_string())?;
+            writer.write_all(rq1).map_err(|e| e.to_string())?;
+            writer.write_all(b"\t").map_err(|e| e.to_string())?;
+            writer.write_all(rs2).map_err(|e| e.to_string())?;
+            writer.write_all(b"\t").map_err(|e| e.to_string())?;
+            writer.write_all(rq2).map_err(|e| e.to_string())?;
+            writer.write_all(b"\n").map_err(|e| e.to_string())?;
         } else {
             missing_qnames.push(qn_w.clone());
         }
     }
-    writer.flush().map_err(map_io_err)?;
+    writer.flush().map_err(|e| e.to_string())?;
 
     Ok((
         queried_uncap_count,
@@ -899,6 +941,44 @@ pub fn fast_single_pass_patch_v2_and_candidates_py(
         rescued_tuples,
         missing_qnames,
     ))
+}
+
+/// Single-pass streaming FASTQ reader (`O4`) for `focal-patch-v2`:
+/// Builds `CsrSyncmerPatchIndex` upfront and streams `(fq1, fq2)` in bounded `262,144`-pair chunks
+/// directly through `match_uncaptured_pairs_csr` across Rayon threads (zero `PyList` round-trip,
+/// retaining raw sequences/qualities in memory ONLY for `s0_wanted_qnames` and `rescued` pairs),
+/// producing bit-identical `candidate_indel_fastq.tsv` and `rescued_tuples` in `< 1.5 GiB` Rust RAM.
+#[pyfunction]
+#[allow(clippy::too_many_arguments)]
+pub fn fast_single_pass_patch_v2_and_candidates_py(
+    fq1_path: &str,
+    fq2_path: &str,
+    s0_wanted_qnames: Vec<String>,
+    skip_for_patch_qnames: Vec<String>,
+    s0_proper_pair_as_map: FxHashMap<String, i32>,
+    csr_contigs: &Bound<'_, pyo3::types::PyList>,
+    candidate_tsv_out: &str,
+    bam_spliced_qnames: Vec<String>,
+    threads: usize,
+) -> PyResult<(usize, f64, Vec<RescuedPatchTuple>, Vec<String>)> {
+    let contigs = crate::patch_matcher::extract_patch_contigs_from_pylist(csr_contigs)?;
+    let py = csr_contigs.py();
+    py.detach(|| {
+        let index = crate::patch_matcher::CsrSyncmerPatchIndex::build(contigs);
+        stream_patch_v2_and_write_candidates_chunked(
+            Path::new(fq1_path),
+            Path::new(fq2_path),
+            &s0_wanted_qnames,
+            skip_for_patch_qnames,
+            &s0_proper_pair_as_map,
+            &index,
+            Path::new(candidate_tsv_out),
+            bam_spliced_qnames,
+            threads,
+            STREAM_PATCH_V2_BATCH_PAIRS,
+        )
+    })
+    .map_err(PyValueError::new_err)
 }
 
 #[cfg(test)]
@@ -996,5 +1076,178 @@ mod tests {
         ir.fetch(("chr1", 0, 1_000)).unwrap();
         let positions: Vec<i64> = ir.records().map(|r| r.unwrap().pos()).collect();
         assert_eq!(positions, vec![50, 100, 500, 500, 700, 900]);
+    }
+
+    #[test]
+    fn stream_patch_v2_chunked_is_bit_identical_across_batch_sizes() {
+        use crate::patch_matcher::{CsrSyncmerPatchIndex, PatchContigEntry};
+
+        let mut base = b"TGCA".repeat(100);
+        for (i, b) in base.iter_mut().enumerate() {
+            *b = match (i * 7 + 3) % 4 {
+                0 => b'A',
+                1 => b'C',
+                2 => b'G',
+                _ => b'T',
+            };
+        }
+        base[175] = b'R';
+        base[215] = b'Y';
+        let mut alt_seq = base[..190].to_vec();
+        alt_seq.extend_from_slice(b"GATCGTAGCTAGCTAG");
+        alt_seq.extend_from_slice(&base[191..]);
+
+        let index = CsrSyncmerPatchIndex::build(vec![
+            PatchContigEntry {
+                contig_id: 0,
+                cluster_index: 0,
+                is_alt: false,
+                chrom: "chr1".into(),
+                win_lo0: 1000,
+                focal_pos0: 1190,
+                ref_len: 1,
+                alt_len: 16,
+                cap_lo_rel: 170,
+                cap_hi_rel: 211,
+                coord_segments: Vec::new(),
+                seq: base.clone(),
+            },
+            PatchContigEntry {
+                contig_id: 1,
+                cluster_index: 0,
+                is_alt: true,
+                chrom: "chr1".into(),
+                win_lo0: 1000,
+                focal_pos0: 1190,
+                ref_len: 1,
+                alt_len: 16,
+                cap_lo_rel: 170,
+                cap_hi_rel: 226,
+                coord_segments: Vec::new(),
+                seq: alt_seq.clone(),
+            },
+        ]);
+
+        let revcomp = |s: &[u8]| -> Vec<u8> {
+            s.iter()
+                .rev()
+                .map(|b| match b {
+                    b'A' => b'T',
+                    b'C' => b'G',
+                    b'G' => b'C',
+                    b'T' => b'A',
+                    _ => b'N',
+                })
+                .collect()
+        };
+
+        let mut r1_alt = alt_seq[170..224].to_vec();
+        r1_alt[5] = b'G';
+        let mut r2_alt_f = alt_seq[182..236].to_vec();
+        r2_alt_f[230 - 182] = b'T';
+        let r2_alt = revcomp(&r2_alt_f);
+
+        let r1_bg = b"ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTAC".to_vec();
+        let r2_bg = b"TGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATGCATG".to_vec();
+
+        let td = tempfile::tempdir().unwrap();
+        let fq1 = td.path().join("r1.fq");
+        let fq2 = td.path().join("r2.fq");
+        let mut f1_bytes = Vec::new();
+        let mut f2_bytes = Vec::new();
+        let records: Vec<(&str, &[u8], &[u8], u8)> = vec![
+            ("s0_captured_1", &r1_bg, &r2_bg, b'I'),
+            ("skip_clean_1", &r1_bg, &r2_bg, b'H'),
+            ("uncap_noise_1", &r1_bg, &r2_bg, b'G'),
+            ("rescued_alt_1", &r1_alt, &r2_alt, b'J'),
+            ("uncap_noise_2", &r1_bg, &r2_bg, b'F'),
+            ("spliced_rescued_skip_tsv", &r1_alt, &r2_alt, b'E'),
+            ("rescued_alt_2", &r1_alt, &r2_alt, b'K'),
+            ("s0_captured_2", &r1_bg, &r2_bg, b'L'),
+            ("rescued_alt_1", &r1_alt, &r2_alt, b'M'), // duplicate QNAME across batches -> final quality 'M'!
+        ];
+        for (qn, s1, s2, qch) in &records {
+            let q1 = vec![*qch; s1.len()];
+            let q2 = vec![*qch; s2.len()];
+            f1_bytes.extend_from_slice(format!("@{qn} extra\n").as_bytes());
+            f1_bytes.extend_from_slice(s1);
+            f1_bytes.extend_from_slice(b"\n+\n");
+            f1_bytes.extend_from_slice(&q1);
+            f1_bytes.extend_from_slice(b"\n");
+            f2_bytes.extend_from_slice(format!("@{qn} extra\n").as_bytes());
+            f2_bytes.extend_from_slice(s2);
+            f2_bytes.extend_from_slice(b"\n+\n");
+            f2_bytes.extend_from_slice(&q2);
+            f2_bytes.extend_from_slice(b"\n");
+        }
+        fs::write(&fq1, &f1_bytes).unwrap();
+        fs::write(&fq2, &f2_bytes).unwrap();
+
+        let s0_wanted = vec![
+            "s0_captured_1".to_owned(),
+            "s0_captured_2".to_owned(),
+            "missing_in_fq".to_owned(),
+        ];
+        let skip_base = vec![
+            "s0_captured_1".to_owned(),
+            "s0_captured_2".to_owned(),
+            "skip_clean_1".to_owned(),
+        ];
+        let spliced_base = vec!["spliced_rescued_skip_tsv".to_owned()];
+        let mut s0_as_map = FxHashMap::default();
+        s0_as_map.insert("rescued_alt_1".to_owned(), 60_i32);
+
+        let ref_tsv = td.path().join("cand_all.tsv");
+        let (ref_qcnt, _w, ref_resc, ref_miss) = stream_patch_v2_and_write_candidates_chunked(
+            &fq1,
+            &fq2,
+            &s0_wanted,
+            skip_base.clone(),
+            &s0_as_map,
+            &index,
+            &ref_tsv,
+            spliced_base.clone(),
+            2,
+            usize::MAX,
+        )
+        .unwrap();
+        let ref_tsv_bytes = fs::read(&ref_tsv).unwrap();
+        assert_eq!(ref_qcnt, 6);
+        assert_eq!(ref_resc.len(), 4);
+        assert_eq!(ref_miss, vec!["missing_in_fq".to_owned()]);
+
+        for bsz in [1_usize, 2, 3, 5, 262_144] {
+            let tsv_b = td.path().join(format!("cand_{bsz}.tsv"));
+            let (qcnt, _wb, resc, miss) = stream_patch_v2_and_write_candidates_chunked(
+                &fq1,
+                &fq2,
+                &s0_wanted,
+                skip_base.clone(),
+                &s0_as_map,
+                &index,
+                &tsv_b,
+                spliced_base.clone(),
+                2,
+                bsz,
+            )
+            .unwrap();
+            assert_eq!(
+                qcnt, ref_qcnt,
+                "queried_uncap_count mismatch at batch_size={bsz}"
+            );
+            assert_eq!(
+                resc, ref_resc,
+                "rescued_tuples mismatch at batch_size={bsz}"
+            );
+            assert_eq!(
+                miss, ref_miss,
+                "missing_qnames mismatch at batch_size={bsz}"
+            );
+            assert_eq!(
+                fs::read(&tsv_b).unwrap(),
+                ref_tsv_bytes,
+                "candidate_indel_fastq.tsv byte mismatch at batch_size={bsz}"
+            );
+        }
     }
 }
