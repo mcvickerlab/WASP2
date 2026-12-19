@@ -1,0 +1,435 @@
+"""Strict, fail-closed GRCh38 `.alt`-contig projection guard.
+
+Exempts a BAM decoy/competitor set for a focal locus ONLY when **every** listed
+BAM competitor for that record/window is an ALT contig (`*_alt`) that has:
+  1. Exactly one unambiguous primary SAM alignment (`flag in {0, 16}`) in the
+     `.alt` file onto a non-ALT primary reference contig, with total CIGAR
+     query consumption equal to the ALT contig length in `.fai`.
+  2. A single contiguous ungapped alignment block (`M`/`=`, never crossing
+     `I`, `D`, `S`, `H`, or `X`) covering the entire oriented decoy window.
+  3. A projected primary interval on the exact focal chromosome covering the
+     focal reference allele plus at least `±25 bp` flanks on both sides.
+  4. Exact base-for-base sequence identity between the oriented ALT decoy
+     sequence and the projected primary reference sequence, with strictly
+     canonical `A/C/G/T` bases and an exact match to the focal reference allele.
+
+Repeat-completion competitors (from whole-FASTA repeat certification or
+second-pass repeat searches) have no `.alt` projection provenance and are NEVER
+exempted by this module.
+"""
+
+from __future__ import annotations
+
+import bisect
+import re
+from dataclasses import dataclass
+from pathlib import Path
+
+import pysam
+
+DEFAULT_ALT_PROJECTION_FLANK_BP = 25
+
+_ACGT_SET = frozenset("ACGT")
+_RC_TABLE = str.maketrans("ACGTNacgtn", "TGCANtgcan")
+_CIGAR_FULL_RE = re.compile(r"^(?:\d+[MIDSH=X])+$")
+_CIGAR_TOKEN_RE = re.compile(r"(\d+)([MIDSH=X])")
+
+
+def _rc_seq(seq: str) -> str:
+    return seq.translate(_RC_TABLE)[::-1]
+
+
+def is_alt_contig_name(chrom: str) -> bool:
+    """Return True only for GRCh38-style ALT scaffold contigs (`*_alt`)."""
+    return bool(chrom) and chrom.endswith("_alt")
+
+
+def parse_decoy_label(label: str) -> tuple[str, int, int] | None:
+    """Parse a 1-based closed decoy label (`chrom:start1-end1`) into 0-based half-open `(chrom, start0, end0)`."""
+    if not label or ":" not in label:
+        return None
+    chrom, coords = label.rsplit(":", 1)
+    if not chrom or "-" not in coords:
+        return None
+    parts = coords.split("-")
+    if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+        return None
+    start1 = int(parts[0])
+    end1 = int(parts[1])
+    if start1 < 1 or end1 < start1:
+        return None
+    return (chrom, start1 - 1, end1)
+
+
+def discover_alt_file(ref_fasta: str | Path, alt_file: str | Path | None = None) -> Path | None:
+    """Resolve an explicit `--alt-file` or auto-discover `<reference>.alt` when present.
+
+    - Explicit `alt_file`: must exist on disk, otherwise raises `FileNotFoundError`.
+    - Omitted (`None`): checks `<ref_fasta>.alt` (and `<resolved_ref_fasta>.alt`
+      for symlinked FASTAs) and returns `None` when absent so callers degrade
+      cleanly as a no-op.
+    """
+    if alt_file is not None:
+        explicit = Path(alt_file).resolve()
+        if not explicit.is_file():
+            raise FileNotFoundError(f"ALT projection file not found: {explicit}")
+        return explicit
+
+    raw_ref = Path(ref_fasta)
+    direct = Path(f"{raw_ref}.alt")
+    if direct.is_file():
+        return direct.resolve()
+
+    resolved_ref = raw_ref.resolve()
+    resolved_alt = Path(f"{resolved_ref}.alt")
+    if resolved_alt.is_file():
+        return resolved_alt
+    return None
+
+
+@dataclass(frozen=True)
+class AltProjectionResult:
+    """Unambiguous ungapped projection of an ALT-contig interval onto a primary chromosome."""
+
+    primary_chrom: str
+    primary_start0: int
+    primary_end0: int
+    is_reverse: bool
+
+
+@dataclass(frozen=True)
+class AltWindowVerification:
+    """Result of strictly verifying a single decoy window against a focal primary locus."""
+
+    verified: bool
+    reason: str
+    projection: AltProjectionResult | None = None
+
+
+@dataclass(frozen=True)
+class _AltContigRecord:
+    primary_chrom: str
+    is_reverse: bool
+    # Sorted by `q_lo`: tuples of `(ref_lo, ref_hi, q_lo)` for contiguous ungapped M/= blocks.
+    blocks: tuple[tuple[int, int, int], ...]
+    block_q_starts: tuple[int, ...]
+
+
+class AltProjectionIndex:
+    """In-memory index of unambiguous, ungapped `.alt` SAM projections."""
+
+    def __init__(
+        self,
+        *,
+        alt_path: Path,
+        contig_lengths: dict[str, int],
+        records: dict[str, _AltContigRecord],
+        ambiguous_contigs: frozenset[str],
+        file_corrupt: bool,
+    ) -> None:
+        self.alt_path = alt_path
+        self._contig_lengths = dict(contig_lengths)
+        self._records = records
+        self._ambiguous_contigs = ambiguous_contigs
+        self._file_corrupt = file_corrupt
+        self._prim_seq_cache: dict[tuple[str, int, int], tuple[str, bool]] = {}
+
+    @property
+    def file_corrupt(self) -> bool:
+        return self._file_corrupt
+
+    @property
+    def valid_alt_contig_count(self) -> int:
+        return len(self._records)
+
+    @property
+    def ambiguous_alt_contig_count(self) -> int:
+        return len(self._ambiguous_contigs)
+
+    @classmethod
+    def from_alt_file(
+        cls,
+        alt_path: str | Path,
+        contig_lengths: dict[str, int],
+    ) -> AltProjectionIndex:
+        """Parse a GRCh38 `.alt` SAM file with strict fail-closed validation."""
+        resolved = Path(alt_path).resolve()
+        records: dict[str, _AltContigRecord] = {}
+        ambiguous: set[str] = set()
+        file_corrupt = False
+
+        try:
+            raw_text = resolved.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            return cls(
+                alt_path=resolved,
+                contig_lengths=contig_lengths,
+                records={},
+                ambiguous_contigs=frozenset(),
+                file_corrupt=True,
+            )
+
+        for raw_line in raw_text.splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("@"):
+                continue
+            fields = line.split()
+            if len(fields) < 6:
+                file_corrupt = True
+                break
+            qname, flag_s, rname, pos_s, _mapq_s, cigar = fields[:6]
+            try:
+                flag = int(flag_s)
+                pos1 = int(pos_s)
+            except ValueError:
+                file_corrupt = True
+                break
+            if flag < 0 or pos1 < 0:
+                file_corrupt = True
+                break
+
+            if not is_alt_contig_name(qname):
+                continue
+            if qname not in contig_lengths:
+                continue
+
+            if flag & 4:
+                # Any ALT contig with an unmapped SAM record cannot be cleanly projected;
+                # poison it so a secondary unmapped record cannot hide alongside a mapped one.
+                ambiguous.add(qname)
+                continue
+
+            if flag not in (0, 16):
+                # Reject secondary (0x100), supplementary (0x800), or any non-primary SAM flag.
+                ambiguous.add(qname)
+                continue
+
+            if (
+                rname not in contig_lengths
+                or is_alt_contig_name(rname)
+                or rname == qname
+                or pos1 < 1
+                or not _CIGAR_FULL_RE.match(cigar)
+            ):
+                ambiguous.add(qname)
+                continue
+
+            ref_pos = pos1 - 1
+            q_pos = 0
+            blocks: list[tuple[int, int, int]] = []
+            cigar_invalid = False
+            for n_str, op in _CIGAR_TOKEN_RE.findall(cigar):
+                n = int(n_str)
+                if n <= 0:
+                    cigar_invalid = True
+                    break
+                if op in ("M", "="):
+                    if (
+                        blocks
+                        and blocks[-1][1] == ref_pos
+                        and (blocks[-1][2] + (blocks[-1][1] - blocks[-1][0])) == q_pos
+                    ):
+                        prev_lo, _prev_hi, prev_q = blocks[-1]
+                        blocks[-1] = (prev_lo, ref_pos + n, prev_q)
+                    else:
+                        blocks.append((ref_pos, ref_pos + n, q_pos))
+                if op in ("M", "I", "S", "H", "=", "X"):
+                    q_pos += n
+                if op in ("M", "D", "=", "X"):
+                    ref_pos += n
+
+            if cigar_invalid or q_pos != contig_lengths[qname] or ref_pos > contig_lengths[rname]:
+                ambiguous.add(qname)
+                continue
+
+            if qname in records:
+                # Multi-hit ALT contig: fail closed!
+                ambiguous.add(qname)
+                continue
+
+            block_tuple = tuple(blocks)
+            records[qname] = _AltContigRecord(
+                primary_chrom=rname,
+                is_reverse=(flag == 16),
+                blocks=block_tuple,
+                block_q_starts=tuple(b[2] for b in block_tuple),
+            )
+
+        if file_corrupt:
+            return cls(
+                alt_path=resolved,
+                contig_lengths=contig_lengths,
+                records={},
+                ambiguous_contigs=frozenset(ambiguous),
+                file_corrupt=True,
+            )
+
+        for bad_contig in ambiguous:
+            records.pop(bad_contig, None)
+
+        return cls(
+            alt_path=resolved,
+            contig_lengths=contig_lengths,
+            records=records,
+            ambiguous_contigs=frozenset(ambiguous),
+            file_corrupt=False,
+        )
+
+    def project(
+        self,
+        chrom: str,
+        start0: int,
+        end0: int,
+    ) -> tuple[AltProjectionResult | None, str]:
+        """Project a 0-based half-open ALT-contig window onto its unique ungapped primary interval."""
+        if not is_alt_contig_name(chrom):
+            return (None, "non_alt_contig")
+        if self._file_corrupt:
+            return (None, "corrupt_alt_file")
+        if chrom in self._ambiguous_contigs:
+            return (None, "ambiguous_or_multihit_alt")
+        rec = self._records.get(chrom)
+        c_len = self._contig_lengths.get(chrom)
+        if rec is None or c_len is None:
+            return (None, "unmapped_or_missing_alt")
+        if start0 < 0 or end0 <= start0 or end0 > c_len:
+            return (None, "invalid_interval")
+
+        v, w = (c_len - end0, c_len - start0) if rec.is_reverse else (start0, end0)
+        idx = bisect.bisect_right(rec.block_q_starts, v) - 1
+        if idx < 0:
+            return (None, "gapped_or_unprojected")
+        ref_lo, ref_hi, q_lo = rec.blocks[idx]
+        block_len = ref_hi - ref_lo
+        if q_lo <= v and w <= q_lo + block_len:
+            proj_lo = ref_lo + (v - q_lo)
+            proj_hi = ref_lo + (w - q_lo)
+            prim_len = self._contig_lengths.get(rec.primary_chrom, 0)
+            if 0 <= proj_lo < proj_hi <= prim_len and (proj_hi - proj_lo) == (end0 - start0):
+                return (
+                    AltProjectionResult(
+                        primary_chrom=rec.primary_chrom,
+                        primary_start0=proj_lo,
+                        primary_end0=proj_hi,
+                        is_reverse=rec.is_reverse,
+                    ),
+                    "projected",
+                )
+        return (None, "gapped_or_unprojected")
+
+    def verify_window(
+        self,
+        chrom: str,
+        start0: int,
+        end0: int,
+        *,
+        focal_chrom: str,
+        focal_pos0: int,
+        focal_ref: str,
+        fasta: pysam.FastaFile,
+        alt_seq: str | None = None,
+        flank_bp: int = DEFAULT_ALT_PROJECTION_FLANK_BP,
+    ) -> AltWindowVerification:
+        """Strictly verify that an ALT decoy window maps back to the exact focal primary locus."""
+        focal_ref_u = focal_ref.upper()
+
+        proj, reason = self.project(chrom, start0, end0)
+        if proj is None:
+            return AltWindowVerification(False, reason, None)
+        if proj.primary_chrom != focal_chrom:
+            return AltWindowVerification(False, "wrong_chrom", proj)
+        if not focal_ref_u or focal_pos0 < 0 or flank_bp < 0:
+            return AltWindowVerification(False, "invalid_focal_locus", proj)
+        if (
+            proj.primary_start0 > focal_pos0 - flank_bp
+            or proj.primary_end0 < focal_pos0 + len(focal_ref_u) + flank_bp
+        ):
+            return AltWindowVerification(False, "insufficient_flank", proj)
+
+        exp_len = proj.primary_end0 - proj.primary_start0
+        prim_key = (proj.primary_chrom, proj.primary_start0, proj.primary_end0)
+        try:
+            u = alt_seq.upper() if alt_seq is not None else fasta.fetch(chrom, start0, end0).upper()
+            cached_prim = self._prim_seq_cache.get(prim_key)
+            if cached_prim is None:
+                v = fasta.fetch(proj.primary_chrom, proj.primary_start0, proj.primary_end0).upper()
+                is_acgt = not (set(v) - _ACGT_SET)
+                self._prim_seq_cache[prim_key] = (v, is_acgt)
+            else:
+                v, is_acgt = cached_prim
+        except (KeyError, ValueError, OSError):
+            return AltWindowVerification(False, "sequence_fetch_error", proj)
+
+        if len(u) != exp_len or len(v) != exp_len:
+            return AltWindowVerification(False, "sequence_mismatch", proj)
+        if proj.is_reverse:
+            u = _rc_seq(u)
+        if not is_acgt:
+            return AltWindowVerification(False, "non_acgt_reference", proj)
+        if u != v:
+            return AltWindowVerification(False, "sequence_mismatch", proj)
+        rel_off = focal_pos0 - proj.primary_start0
+        if v[rel_off : rel_off + len(focal_ref_u)] != focal_ref_u:
+            return AltWindowVerification(False, "focal_ref_mismatch", proj)
+
+        return AltWindowVerification(True, "verified", proj)
+
+    def verify_competitor_set(
+        self,
+        *,
+        decoy_labels: list[str],
+        decoy_seqs: list[str] | None = None,
+        raw_hits: list[tuple[str, int, int]] | None = None,
+        focal_chrom: str,
+        focal_pos0: int,
+        focal_ref: str,
+        fasta: pysam.FastaFile,
+        flank_bp: int = DEFAULT_ALT_PROJECTION_FLANK_BP,
+    ) -> tuple[bool, str]:
+        """Verify that EVERY listed BAM competitor for a record/window is a strictly equivalent ALT projection.
+
+        Fails closed immediately if any raw hit or decoy window is non-ALT, missing,
+        unparseable, ambiguous, multi-hit, gapped, insufficiently flanked, wrong-strand,
+        wrong-coordinate, or sequence-mismatched.
+        """
+        if self._file_corrupt:
+            return (False, "corrupt_alt_file")
+        if not decoy_labels:
+            return (False, "no_decoys")
+
+        if raw_hits is not None:
+            for h_ch, _h_lo, _h_hi in raw_hits:
+                h_ch_s = str(h_ch)
+                if not is_alt_contig_name(h_ch_s):
+                    return (False, "non_alt_contig")
+                if h_ch_s not in self._contig_lengths:
+                    return (False, "unmapped_or_missing_alt")
+
+        unidir_match = decoy_seqs is not None and len(decoy_seqs) == len(decoy_labels)
+        bidir_match = decoy_seqs is not None and len(decoy_seqs) == 2 * len(decoy_labels)
+
+        for idx, label in enumerate(decoy_labels):
+            parsed = parse_decoy_label(label)
+            if parsed is None:
+                return (False, "invalid_interval")
+            ch, lo0, hi0 = parsed
+            seq_hint: str | None = None
+            if decoy_seqs is not None:
+                if unidir_match:
+                    seq_hint = decoy_seqs[idx]
+                elif bidir_match:
+                    seq_hint = decoy_seqs[2 * idx]
+            ver = self.verify_window(
+                ch,
+                lo0,
+                hi0,
+                focal_chrom=focal_chrom,
+                focal_pos0=focal_pos0,
+                focal_ref=focal_ref,
+                fasta=fasta,
+                alt_seq=seq_hint,
+                flank_bp=flank_bp,
+            )
+            if not ver.verified:
+                return (False, ver.reason)
+        return (True, "verified")
