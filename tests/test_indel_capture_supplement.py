@@ -1249,7 +1249,8 @@ def test_cli_contig_end_boundary_supplement_valid_bam(tmp_path: Path) -> None:
 
 
 def test_cli_focal_patch_v2_csr_and_emit_haplotype_inferred_opt_in(tmp_path: Path) -> None:
-    """Verify `--indel-capture-supplement` defaults to `none`, `--indel-capture-supplement focal-patch-v2`
+    """Verify `--indel-capture-supplement` defaults to `focal-patch-v2` on paired FASTQs,
+    `--indel-capture-supplement none` explicitly disables rescue, `focal-patch-v2`
     rescues S0-missed dense-SNP ALT reads via the Rust CSR syncmer/Myers matcher without external patch BWA,
     and `--emit-haplotype-inferred` writes separate sidecar columns without altering primary `counts.tsv`.
     """
@@ -1315,8 +1316,8 @@ def test_cli_focal_patch_v2_csr_and_emit_haplotype_inferred_opt_in(tmp_path: Pat
     pysam.sort("-o", str(s0_bam), str(s0_sam))
     pysam.index(str(s0_bam))
 
-    # Default (`--indel-capture-supplement` omitted -> `none`):
-    odir_def = tmp_path / "def_none"
+    # Default (`--indel-capture-supplement` omitted -> `focal-patch-v2`):
+    odir_def = tmp_path / "def_v2"
     r_def = runner.invoke(
         map_app,
         [
@@ -1339,9 +1340,85 @@ def test_cli_focal_patch_v2_csr_and_emit_haplotype_inferred_opt_in(tmp_path: Pat
     )
     assert r_def.exit_code == 0, r_def.output
     b_def = json.loads((odir_def / "s0_wasp_data_files.json").read_text(encoding="utf-8"))
-    assert b_def["indel_capture_supplement"] == "none"
+    assert b_def["indel_capture_supplement"] == "focal-patch-v2"
+    assert b_def["step1_dispositions"].get("supplement_rescued_candidates", 0) == 1
 
-    # Opt-in `--indel-capture-supplement focal-patch-v2`:
+    # Explicit opt-out `--indel-capture-supplement none`:
+    odir_none = tmp_path / "opt_none"
+    r_none = runner.invoke(
+        map_app,
+        [
+            "make-reads",
+            str(s0_bam),
+            str(vcf_path),
+            "--samples",
+            "SAMPLE1",
+            "--variants",
+            "indel",
+            "--reference",
+            str(ref_fa),
+            "--fastq-r1",
+            str(fq1),
+            "--fastq-r2",
+            str(fq2),
+            "--indel-capture-supplement",
+            "none",
+            "-o",
+            str(odir_none),
+        ],
+    )
+    assert r_none.exit_code == 0, r_none.output
+    b_none = json.loads((odir_none / "s0_wasp_data_files.json").read_text(encoding="utf-8"))
+    assert b_none["indel_capture_supplement"] == "none"
+    assert b_none["step1_dispositions"].get("supplement_rescued_candidates", 0) == 0
+
+    # Explicit `--indel-capture-supplement focal-patch-v2` with incompatible `--bam-unclipped-fallback`
+    # or `--single` must fail closed:
+    r_bad_fb = runner.invoke(
+        map_app,
+        [
+            "make-reads",
+            str(s0_bam),
+            str(vcf_path),
+            "--samples",
+            "SAMPLE1",
+            "--variants",
+            "indel",
+            "--reference",
+            str(ref_fa),
+            "--bam-unclipped-fallback",
+            "--indel-capture-supplement",
+            "focal-patch-v2",
+            "-o",
+            str(tmp_path / "bad_fb"),
+        ],
+    )
+    assert r_bad_fb.exit_code == 2
+
+    r_bad_se = runner.invoke(
+        map_app,
+        [
+            "make-reads",
+            str(s0_bam),
+            str(vcf_path),
+            "--samples",
+            "SAMPLE1",
+            "--variants",
+            "indel",
+            "--reference",
+            str(ref_fa),
+            "--fastq-r1",
+            str(fq1),
+            "--single",
+            "--indel-capture-supplement",
+            "focal-patch-v2",
+            "-o",
+            str(tmp_path / "bad_se"),
+        ],
+    )
+    assert r_bad_se.exit_code == 2
+
+    # Explicit `--indel-capture-supplement focal-patch-v2` end-to-end:
     odir_v2 = tmp_path / "opt_v2"
     r_v2 = runner.invoke(
         map_app,

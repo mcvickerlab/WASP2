@@ -38,10 +38,14 @@ def test_standard_help(app, command, required, width):
         "common-support-1a",
         "active_dag",
         "S0-missed",
-        "focal-patch-v2",
         "--use-rust",
     ):
         assert token not in text
+    if command == "make-reads":
+        assert "focal-patch-v2" in text
+        assert "Experimental options" not in text
+    else:
+        assert "focal-patch-v2" not in text
     subcommand = get_command(app).commands[command]
     assert subcommand.help
     flags = set(re.findall(r"(?<![\w-])--[\w-]+", text))

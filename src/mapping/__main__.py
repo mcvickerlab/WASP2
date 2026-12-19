@@ -85,6 +85,7 @@ def main(
 
 @app.command(cls=GroupedHelpCommand)
 def make_reads(
+    ctx: typer.Context,
     bam: Annotated[str, typer.Argument(help="BAM file")],
     variants: Annotated[str, typer.Argument(help="Variant file (VCF, VCF.GZ, BCF, or PGEN)")],
     samples: Annotated[
@@ -203,13 +204,12 @@ def make_reads(
         IndelCaptureSupplementChoice,
         typer.Option(
             "--indel-capture-supplement",
-            metavar="MODE",
-            rich_help_panel="Experimental options",
             help=(
-                "Use focal-patch with paired original FASTQs to look for missed or clipped reads at indels."
+                "Rescue missed or clipped paired-end reads at indels from --fastq-r1/--fastq-r2 "
+                "(default: focal-patch-v2 for paired FASTQs; disabled for single-end or --bam-unclipped-fallback)."
             ),
         ),
-    ] = IndelCaptureSupplementChoice.none,
+    ] = IndelCaptureSupplementChoice.focal_patch_v2,
     bwa_bin: Annotated[
         str | None,
         typer.Option(
@@ -309,6 +309,12 @@ def make_reads(
             )
 
     if effective_mode in ("indel", "joint"):
+        supp_source = ctx.get_parameter_source("indel_capture_supplement")
+        explicit_supp = (
+            None
+            if getattr(supp_source, "name", None) in (None, "DEFAULT")
+            else indel_capture_supplement.value
+        )
         try:
             run_combinatorics_make_reads(
                 bam_file=bam,
@@ -328,7 +334,7 @@ def make_reads(
                 max_seqs=max_seqs,
                 threads=threads,
                 mask_snvs_bed=mask_snvs_bed,
-                indel_capture_supplement=indel_capture_supplement.value,
+                indel_capture_supplement=explicit_supp,
                 bwa_bin=bwa_bin,
                 is_paired=is_paired,
                 is_phased=is_phased,
