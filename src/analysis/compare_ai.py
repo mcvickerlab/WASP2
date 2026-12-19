@@ -97,7 +97,7 @@ def get_compared_imbalance(
     phased: bool = False,
     sample: str | None = None,
     groups: list[str] | None = None,
-    numeric_policy: str = "original-csv",
+    numeric_policy: str | None = None,
 ) -> dict[tuple[str, str], pd.DataFrame]:
     """
     Compare allelic imbalance between groups using shared SNPs.
@@ -110,7 +110,7 @@ def get_compared_imbalance(
     :param groups: List of groups to compare (if None, compare all)
     :return: Dict mapping (group1, group2) tuples to comparison DataFrames
     """
-    if numeric_policy not in {"original-csv", "centered"}:
+    if numeric_policy is not None and numeric_policy not in {"original-csv", "centered"}:
         raise ValueError("Unknown differential numeric policy")
     _assert_obs_cells_var_snps(adata)
 
@@ -262,7 +262,7 @@ def get_compared_imbalance(
             n_counts2,
             region_snp_dict,
             gt_array,
-            **({"numeric_policy": numeric_policy} if numeric_policy == "centered" else {}),
+            **({"numeric_policy": numeric_policy} if numeric_policy is not None else {}),
         )
 
         # Using a tuple as key
@@ -340,7 +340,7 @@ def compare_imbalance_between_groups(
     n_counts2: NDArray[np.uint64],
     region_snp_dict: dict[str, tuple[int, ...]],
     gt_array: NDArray[np.uint8] | None = None,
-    numeric_policy: str = "original-csv",
+    numeric_policy: str | None = None,
 ) -> pd.DataFrame:
     """
     Compare allelic imbalance between two groups for shared regions.
@@ -360,7 +360,7 @@ def compare_imbalance_between_groups(
         tuple[str, int, float, float, float, float, float, float]
     ] = []  # Store imbalance results
 
-    if numeric_policy not in {"original-csv", "centered"}:
+    if numeric_policy is not None and numeric_policy not in {"original-csv", "centered"}:
         raise ValueError("Unknown differential numeric policy")
     for region, snp_list in region_snp_dict.items():
         if numeric_policy == "centered":
@@ -372,6 +372,18 @@ def compare_imbalance_between_groups(
             )
             group_results.append((region, 1, *fit))
             continue
+        if numeric_policy is None and len(snp_list) == 1:
+            i = snp_list[0]
+            k1, n1, k2, n2 = (
+                int(ref_counts1[i]),
+                int(n_counts1[i]),
+                int(ref_counts2[i]),
+                int(n_counts2[i]),
+            )
+            if 0 < k1 < n1 and 0 < k2 < n2 and n1 + n2 <= 65535:
+                fit = _centered_group_test(disp, k1, n1, k2, n2)
+                group_results.append((region, 1, *fit))
+                continue
         # Get per region snps and counts
         region_ref1 = ref_counts1[snp_list,]
         region_n1 = n_counts1[snp_list,]

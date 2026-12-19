@@ -108,7 +108,11 @@ def test_bulk_file_archive_comparison(benchmark, archive_input, phased, implemen
             return archived.get_imbalance(str(path), **options)
 
     def rust_run():
-        return pd.DataFrame(wasp2_rust.analyze_imbalance_run(str(path), **options)["results"])
+        return pd.DataFrame(
+            wasp2_rust.analyze_imbalance_run(str(path), numeric_policy="original-csv", **options)[
+                "results"
+            ]
+        )
 
     expected = python_run()
     rust_baseline = rust_run()

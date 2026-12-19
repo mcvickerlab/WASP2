@@ -159,7 +159,12 @@ def test_full_public_atac_matrix(tmp_path, unit, model, phased, pc, record_prope
                 .rename(columns={"variant": "region"})
             )
     original_output = wasp2_rust.analyze_imbalance_run(
-        str(path), method=model, phased=phased, region_col=region, pseudocount=pc
+        str(path),
+        method=model,
+        phased=phased,
+        region_col=region,
+        pseudocount=pc,
+        numeric_policy="original-csv",
     )
     assert original_output["numeric_policy"] == "original-csv"
     if research_build() and model == "linear" and not phased and unit == "peak":
@@ -225,6 +230,8 @@ def test_full_public_atac_matrix(tmp_path, unit, model, phased, pc, record_prope
         model,
         "--pseudocount",
         str(pc),
+        "--numeric-policy",
+        "original-csv",
         "--out_file",
         str(cli_path),
     ]
@@ -247,6 +254,7 @@ def test_full_public_atac_matrix(tmp_path, unit, model, phased, pc, record_prope
                 phased=phased,
                 pseudocount=pc,
                 dispersion_scope=scope,
+                numeric_policy="original-csv",
             )
             actual = pd.read_csv(paths["results"], sep="\t").rename(
                 columns={"feature_id": "region"}

@@ -633,6 +633,40 @@ def _generated_fit_id(
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _resolve_auto_numeric_policy(
+    frame: pd.DataFrame,
+    *,
+    model: Model,
+    unit: AnalysisUnit,
+    region_col: str | None,
+    pseudocount: int,
+) -> str:
+    if model != "single":
+        return "wide"
+    adj_ref = frame["ref_count"].astype("int64") + pseudocount
+    adj_alt = frame["alt_count"].astype("int64") + pseudocount
+    if bool((adj_ref <= 0).any()) or bool((adj_alt <= 0).any()):
+        return "wide"
+    adj_n = adj_ref + adj_alt
+    if bool((adj_n > 65535).any()):
+        return "wide"
+    if unit == "feature" and region_col is not None:
+        region_sums = (
+            pd.DataFrame(
+                {
+                    "donor_id": frame["donor_id"],
+                    "_region": frame[region_col],
+                    "_adj_n": adj_n,
+                }
+            )
+            .groupby(["donor_id", "_region"], sort=False)["_adj_n"]
+            .sum()
+        )
+        if bool((region_sums > 65535).any()):
+            return "wide"
+    return "centered"
+
+
 def _fit_dispersion(
     frame: pd.DataFrame,
     path: Path,
@@ -642,7 +676,7 @@ def _fit_dispersion(
     pseudocount: int,
     region_col: str | None = None,
     phased: bool = False,
-    numeric_policy: str = "original-csv",
+    numeric_policy: str | None = None,
 ) -> DispersionFit:
     fitter = rust_fit_imbalance_dispersion
     if fitter is None:
@@ -663,9 +697,9 @@ def _fit_dispersion(
         "pseudocount": pseudocount,
         "method": model,
     }
-    if numeric_policy == "centered":
-        base_kwargs["numeric_policy"] = numeric_policy
-    full_kwargs = {**base_kwargs, "phased": False, "region_col": "_fit_identity"}
+    full_kwargs: dict[str, Any] = {**base_kwargs, "phased": False, "region_col": "_fit_identity"}
+    if numeric_policy is not None:
+        full_kwargs["numeric_policy"] = numeric_policy
     is_pyo3 = _is_known_pyo3_api(fitter)
     if is_pyo3:
         # The donor-feature key retains the same observation multiplicity in
@@ -677,7 +711,12 @@ def _fit_dispersion(
             parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
         )
         supports_full_call = accepts_keywords or {"phased", "region_col"}.issubset(parameters)
-        raw_fit = fitter(str(path), **(full_kwargs if supports_full_call else base_kwargs))
+        call_kwargs = dict(full_kwargs if supports_full_call else base_kwargs)
+        if numeric_policy is not None and (accepts_keywords or "numeric_policy" in parameters):
+            call_kwargs["numeric_policy"] = numeric_policy
+        else:
+            call_kwargs.pop("numeric_policy", None)
+        raw_fit = fitter(str(path), **call_kwargs)
     if not isinstance(raw_fit, Mapping):
         raise RuntimeError("Rust dispersion-fitting API returned an invalid payload")
     payload = dict(raw_fit)
@@ -998,11 +1037,11 @@ def run_per_donor_analysis(
     pseudocount: int = 1,
     min_donor_observations: int = 50,
     expected_manifest_sha256: str | None = None,
-    numeric_policy: str = "original-csv",
+    numeric_policy: str | None = None,
 ) -> dict[str, Path]:
     """Run independent donor tests with an explicit reusable dispersion fit."""
 
-    if numeric_policy not in {"original-csv", "centered"}:
+    if numeric_policy is not None and numeric_policy not in {"original-csv", "centered"}:
         raise ValueError("Invalid numeric_policy")
     if numeric_policy == "centered" and model != "single":
         raise ValueError("Centered arithmetic requires single dispersion")
@@ -1091,6 +1130,17 @@ def run_per_donor_analysis(
     try:
         global_fit = None
         if dispersion_scope == "global":
+            global_policy = (
+                numeric_policy
+                if numeric_policy is not None
+                else _resolve_auto_numeric_policy(
+                    fit_rows,
+                    model=model,
+                    unit=normalized_unit,
+                    region_col=normalized_region_col,
+                    pseudocount=pseudocount,
+                )
+            )
             global_fit = _fit_dispersion(
                 fit_rows,
                 work / "global_fit.tsv",
@@ -1099,7 +1149,7 @@ def run_per_donor_analysis(
                 pseudocount=pseudocount,
                 region_col=normalized_region_col,
                 phased=phased,
-                numeric_policy=numeric_policy,
+                numeric_policy=global_policy,
             )
 
         result_frames: list[pd.DataFrame] = []
@@ -1110,6 +1160,17 @@ def run_per_donor_analysis(
             donor_id = str(donor_id)
             donor_rows = eligible_rows.loc[eligible_rows["donor_id"] == donor_id].copy()
             donor_fit_rows = fit_rows.loc[fit_rows["donor_id"] == donor_id].copy()
+            donor_policy = (
+                numeric_policy
+                if numeric_policy is not None
+                else _resolve_auto_numeric_policy(
+                    donor_fit_rows,
+                    model=model,
+                    unit=normalized_unit,
+                    region_col=normalized_region_col,
+                    pseudocount=pseudocount,
+                )
+            )
             fit = global_fit or _fit_dispersion(
                 donor_fit_rows,
                 work / "donor_fit.tsv",
@@ -1118,7 +1179,7 @@ def run_per_donor_analysis(
                 pseudocount=pseudocount,
                 region_col=normalized_region_col,
                 phased=phased,
-                numeric_policy=numeric_policy,
+                numeric_policy=donor_policy,
             )
             rust_region_col, _ = _prepare_analysis_table(
                 donor_rows,

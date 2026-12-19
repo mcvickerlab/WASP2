@@ -759,7 +759,12 @@ def test_parity_with_wasp2_rust_when_neutral_snps(tmp_path: Path) -> None:
     rust_df = (
         pd.DataFrame(
             wasp2_rust.analyze_imbalance(
-                str(tsv_p), min_count=10, pseudocount=1, method="single", region_col="region"
+                str(tsv_p),
+                min_count=10,
+                pseudocount=1,
+                method="single",
+                region_col="region",
+                numeric_policy="original-csv",
             )
         )
         .set_index("region")

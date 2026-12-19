@@ -44,7 +44,7 @@ pyo3-build-config = "0.29"
 
 [features]
 research-linear = []
-default = []
+default = ["research-linear"]
 extension-module = ["pyo3/extension-module"]
 
 [profile.release]

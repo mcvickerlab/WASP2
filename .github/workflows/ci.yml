@@ -135,7 +135,7 @@ jobs:
       - name: Verify Rust extension loads
         run: |
           source .venv/bin/activate
-          python -c "import wasp2_rust; assert not getattr(wasp2_rust, 'RESEARCH_LINEAR', False); print('wasp2_rust loaded:', wasp2_rust.__file__)"
+          python -c "import wasp2_rust; assert getattr(wasp2_rust, 'RESEARCH_LINEAR', False) is True; assert wasp2_rust.research_linear_enabled() is True; print('wasp2_rust loaded:', wasp2_rust.__file__)"
 
       - name: Pin historical numerical reference for the full real ATAC matrix
         if: matrix.python-version == '3.11'
@@ -240,7 +240,7 @@ jobs:
         run: cargo fmt --check
 
   research-linear:
-    name: Opt-in linear wheel (${{ matrix.runner }})
+    name: Bounded linear reference wheel (${{ matrix.runner }})
     if: inputs.source_ref == ''
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
@@ -261,7 +261,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7  # stable
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884  # v10.3.0
 
-      - name: Build and install the opt-in wheel
+      - name: Build and install the default wheel
         run: |
           sudo apt-get update
           sudo apt-get install -y libhts-dev libbz2-dev liblzma-dev zlib1g-dev libssl-dev pkg-config libclang-dev
@@ -269,8 +269,8 @@ jobs:
           source .venv/bin/activate
           uv pip install maturin
           export PYO3_PYTHON="$(command -v python)"
-          cargo test --locked --release --manifest-path rust/Cargo.toml --features research-linear --lib
-          maturin build --locked --release --features research-linear -i "$PYO3_PYTHON" -o "$RUNNER_TEMP/wheels"
+          cargo test --locked --release --manifest-path rust/Cargo.toml --lib
+          maturin build --locked --release -i "$PYO3_PYTHON" -o "$RUNNER_TEMP/wheels"
           uv pip install "$RUNNER_TEMP"/wheels/*.whl pytest numpy==1.26.4 scipy==1.13.1
           uv pip check
 
@@ -291,6 +291,7 @@ jobs:
           for module in (analysis, wasp2_rust, native):
               assert Path(module.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
           assert native.RESEARCH_LINEAR is True
+          assert wasp2_rust.research_linear_enabled() is True
           files = ["bounded_reference", "donor_archive_parity", "public_atac_matrix", "centered_arithmetic"]
           tests = [f"tests/analysis/test_{name}.py" for name in files]
 

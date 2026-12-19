@@ -646,8 +646,22 @@ fn results_to_py<'py>(
     Ok(py_list)
 }
 
+fn parse_numeric_policy(numeric_policy: Option<&str>) -> PyResult<analysis::NumericPolicy> {
+    match numeric_policy {
+        None => Ok(analysis::NumericPolicy::Auto),
+        Some(value) => value
+            .parse()
+            .map_err(|e| PyValueError::new_err(format!("{e}"))),
+    }
+}
+
 #[pyfunction]
-#[pyo3(signature = (tsv_path, min_count=10, pseudocount=1, method="single", phased=false, region_col=None, numeric_policy="original-csv"))]
+fn research_linear_enabled() -> bool {
+    cfg!(feature = "research-linear")
+}
+
+#[pyfunction]
+#[pyo3(signature = (tsv_path, min_count=10, pseudocount=1, method="single", phased=false, region_col=None, numeric_policy=None))]
 fn analyze_imbalance(
     py: Python,
     tsv_path: &str,
@@ -656,16 +670,14 @@ fn analyze_imbalance(
     method: &str,
     phased: bool,
     region_col: Option<String>,
-    numeric_policy: &str,
+    numeric_policy: Option<&str>,
 ) -> PyResult<Py<PyAny>> {
     let config = analysis::AnalysisConfig {
         min_count,
         pseudocount,
         method: parse_analysis_method(method)?,
         phased,
-        numeric_policy: numeric_policy
-            .parse()
-            .map_err(|e| PyValueError::new_err(format!("{e}")))?,
+        numeric_policy: parse_numeric_policy(numeric_policy)?,
     };
     let variants = read_analysis_variants(tsv_path, region_col.as_deref())?;
     let output = analysis::analyze_imbalance_detailed(variants, &config)
@@ -768,7 +780,7 @@ fn bh_fdr_adjust_py(pvals: Vec<f64>) -> Vec<f64> {
 
 /// Fit balanced-null dispersion without testing allelic effects.
 #[pyfunction]
-#[pyo3(signature = (tsv_path, min_count=10, pseudocount=1, method="single", phased=false, region_col=None, numeric_policy="original-csv"))]
+#[pyo3(signature = (tsv_path, min_count=10, pseudocount=1, method="single", phased=false, region_col=None, numeric_policy=None))]
 fn fit_imbalance_dispersion(
     py: Python,
     tsv_path: &str,
@@ -777,7 +789,7 @@ fn fit_imbalance_dispersion(
     method: &str,
     phased: bool,
     region_col: Option<String>,
-    numeric_policy: &str,
+    numeric_policy: Option<&str>,
 ) -> PyResult<Py<PyAny>> {
     use pyo3::types::PyDict;
 
@@ -787,9 +799,7 @@ fn fit_imbalance_dispersion(
         pseudocount,
         method: analysis_method,
         phased,
-        numeric_policy: numeric_policy
-            .parse()
-            .map_err(|e| PyValueError::new_err(format!("{e}")))?,
+        numeric_policy: parse_numeric_policy(numeric_policy)?,
     };
     let variants = read_analysis_variants(tsv_path, region_col.as_deref())?;
     let fit = analysis::fit_imbalance_dispersion(variants, &config)
@@ -828,7 +838,7 @@ fn fit_imbalance_dispersion(
 /// Supplying `rho` (single) or all four linear parameters runs a fixed-nuisance
 /// test. Omitting them retains the legacy fit-and-test behavior.
 #[pyfunction]
-#[pyo3(signature = (tsv_path, min_count=10, pseudocount=1, phased=false, region_col=None, method="single", rho=None, linear_d1=None, linear_d2=None, linear_depth_center=None, linear_depth_scale=None, exact_snv=None, numeric_policy="original-csv"))]
+#[pyo3(signature = (tsv_path, min_count=10, pseudocount=1, phased=false, region_col=None, method="single", rho=None, linear_d1=None, linear_d2=None, linear_depth_center=None, linear_depth_scale=None, exact_snv=None, numeric_policy=None))]
 #[allow(clippy::too_many_arguments)]
 fn analyze_imbalance_run(
     py: Python,
@@ -844,7 +854,7 @@ fn analyze_imbalance_run(
     linear_depth_center: Option<f64>,
     linear_depth_scale: Option<f64>,
     exact_snv: Option<bool>,
-    numeric_policy: &str,
+    numeric_policy: Option<&str>,
 ) -> PyResult<Py<PyAny>> {
     use pyo3::types::PyDict;
 
@@ -869,9 +879,7 @@ fn analyze_imbalance_run(
         pseudocount,
         method: analysis_method,
         phased,
-        numeric_policy: numeric_policy
-            .parse()
-            .map_err(|e| PyValueError::new_err(format!("{e}")))?,
+        numeric_policy: parse_numeric_policy(numeric_policy)?,
     };
     let variants = read_analysis_variants(tsv_path, region_col.as_deref())?;
     let output = match fixed_parameters {
@@ -1591,6 +1599,7 @@ fn stable_betabinom(k: Vec<f64>, n: Vec<f64>, a: Vec<f64>, b: Vec<f64>) -> PyRes
 fn wasp2_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
     #[cfg(feature = "research-linear")]
     m.add("RESEARCH_LINEAR", true)?;
+    m.add_function(wrap_pyfunction!(research_linear_enabled, m)?)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     // Report the linked C library, independently of the Rust binding version.
     let native_version = unsafe { rust_htslib::htslib::hts_version() };

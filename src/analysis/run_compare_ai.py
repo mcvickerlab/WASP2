@@ -22,7 +22,7 @@ def run_ai_comparison(
     groups: str | list[str] | None = None,
     out_file: str | Path | None = None,
     z_cutoff: float | None = None,
-    numeric_policy: str = "original-csv",
+    numeric_policy: str | None = None,
 ) -> None:
     # Create data class that holds input data
     ai_files: WaspAnalysisSC = WaspAnalysisSC(

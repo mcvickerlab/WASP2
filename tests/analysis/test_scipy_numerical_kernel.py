@@ -322,7 +322,7 @@ def test_original_csv_fixed_null_preserves_uint16_dispatch(tmp_path, ref, total,
     ).to_csv(path, sep="\t", index=False)
     rho = 0.03
     result = wasp2_rust.analyze_imbalance_run(
-        str(path), region_col="region", rho=rho, pseudocount=0
+        str(path), region_col="region", rho=rho, pseudocount=0, numeric_policy="original-csv"
     )
     # Independently frozen UInt16 array results from the pinned archive runtime.
     assert result["numeric_policy"] == "original-csv"
@@ -353,7 +353,7 @@ def test_original_csv_policy_selects_one_safe_contract_for_entire_run(tmp_path, 
         ]
     ).to_csv(path, sep="\t", index=False)
     result = wasp2_rust.analyze_imbalance_run(
-        str(path), region_col="region", rho=0.03, pseudocount=pc
+        str(path), region_col="region", rho=0.03, pseudocount=pc, numeric_policy="original-csv"
     )
     assert result["numeric_policy"] == policy
     low = next(row for row in result["results"] if row["region"] == "1")

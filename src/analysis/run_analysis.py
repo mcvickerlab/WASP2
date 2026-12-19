@@ -263,7 +263,7 @@ def run_ai_analysis(
     matched_control_counts: str | Path | None = None,
     anchor_dispersion_counts: str | Path | None = None,
     fixed_family_fdr: bool = False,
-    numeric_policy: str = "original-csv",
+    numeric_policy: str | None = None,
 ) -> dict[str, Any] | None:
     """Run allelic imbalance analysis pipeline.
 
@@ -322,7 +322,7 @@ def run_ai_analysis(
         for opt in (reference, calibration_mode, matched_control_counts, anchor_dispersion_counts)
     ) or bool(fixed_family_fdr)
 
-    if numeric_policy not in {"original-csv", "centered"}:
+    if numeric_policy is not None and numeric_policy not in {"original-csv", "centered"}:
         raise ValueError("numeric_policy must be 'original-csv' or 'centered'")
     if numeric_policy == "centered" and (
         model not in (None, "single")
@@ -332,7 +332,7 @@ def run_ai_analysis(
         raise ValueError(
             "Centered arithmetic requires single dispersion without offsets or context calibration."
         )
-    policy_args = {"numeric_policy": numeric_policy} if numeric_policy == "centered" else {}
+    policy_args = {"numeric_policy": numeric_policy} if numeric_policy is not None else {}
 
     if not experimental_context_calibration and has_exp_cal_opts:
         raise ValueError(

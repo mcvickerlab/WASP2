@@ -86,6 +86,10 @@ pub struct AnalysisOutput {
 /// Select the numerical input contract independently of count storage.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NumericPolicy {
+    /// Default policy: use `Centered` for `Single` when all retained regions
+    /// have positive adjusted counts and total adjusted depth <= 65,535;
+    /// otherwise fall back cleanly to `Wide`.
+    Auto,
     Centered,
     OriginalCsv,
     Wide,
@@ -94,6 +98,7 @@ pub enum NumericPolicy {
 impl NumericPolicy {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Auto => "centered",
             Self::OriginalCsv => "original-csv",
             Self::Wide => "wide",
             Self::Centered => "centered",
@@ -103,7 +108,7 @@ impl NumericPolicy {
     fn logpmf(self, k: u32, n: u32, alpha: f64, beta: f64, scalar: bool) -> Result<f64> {
         match self {
             Self::OriginalCsv => betabinom_logpmf_csv(k, n, alpha, beta, scalar),
-            Self::Wide | Self::Centered => betabinom_logpmf(k, n, alpha, beta),
+            Self::Wide | Self::Centered | Self::Auto => betabinom_logpmf(k, n, alpha, beta),
         }
     }
 }
@@ -243,7 +248,7 @@ pub struct DispersionFit {
 impl Default for AnalysisConfig {
     fn default() -> Self {
         Self {
-            numeric_policy: NumericPolicy::Wide,
+            numeric_policy: NumericPolicy::Auto,
             min_count: 10,
             pseudocount: 1,
             method: AnalysisMethod::Single,
@@ -1446,25 +1451,45 @@ struct PreparedAnalysis {
     effective_phased: bool,
 }
 
+fn centered_applicable(method: AnalysisMethod, variants: &[VariantCounts]) -> bool {
+    if method != AnalysisMethod::Single {
+        return false;
+    }
+    let mut region_depths: HashMap<&str, u64> = HashMap::new();
+    for v in variants {
+        if v.ref_count == 0 || v.alt_count == 0 {
+            return false;
+        }
+        let depth = u64::from(v.ref_count) + u64::from(v.alt_count);
+        if depth > u64::from(u16::MAX) {
+            return false;
+        }
+        let entry = region_depths.entry(v.region.as_str()).or_insert(0);
+        *entry = entry.saturating_add(depth);
+        if *entry > u64::from(u16::MAX) {
+            return false;
+        }
+    }
+    true
+}
+
 fn prepare_analysis(
     variants: Vec<VariantCounts>,
     config: &AnalysisConfig,
 ) -> Result<PreparedAnalysis> {
-    let numeric_policy = if config.numeric_policy == NumericPolicy::Centered {
-        NumericPolicy::Centered
-    } else if config.numeric_policy == NumericPolicy::OriginalCsv
+    anyhow::ensure!(
+        !(config.numeric_policy == NumericPolicy::Centered
+            && config.method == AnalysisMethod::Linear),
+        "Centered arithmetic requires single dispersion"
+    );
+    let original_csv_safe = config.numeric_policy == NumericPolicy::OriginalCsv
         && variants.iter().all(|v| {
             v.ref_count
                 .checked_add(config.pseudocount)
                 .zip(v.alt_count.checked_add(config.pseudocount))
                 .and_then(|(r, a)| r.checked_add(a))
                 .is_some_and(|n| n < u32::from(u16::MAX))
-        })
-    {
-        NumericPolicy::OriginalCsv
-    } else {
-        NumericPolicy::Wide
-    };
+        });
     let threshold = config
         .pseudocount
         .checked_mul(2)
@@ -1510,6 +1535,24 @@ fn prepare_analysis(
             before - deduped.len()
         );
     }
+    let numeric_policy = match config.numeric_policy {
+        NumericPolicy::Centered => NumericPolicy::Centered,
+        NumericPolicy::OriginalCsv => {
+            if original_csv_safe {
+                NumericPolicy::OriginalCsv
+            } else {
+                NumericPolicy::Wide
+            }
+        }
+        NumericPolicy::Wide => NumericPolicy::Wide,
+        NumericPolicy::Auto => {
+            if centered_applicable(config.method, &deduped) {
+                NumericPolicy::Centered
+            } else {
+                NumericPolicy::Wide
+            }
+        }
+    };
     Ok(PreparedAnalysis {
         numeric_policy,
         variants: deduped,
@@ -2998,5 +3041,86 @@ mod tests {
         .unwrap();
         assert_eq!(res_unph[0].base.snp_count, 2);
         assert!(res_unph[0].base.pval > 0.99);
+    }
+
+    #[test]
+    fn test_auto_numeric_policy_prefers_centered_and_falls_back_cleanly() {
+        // Default single model with positive adjusted counts and N <= 65535 uses Centered.
+        let normal = analyze_imbalance_detailed(
+            vec![vc_peak(100, 20, 20, None)],
+            &AnalysisConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(normal.numeric_policy, NumericPolicy::Centered);
+        assert_eq!(normal.results[0].pval, 1.0);
+
+        // Linear model auto-falls back to Wide.
+        let linear = analyze_imbalance_detailed(
+            vec![vc_peak(100, 12, 8, None), vc_peak(200, 18, 22, None)],
+            &AnalysisConfig {
+                method: AnalysisMethod::Linear,
+                ..AnalysisConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(linear.numeric_policy, NumericPolicy::Wide);
+
+        // Single-SNP adjusted depth > 65535 auto-falls back to Wide.
+        let high_depth = analyze_imbalance_detailed(
+            vec![vc_peak(100, 40000, 40000, None)],
+            &AnalysisConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(high_depth.numeric_policy, NumericPolicy::Wide);
+
+        // Multi-SNP region sum > 65535 (each SNP <= 65535) auto-falls back to Wide.
+        let high_region = analyze_imbalance_detailed(
+            vec![
+                vc_peak(100, 20000, 20000, None),
+                vc_peak(200, 20000, 20000, None),
+            ],
+            &AnalysisConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(high_region.numeric_policy, NumericPolicy::Wide);
+
+        // Zero adjusted count (pseudocount = 0) auto-falls back to Wide.
+        let zero_count = analyze_imbalance_detailed(
+            vec![vc_peak(100, 20, 0, None)],
+            &AnalysisConfig {
+                pseudocount: 0,
+                ..AnalysisConfig::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(zero_count.numeric_policy, NumericPolicy::Wide);
+
+        // Explicit Centered fails closed on Linear, zero count, and N > 65535.
+        assert!(analyze_imbalance_detailed(
+            vec![vc_peak(100, 12, 8, None), vc_peak(200, 18, 22, None)],
+            &AnalysisConfig {
+                method: AnalysisMethod::Linear,
+                numeric_policy: NumericPolicy::Centered,
+                ..AnalysisConfig::default()
+            },
+        )
+        .is_err());
+        assert!(analyze_imbalance_detailed(
+            vec![vc_peak(100, 20, 0, None)],
+            &AnalysisConfig {
+                pseudocount: 0,
+                numeric_policy: NumericPolicy::Centered,
+                ..AnalysisConfig::default()
+            },
+        )
+        .is_err());
+        assert!(analyze_imbalance_detailed(
+            vec![vc_peak(100, 40000, 40000, None)],
+            &AnalysisConfig {
+                numeric_policy: NumericPolicy::Centered,
+                ..AnalysisConfig::default()
+            },
+        )
+        .is_err());
     }
 }

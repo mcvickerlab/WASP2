@@ -57,6 +57,7 @@ def test_donor_results_match_separate_archived_python(tmp_path, unit, phased, di
         phased=phased,
         pseudocount=pc,
         min_donor_observations=4,
+        numeric_policy="original-csv",
     )
     actual = pd.read_csv(paths["results"], sep="\t")
     expected = (
@@ -96,6 +97,7 @@ def test_donor_default_pseudocount_matches_python(tmp_path):
         unit="feature",
         region_col="region",
         min_donor_observations=4,
+        numeric_policy="original-csv",
     )
     actual = pd.read_csv(paths["results"], sep="\t").rename(columns={"feature_id": "region"})
     expected = load_archive()["as_analysis"].get_imbalance(str(count_file), region_col="region")
@@ -260,6 +262,7 @@ def test_overlapping_donor_features_match_python(tmp_path, dispersion_scope, pha
         phased=phased,
         pseudocount=pc,
         min_donor_observations=4,
+        numeric_policy="original-csv",
     )
     actual = pd.read_csv(paths["results"], sep="\t").rename(columns={"feature_id": "region"})
     fits = pd.read_csv(paths["dispersion"], sep="\t").set_index("donor_id")
@@ -539,6 +542,7 @@ def test_distinct_repeated_snp_observations_match_archive(tmp_path, unit, phased
         pseudocount=pc,
         dispersion_scope=scope,
         min_donor_observations=4,
+        numeric_policy="original-csv",
     )
     actual = pd.read_csv(paths["results"], sep="\t")
     for _, observed in actual.groupby("donor_id"):
@@ -578,6 +582,7 @@ def test_unphased_duplicate_gt_is_ignored(tmp_path):
         region_col="region",
         phased=False,
         min_donor_observations=4,
+        numeric_policy="original-csv",
     )
     actual = pd.read_csv(paths["results"], sep="\t").rename(columns={"feature_id": "region"})
     assert compare_frames(expected, actual)["status"] == "PASS"
@@ -678,6 +683,7 @@ def test_linear_donor_matches_archive_fitting(tmp_path, depth_case, scope, pc, p
         phased=phased,
         dispersion_scope=scope,
         min_donor_observations=4,
+        numeric_policy="original-csv",
     )
     actual = pd.read_csv(paths["results"], sep="\t").rename(columns={"feature_id": "region"})
     fits = pd.read_csv(paths["dispersion"], sep="\t")
@@ -736,7 +742,9 @@ def test_global_wide_fit_keeps_low_depth_donor_on_same_numeric_policy(tmp_path):
     low_file = tmp_path / "low.tsv"
     low.to_csv(low_file, sep="\t", index=False)
     fixed = {"rho": float(fits.loc["low", "rho"]), "pseudocount": 0, "region_col": "region"}
-    original = wasp2_rust.analyze_imbalance_run(str(low_file), **fixed)
+    original = wasp2_rust.analyze_imbalance_run(
+        str(low_file), numeric_policy="original-csv", **fixed
+    )
     wide = wasp2_rust.analyze_imbalance_run(str(low_file), numeric_policy="wide", **fixed)
     # The low donor alone is legacy-representable: forwarding is necessary,
     # rather than merely rediscovering Wide from each donor's own count range.
