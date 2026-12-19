@@ -10,6 +10,12 @@ from wasp2.samples import normalize_names
 from .run_counting import run_count_variants
 from .run_counting_cohort import run_count_cohort
 
+BACKGROUND_HELP = (
+    "Indexed donor VCF/BCF for ordinary BAMs in indel or joint mode. Defaults to the "
+    "input VCF. For a target panel, supply the full donor VCF with homozygous ALT "
+    "and neighboring indels. Missing variants can bias counts."
+)
+
 
 class AnalysisUnitChoice(str, Enum):
     snv = "snv"
@@ -138,7 +144,7 @@ def count_variants(
             "--variants",
             help=(
                 "Variant class mode: 'snv' (default, fast SNV-only counter), "
-                "'indel' (1-20 bp phased indels from WI/WA/WC-certified BAM), or "
+                "'indel' (1-20 bp indels), or "
                 "'joint' (unified SNV + 1-20 bp indel counts)."
             ),
         ),
@@ -150,14 +156,21 @@ def count_variants(
             help="Indexed reference FASTA (.fai required) for --variants indel or --variants joint.",
         ),
     ] = None,
+    background_vcf: Annotated[
+        str | None,
+        typer.Option(
+            "--background-vcf", help=BACKGROUND_HELP, rich_help_panel="Advanced counting options"
+        ),
+    ] = None,
     admission_mode: Annotated[
         AdmissionModeChoice,
         typer.Option(
             "--admission-mode",
+            rich_help_panel="Advanced counting options",
             help=(
-                "Primary count admission tier for --variants {indel, joint}: "
-                "'expanded-1b' (default, raw integer 1B counts; nested 1A always written to sidecar TSV) "
-                "or 'common-support-1a' (restricted nested 1A common-support subset)."
+                "Certified BAMs only. Select retained direct evidence. "
+                "'expanded-1b' (default) includes all admitted observations. "
+                "'common-support-1a' restricts counts to shared support. Both appear in the sidecar."
             ),
         ),
     ] = AdmissionModeChoice.expanded_1b,
@@ -165,6 +178,7 @@ def count_variants(
         str | None,
         typer.Option(
             "--emit-capture-offset",
+            rich_help_panel="Experimental options",
             help=(
                 "Optional path to a calibrated capture-offset JSON (or numeric eta > 0, or 'none') "
                 "to append eta_capture_offset, theta_adjusted_1b, and +-10% sensitivity intervals in the "
@@ -176,6 +190,7 @@ def count_variants(
         bool,
         typer.Option(
             "--emit-haplotype-inferred/--no-emit-haplotype-inferred",
+            rich_help_panel="Experimental options",
             help=(
                 "Append optional `haplotype_inferred_only_{ref,alt}_count` and "
                 "`combined_direct_plus_inferred_{ref,alt}_count` columns (requires BAM from "
@@ -195,6 +210,7 @@ def count_variants(
         DedupScopeChoice,
         typer.Option(
             "--dedup-scope",
+            rich_help_panel="Advanced counting options",
             help=(
                 "Original-fragment deduplication scope in --variants {indel, joint}: "
                 "'auto' (default: 'per-region' when --region is given so 1 fragment contributes <=1 "
@@ -312,6 +328,44 @@ def count_variants(
 
     if effective_mode in ("indel", "joint"):
         try:
+            from .direct_counting import certified_header, count_direct_variants
+
+            if not certified_header(bam, background_vcf):
+                if (
+                    admission_mode != AdmissionModeChoice.expanded_1b
+                    or emit_capture_offset
+                    or emit_haplotype_inferred
+                    or mask_snvs_bed
+                ):
+                    raise ValueError(
+                        "Admission tiers, capture offsets, inferred evidence and masks require a certified BAM"
+                    )
+                if (
+                    not use_rust
+                    or not biallelic_only
+                    or vcf_bed
+                    or intersect_bed
+                    or gene_feature
+                    or gene_attribute
+                    or gene_parent
+                ):
+                    raise ValueError(
+                        "Direct indel counting requires Rust, biallelic targets and VCF input without preprocessing overrides"
+                    )
+                count_direct_variants(
+                    bam,
+                    variants,
+                    reference,
+                    effective_mode,
+                    samples,
+                    background_vcf,
+                    out_file,
+                    max_indel_len,
+                    regions=region_file,
+                    use_region_names=use_region_names,
+                    dedup_scope=dedup_scope.value,
+                )
+                return
             run_combinatorics_count_variants(
                 bam_file=bam,
                 variant_file=variants,
@@ -328,10 +382,12 @@ def count_variants(
                 dedup_scope=dedup_scope.value,
                 mask_snvs_bed=mask_snvs_bed,
             )
-        except (ValueError, FileNotFoundError) as exc:
+        except (ValueError, OSError) as exc:
             raise typer.BadParameter(str(exc)) from exc
         return
 
+    if background_vcf is not None:
+        raise typer.BadParameter("--background-vcf requires --variants indel or joint")
     run_count_variants(
         bam_file=bam,
         variant_file=variants,
@@ -472,11 +528,21 @@ def count_variants_sc(
         typer.Option(
             "--variants",
             help=(
-                "Variant class mode: 'snv' (default), 'indel' (1-20 bp indels from WI/WA-certified BAM), "
+                "Variant class mode: 'snv' (default), 'indel' (1-20 bp indels), "
                 "or 'joint' (unified SNV + 1-20 bp indel per-cell counting)."
             ),
         ),
     ] = VariantModeChoice.snv,
+    reference: Annotated[
+        str | None,
+        typer.Option("--reference", help="Indexed FASTA for ordinary BAMs in indel or joint mode."),
+    ] = None,
+    background_vcf: Annotated[
+        str | None,
+        typer.Option(
+            "--background-vcf", help=BACKGROUND_HELP, rich_help_panel="Advanced counting options"
+        ),
+    ] = None,
     include_indels: Annotated[
         bool,
         typer.Option(
@@ -498,6 +564,44 @@ def count_variants_sc(
     effective_mode = variant_mode.value
     if include_indels and effective_mode == "snv":
         effective_mode = "joint"
+
+    if effective_mode == "snv":
+        if background_vcf is not None or reference is not None:
+            raise typer.BadParameter(
+                "--reference and --background-vcf require --variants indel or joint"
+            )
+    else:
+        from .direct_counting import (
+            certified_header,
+            count_direct_variants,
+            validate_sc_certificate,
+        )
+
+        try:
+            certificate = certified_header(bam, background_vcf)
+            if not certificate:
+                if not biallelic_only:
+                    raise ValueError("Direct indel counting requires biallelic targets")
+                count_direct_variants(
+                    bam,
+                    variants,
+                    reference,
+                    effective_mode,
+                    samples,
+                    background_vcf,
+                    out_file,
+                    max_indel_len,
+                    regions=feature_file,
+                    barcode_file=barcodes,
+                )
+                return
+            samples = [
+                validate_sc_certificate(
+                    bam, variants, certificate, effective_mode, samples, reference
+                )
+            ]
+        except (ValueError, OSError) as exc:
+            raise typer.BadParameter(str(exc)) from exc
 
     run_count_variants_sc(
         bam_file=bam,
