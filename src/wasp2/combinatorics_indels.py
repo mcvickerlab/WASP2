@@ -457,6 +457,81 @@ def classify_repeat_subcontext(
     return "nonrepeat"
 
 
+def _indexed_window_expand_and_slice(
+    clean_sites: list[dict[str, Any]],
+    merged_spans: list[list[int]] | list[tuple[int, int]],
+    contig_len: int,
+    eff_flank_bp: int,
+) -> list[tuple[int, int, list[dict[str, Any]]]]:
+    """O(N + M log(N/M) + K) prefix-max s_hi + bisect sweep-line equivalent to double linear scan.
+
+    Preserves 100% bitwise-identical (win_lo0, win_hi0, in_win) outputs across all pos0-sorted
+    clean_sites, including variable-length deletions spanning downstream SNVs and chained
+    boundary-straddling deletions at win_hi0.
+    """
+    n_sites = len(clean_sites)
+    if n_sites == 0 or not merged_spans:
+        return [
+            (max(0, sp_lo - eff_flank_bp), min(contig_len, sp_hi + eff_flank_bp), [])
+            for sp_lo, sp_hi in merged_spans
+        ]
+
+    pos0_arr: list[int] = [0] * n_sites
+    end0_arr: list[int] = [0] * n_sites
+    pref_max_end0: list[int] = [0] * n_sites
+    running_max = -1
+    for idx, s in enumerate(clean_sites):
+        s_lo = int(s["pos0"])
+        s_hi = s_lo + len(str(s["alleles"][0]))
+        pos0_arr[idx] = s_lo
+        end0_arr[idx] = s_hi
+        if s_hi > running_max:
+            running_max = s_hi
+        pref_max_end0[idx] = running_max
+
+    results: list[tuple[int, int, list[dict[str, Any]]]] = []
+    mono_pref_idx = 0
+    mono_pos_idx = 0
+    prev_win_lo0_init = -1
+    prev_win_lo0 = -1
+
+    b_left = bisect.bisect_left
+    b_right = bisect.bisect_right
+
+    for sp_lo, sp_hi in merged_spans:
+        win_lo0_init = max(0, sp_lo - eff_flank_bp)
+        win_hi0 = min(contig_len, sp_hi + eff_flank_bp)
+
+        pref_lo_hint = mono_pref_idx if win_lo0_init >= prev_win_lo0_init else 0
+        i_lo = b_right(pref_max_end0, win_lo0_init, pref_lo_hint)
+        mono_pref_idx = i_lo
+        prev_win_lo0_init = win_lo0_init
+
+        win_lo0 = win_lo0_init
+        if i_lo < n_sites and pos0_arr[i_lo] < win_lo0:
+            win_lo0 = pos0_arr[i_lo]
+
+        search_lo = i_lo if win_hi0 >= win_lo0_init else 0
+        while True:
+            i_hi = b_right(pref_max_end0, win_hi0, search_lo)
+            if i_hi < n_sites and pos0_arr[i_hi] < win_hi0:
+                win_hi0 = end0_arr[i_hi]
+                search_lo = i_hi + 1
+            else:
+                break
+
+        pos_lo_hint = mono_pos_idx if win_lo0 >= prev_win_lo0 else 0
+        left_idx = b_left(pos0_arr, win_lo0, pos_lo_hint)
+        mono_pos_idx = left_idx
+        prev_win_lo0 = win_lo0
+
+        right_bound = b_right(pos0_arr, win_hi0, left_idx)
+        in_win = [clean_sites[i] for i in range(left_idx, right_bound) if end0_arr[i] <= win_hi0]
+        results.append((win_lo0, win_hi0, in_win))
+
+    return results
+
+
 def parse_vcf_for_combinatorics(
     *,
     variant_file: str | Path,
@@ -658,6 +733,7 @@ def parse_vcf_for_combinatorics(
 
     clusters: list[dict[str, Any]] = []
     cluster_focal_snvs: dict[str, dict[str, Any]] = {}
+    dropped_focal_lids: set[str] = set()
 
     for chrom, raw_sites in donor_sites_by_chrom.items():
         raw_sites.sort(key=lambda s: (int(s["pos0"]), len(str(s["alleles"][0]))))
@@ -671,7 +747,7 @@ def parse_vcf_for_combinatorics(
                     clean_sites.pop()
                 else:
                     if s["is_focal_indel"]:
-                        focal_indels = [f for f in focal_indels if f["locus_id"] != s["locus_id"]]
+                        dropped_focal_lids.add(str(s["locus_id"]))
                         excluded_indels.append(
                             {
                                 "chrom": chrom,
@@ -705,23 +781,10 @@ def parse_vcf_for_combinatorics(
                 merged_spans[-1][1] = max(merged_spans[-1][1], hi)
 
         eff_flank_bp = int(_stage9_flags()["flank_bp"])
-        for sp_lo, sp_hi in merged_spans:
-            win_lo0 = max(0, sp_lo - eff_flank_bp)
-            win_hi0 = min(contig_len, sp_hi + eff_flank_bp)
-            for s in clean_sites:
-                s_lo = int(s["pos0"])
-                s_hi = s_lo + len(str(s["alleles"][0]))
-                if s_lo < win_lo0 < s_hi:
-                    win_lo0 = s_lo
-                if s_lo < win_hi0 < s_hi:
-                    win_hi0 = s_hi
-
-            in_win = [
-                s
-                for s in clean_sites
-                if int(s["pos0"]) >= win_lo0
-                and int(s["pos0"]) + len(str(s["alleles"][0])) <= win_hi0
-            ]
+        indexed_windows = _indexed_window_expand_and_slice(
+            clean_sites, merged_spans, contig_len, eff_flank_bp
+        )
+        for (sp_lo, sp_hi), (win_lo0, win_hi0, in_win) in zip(merged_spans, indexed_windows):
 
             def _is_owned_by_span(
                 site_obj: dict[str, Any], _sp_lo: int = sp_lo, _sp_hi: int = sp_hi
@@ -834,6 +897,9 @@ def parse_vcf_for_combinatorics(
                     "focal_locus_ids": focal_lids_all,
                 }
             )
+
+    if dropped_focal_lids:
+        focal_indels = [f for f in focal_indels if f["locus_id"] not in dropped_focal_lids]
 
     if clusters:
         try:
@@ -1535,6 +1601,11 @@ def run_combinatorics_make_reads(
                 for v_as in (_s0_proper_pair_as_fast(qn_k),)
                 if v_as is not None
             }
+            s0_prim_mates.clear()
+            s0_prim_as_geom.clear()
+            clean_offtarget_skip.clear()
+            skip_for_patch_sorted = sorted(skip_for_patch)
+            skip_for_patch.clear()
             s0_wanted_pre = sorted(indel_qname_to_clusters.keys())
             cand_tsv_early = state_dir / "candidate_indel_fastq.tsv"
             n_uncap_fq, csr_wall_s, resc_tuples, missing_early = (
@@ -1542,7 +1613,7 @@ def run_combinatorics_make_reads(
                     str(Path(fastq_r1).resolve()),
                     str(Path(fastq_r2).resolve()),
                     s0_wanted_pre,
-                    sorted(skip_for_patch),
+                    skip_for_patch_sorted,
                     s0_as_dict,
                     v2_spec["csr_contigs"],
                     str(cand_tsv_early),
@@ -1550,6 +1621,8 @@ def run_combinatorics_make_reads(
                     max(1, int(threads)),
                 )
             )
+            s0_as_dict.clear()
+            del skip_for_patch_sorted
             if missing_early:
                 raise ValueError(
                     f"Missing {len(missing_early)} BAM QNAMEs in --fastq-r1/--fastq-r2 (e.g. {missing_early[0]!r})"
