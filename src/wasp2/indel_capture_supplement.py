@@ -12,10 +12,11 @@ indel counterfactual engine ever sees the fragment.
 `cis-SNP` alleles substituted so capture is `100%` invariant to haplotype phase switches or `0/1`
 unphased VCFs). Only read pairs NOT already captured at a target indel cluster in `S0` are queried
 against the patch index:
-1. With `--indel-capture-supplement none` (default), zero patch FASTAs or supplement queries are built
-   (`0` overhead); when `focal-patch` is enabled, already-captured `S0` pairs skip patch alignment, and
-   all indel evaluations use uniform bidirectional `(+/-)` genomic decoy windows and `0x100`-aware
-   `MAPQ == 0` unenumerated-multimapper detection.
+1. With `--indel-capture-supplement none`, zero patch FASTAs or supplement queries are built
+   (`0` overhead); by default (`focal-patch-v2` on paired original FASTQs) or when `focal-patch` is
+   selected, already-captured `S0` pairs skip patch alignment, and all indel evaluations use uniform
+   bidirectional `(+/-)` genomic decoy windows and `0x100`-aware `MAPQ == 0` unenumerated-multimapper
+   detection.
 2. Every original `GRCh38` `S0` alignment of a rescued read pair is **retained** in `orig_offtarget_hits`
    (and in CLI mode, the original read pair is also emitted alongside counterfactual queries into the
    full-`GRCh38` remap FASTQ batch so off-target paralogs are always discovered even from pre-filtered BAMs).

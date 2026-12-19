@@ -52,6 +52,7 @@ ALLOWED_BACKGROUND_POLICIES = ("marginalized", "robust-agreement", "maximized")
 ALLOWED_ADMISSION_MODES = ("expanded-1b", "common-support-1a")
 ALLOWED_DEDUP_SCOPES = ("auto", "per-region", "per-target")
 ALLOWED_CAPTURE_SUPPLEMENTS = ("none", "focal-patch", "focal-patch-v2")
+DEFAULT_INDEL_CAPTURE_SUPPLEMENT = "focal-patch-v2"
 
 DEFAULT_MAX_INDEL_LEN = 20
 MAX_SUPPORTED_INDEL_LEN = 20
@@ -248,7 +249,7 @@ def normalize_dedup_scope(scope: str | None) -> str:
 
 def normalize_capture_supplement(supplement: str | None) -> str:
     if supplement is None:
-        return "none"
+        return DEFAULT_INDEL_CAPTURE_SUPPLEMENT
     val = supplement.strip().lower().replace("_", "-")
     if val not in ALLOWED_CAPTURE_SUPPLEMENTS:
         raise ValueError(
@@ -1200,7 +1201,7 @@ def run_combinatorics_make_reads(
     max_seqs: int = 64,
     threads: int = 1,
     mask_snvs_bed: str | None = None,
-    indel_capture_supplement: str = "none",
+    indel_capture_supplement: str | None = None,
     bwa_bin: str | None = None,
     is_paired: bool | None = None,
     is_phased: bool | None = None,
@@ -1225,6 +1226,7 @@ def run_combinatorics_make_reads(
         )
     c_mode = normalize_constructor(indel_constructor)
     bg_mode = normalize_background_policy(indel_background_policy)
+    explicit_supp = indel_capture_supplement is not None
     supp_mode = normalize_capture_supplement(indel_capture_supplement)
     eff_max_indel_len = validate_max_indel_len(max_indel_len)
     ref_path, contig_lengths = validate_reference_fasta(reference)
@@ -1248,11 +1250,13 @@ def run_combinatorics_make_reads(
         effective_is_paired = bool(is_paired)
 
     if effective_is_paired:
-        if supp_mode != "none" and (fastq_r1 is None or fastq_r2 is None):
-            raise ValueError(
-                "--indel-capture-supplement 'focal-patch' requires --fastq-r1 and --fastq-r2 "
-                "(cannot use --bam-unclipped-fallback alone because unmapped/clipped mates come from raw FASTQ)."
-            )
+        if fastq_r1 is None or fastq_r2 is None:
+            if explicit_supp and supp_mode != "none":
+                raise ValueError(
+                    f"--indel-capture-supplement '{supp_mode}' requires --fastq-r1 and --fastq-r2 "
+                    "(cannot use --bam-unclipped-fallback alone because unmapped/clipped mates come from raw FASTQ)."
+                )
+            supp_mode = "none"
 
         if (fastq_r1 is None or fastq_r2 is None) and not bam_unclipped_fallback:
             raise ValueError(
@@ -1267,10 +1271,11 @@ def run_combinatorics_make_reads(
     else:
         if fastq_r2 is not None:
             raise ValueError("Single-end --variants {indel, joint} does not accept --fastq-r2.")
-        if supp_mode != "none":
+        if explicit_supp and supp_mode != "none":
             raise ValueError(
                 "--indel-capture-supplement is currently only supported for paired-end reads."
             )
+        supp_mode = "none"
         if fastq_r1 is None and not bam_unclipped_fallback:
             raise ValueError(
                 "For single-end --variants 'indel' or 'joint', provide --fastq-r1 "
