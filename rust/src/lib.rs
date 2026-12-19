@@ -1589,6 +1589,8 @@ fn stable_betabinom(k: Vec<f64>, n: Vec<f64>, a: Vec<f64>, b: Vec<f64>) -> PyRes
 
 #[pymodule]
 fn wasp2_rust(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    #[cfg(feature = "research-linear")]
+    m.add("RESEARCH_LINEAR", true)?;
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     // Report the linked C library, independently of the Rust binding version.
     let native_version = unsafe { rust_htslib::htslib::hts_version() };

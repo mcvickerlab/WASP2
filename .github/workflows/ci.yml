@@ -135,7 +135,7 @@ jobs:
       - name: Verify Rust extension loads
         run: |
           source .venv/bin/activate
-          python -c "import wasp2_rust; print('wasp2_rust loaded:', wasp2_rust.__file__)"
+          python -c "import wasp2_rust; assert not getattr(wasp2_rust, 'RESEARCH_LINEAR', False); print('wasp2_rust loaded:', wasp2_rust.__file__)"
 
       - name: Pin historical numerical reference for the full real ATAC matrix
         if: matrix.python-version == '3.11'
@@ -239,18 +239,106 @@ jobs:
         working-directory: rust
         run: cargo fmt --check
 
+  research-linear:
+    name: Opt-in linear wheel (${{ matrix.runner }})
+    if: inputs.source_ref == ''
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: "3.11"
+
+      - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7  # stable
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884  # v10.3.0
+
+      - name: Build and install the opt-in wheel
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libhts-dev libbz2-dev liblzma-dev zlib1g-dev libssl-dev pkg-config libclang-dev
+          uv venv --python "$(command -v python)" .venv
+          source .venv/bin/activate
+          uv pip install maturin
+          export PYO3_PYTHON="$(command -v python)"
+          cargo test --locked --release --manifest-path rust/Cargo.toml --features research-linear --lib
+          maturin build --locked --release --features research-linear -i "$PYO3_PYTHON" -o "$RUNNER_TEMP/wheels"
+          uv pip install "$RUNNER_TEMP"/wheels/*.whl pytest numpy==1.26.4 scipy==1.13.1
+          uv pip check
+
+      - name: Check the installed extension and run numerical references
+        run: |
+          source .venv/bin/activate
+          python - <<'PY'
+          import sys
+          import xml.etree.ElementTree as ET
+          from collections import Counter
+          from pathlib import Path
+
+          import analysis
+          import pytest
+          import wasp2_rust
+          import wasp2_rust.wasp2_rust as native
+
+          for module in (analysis, wasp2_rust, native):
+              assert Path(module.__file__).resolve().is_relative_to(Path(sys.prefix).resolve())
+          assert native.RESEARCH_LINEAR is True
+          files = ["bounded_reference", "donor_archive_parity", "public_atac_matrix", "centered_arithmetic"]
+          tests = [f"tests/analysis/test_{name}.py" for name in files]
+
+          class Selection:
+              deselected = 0
+
+              def pytest_collection_finish(self, session):
+                  self.collected = {item.path.resolve() for item in session.items}
+                  self.pending = Counter(item.nodeid for item in session.items)
+
+              def pytest_runtest_logreport(self, report):
+                  if report.when == "call" and report.passed:
+                      self.pending[report.nodeid] -= 1
+
+              def pytest_deselected(self, items):
+                  self.deselected += len(items)
+
+          selection = Selection()
+          result = pytest.main(["-q", "--junitxml=linear.xml", *tests], plugins=[selection])
+          if result:
+              raise SystemExit(result)
+          cases = ET.parse("linear.xml").findall(".//testcase")
+          if selection.deselected:
+              raise SystemExit(f"Opt-in reference suite deselected {selection.deselected} tests")
+          missing = {Path(name).resolve() for name in tests} - selection.collected
+          if missing:
+              raise SystemExit(f"Opt-in reference files missing from collection: {sorted(missing)}")
+          if any(selection.pending.values()):
+              raise SystemExit("Opt-in reference suite needs one passing call per collected test")
+          if not cases or any(case.find("skipped") is not None for case in cases):
+              raise SystemExit("Opt-in reference suite requires a nonempty run without skips")
+          PY
+
   required:
     name: Required / Core
     if: always()
-    needs: [lint, test, rust-test]
+    needs: [lint, test, rust-test, research-linear]
     runs-on: ubuntu-latest
     steps:
       - name: Verify required jobs
         env:
           LINT_RESULT: ${{ needs.lint.result }}
           TEST_RESULT: ${{ needs.test.result }}
+          LINEAR_RESULT: ${{ needs.research-linear.result }}
+          LINEAR_EXPECTED: ${{ inputs.source_ref == '' && 'success' || 'skipped' }}
           RUST_RESULT: ${{ needs.rust-test.result }}
         run: |
           test "$LINT_RESULT" = success
           test "$TEST_RESULT" = success
           test "$RUST_RESULT" = success
+          test "$LINEAR_RESULT" = "$LINEAR_EXPECTED"
