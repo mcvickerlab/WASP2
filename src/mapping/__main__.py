@@ -460,6 +460,17 @@ def filter_remapped(
             help="Optional BWA index prefix for --complete-repeat-searches (defaults to Step 1 --reference).",
         ),
     ] = None,
+    alt_file: Annotated[
+        str | None,
+        typer.Option(
+            "--alt-file",
+            rich_help_panel="Advanced mapping options",
+            help=(
+                "Optional GRCh38 .alt SAM file for strict ALT-contig decoy projection "
+                "(auto-discovers <reference>.alt when present)."
+            ),
+        ),
+    ] = None,
     threads: Annotated[
         int, typer.Option("--threads", help="Number of threads for alignment processing.", min=1)
     ] = 1,
@@ -509,6 +520,7 @@ def filter_remapped(
                         v7a_repeat_completion=v7a_repeat_completion,
                         complete_repeat_searches=complete_repeat_searches,
                         bwa_index=bwa_index,
+                        alt_file=alt_file,
                         threads=threads,
                     )
                 except (ValueError, FileNotFoundError) as exc:

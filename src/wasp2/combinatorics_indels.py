@@ -40,6 +40,7 @@ from typing import Any
 import polars as pl
 import pysam
 
+from wasp2.alt_projection import AltProjectionIndex, discover_alt_file
 from wasp2.cli import info, status, success, warning
 
 SCHEMA_COMBINATORICS_BUNDLE_V1 = "wasp2.combinatorics.bundle.v1"
@@ -2307,6 +2308,26 @@ def run_combinatorics_make_reads(
     return bundle
 
 
+def _extract_cluster_focal_specs(cl: dict[str, Any]) -> list[tuple[str, str, int, str]]:
+    """Return `(locus_id, chrom, pos0, ref_allele)` for every focal target in `cl`."""
+    specs: list[tuple[str, str, int, str]] = []
+    cl_chrom = str(cl.get("chrom", ""))
+    for site in cl.get("sites", []):
+        if len(site) >= 8 and bool(site[5]):
+            pos0 = int(site[0])
+            alleles = site[1]
+            lid = str(site[7])
+            if alleles:
+                specs.append((lid, cl_chrom, pos0, str(alleles[0])))
+    if specs:
+        return specs
+    for lid in cl.get("focal_locus_ids", []):
+        parts = str(lid).split(":")
+        if len(parts) >= 4 and parts[1].isdigit():
+            specs.append((str(lid), parts[0], int(parts[1]) - 1, parts[2]))
+    return specs
+
+
 def run_combinatorics_filter_remapped(
     *,
     remapped_bam: str,
@@ -2320,6 +2341,7 @@ def run_combinatorics_filter_remapped(
     v7a_repeat_completion: bool | None = None,
     complete_repeat_searches: bool = False,
     bwa_index: str | None = None,
+    alt_file: str | None = None,
     threads: int = 1,
 ) -> dict[str, Any]:
     """Step 2 (`wasp2-map filter-remapped`): evaluate SNV + indel remaps and emit unified `<wasp_filt.bam>`."""
@@ -2352,6 +2374,7 @@ def run_combinatorics_filter_remapped(
     ref_path = Path(bundle["reference_file"])
     if not ref_path.is_file() or sha256_file(ref_path) != bundle["reference_sha256"]:
         raise ValueError("Reference FASTA SHA-256 mismatch against Step 1 bundle")
+    resolved_alt_path = discover_alt_file(ref_path, alt_file=alt_file)
     keep_bam = Path(bundle["keep_bam"])
     indel_orig_bam = Path(bundle["indel_to_remap_bam"])
     cand_fq_tsv = Path(bundle["candidate_fastq_tsv"])
@@ -2525,121 +2548,171 @@ def run_combinatorics_filter_remapped(
         has_fast_decoy_fetcher = hasattr(wasp2_rust, "merge_and_fetch_decoy_windows_py")
         fasta = None if has_fast_decoy_fetcher else pysam.FastaFile(str(ref_path))
         contig_lens = {} if fasta is None else dict(zip(fasta.references, fasta.lengths))
+        alt_fasta: pysam.FastaFile | None = None
+        alt_index: AltProjectionIndex | None = None
+        alt_verified_lids_by_eval_idx: dict[int, frozenset[str]] = {}
+        alt_all_loci_exempt_eval_idxs: set[int] = set()
+        alt_rejection_counts: collections.Counter[str] = collections.Counter()
+        alt_fragments_checked = 0
+        if resolved_alt_path is not None:
+            alt_fasta = fasta if fasta is not None else pysam.FastaFile(str(ref_path))
+            alt_contig_lens = dict(zip(alt_fasta.references, alt_fasta.lengths))
+            alt_index = AltProjectionIndex.from_alt_file(resolved_alt_path, alt_contig_lens)
         eval_inputs: list[dict[str, Any]] = []
         decoy_coords_by_frag_idx: dict[int, list[str]] = {}
         incomplete_reason_by_frag_idx: dict[int, str] = {}
 
-        for entry in bound_frags:
-            f_idx = int(entry["frag_idx"])
-            qn = str(entry["qname"])
-            c_idx = int(entry["cluster_index"])
-            s1, q1, s2, q2 = raw_pairs[qn]
+        try:
+            for entry in bound_frags:
+                f_idx = int(entry["frag_idx"])
+                qn = str(entry["qname"])
+                c_idx = int(entry["cluster_index"])
+                s1, q1, s2, q2 = raw_pairs[qn]
 
-            q_rnames = list(entry.get("query_rnames", []))
-            obs_rn = entry.get("obs_query_rname")
-            if obs_rn:
-                q_rnames.append(str(obs_rn))
-            expected_mates_set = {1, 2} if bundle_is_paired else {1}
-            missing_query = any(
-                seen_query_mates.get(rn, set()) != expected_mates_set for rn in q_rnames
-            )
-            raw_orig_unenum = bool(entry.get("orig_unenumerated_multimapper", False))
-            rem_unenum = f_idx in remap_unenumerated_by_frag_idx
-            # When `obs_rn` (`wasp2o|...`) was aligned in `remapped.bam`, `rem_unenum` checks full remap BWA enumeration (`-h 64,64`/`-a`):
-            orig_unenum = False if (obs_rn and not missing_query) else raw_orig_unenum
-
-            raw_hits = list(entry.get("orig_offtarget_hits", [])) + offtarget_by_frag_idx.get(
-                f_idx, []
-            )
-            use_unidir_decoys = has_fast_decoy_fetcher or hasattr(
-                wasp2_rust, "merge_and_clamp_decoy_intervals_py"
-            )
-            if has_fast_decoy_fetcher:
-                if raw_hits:
-                    saturated, decoy_seqs, decoy_labels = (
-                        wasp2_rust.merge_and_fetch_decoy_windows_py(
-                            str(ref_path),
-                            [(str(h_ch), int(h_lo), int(h_hi)) for h_ch, h_lo, h_hi in raw_hits],
-                            DECOY_PAD_BP,
-                            eff_max_decoy_windows,
-                        )
-                    )
-                else:
-                    saturated, decoy_seqs, decoy_labels = False, [], []
-            elif use_unidir_decoys:
-                assert fasta is not None
-                saturated, merged_ivs = wasp2_rust.merge_and_clamp_decoy_intervals_py(
-                    [(str(h_ch), int(h_lo), int(h_hi)) for h_ch, h_lo, h_hi in raw_hits],
-                    contig_lens,
-                    DECOY_PAD_BP,
-                    eff_max_decoy_windows,
+                q_rnames = list(entry.get("query_rnames", []))
+                obs_rn = entry.get("obs_query_rname")
+                if obs_rn:
+                    q_rnames.append(str(obs_rn))
+                expected_mates_set = {1, 2} if bundle_is_paired else {1}
+                missing_query = any(
+                    seen_query_mates.get(rn, set()) != expected_mates_set for rn in q_rnames
                 )
-                decoy_seqs = []
-                decoy_labels = []
-                for h_ch, lo, hi in merged_ivs:
-                    decoy_seqs.append(fasta.fetch(h_ch, int(lo), int(hi)).upper())
-                    decoy_labels.append(f"{h_ch}:{int(lo) + 1}-{int(hi)}")
-            else:
-                assert fasta is not None
-                by_ch: dict[str, list[tuple[int, int]]] = collections.defaultdict(list)
-                for h_ch, h_lo, h_hi in raw_hits:
-                    if h_ch in contig_lens:
-                        c_len = contig_lens[h_ch]
-                        by_ch[h_ch].append(
-                            (max(0, int(h_lo) - DECOY_PAD_BP), min(c_len, int(h_hi) + DECOY_PAD_BP))
+                raw_orig_unenum = bool(entry.get("orig_unenumerated_multimapper", False))
+                rem_unenum = f_idx in remap_unenumerated_by_frag_idx
+                # When `obs_rn` (`wasp2o|...`) was aligned in `remapped.bam`, `rem_unenum` checks full remap BWA enumeration (`-h 64,64`/`-a`):
+                orig_unenum = False if (obs_rn and not missing_query) else raw_orig_unenum
+
+                raw_hits = list(entry.get("orig_offtarget_hits", [])) + offtarget_by_frag_idx.get(
+                    f_idx, []
+                )
+                use_unidir_decoys = has_fast_decoy_fetcher or hasattr(
+                    wasp2_rust, "merge_and_clamp_decoy_intervals_py"
+                )
+                if has_fast_decoy_fetcher:
+                    if raw_hits:
+                        saturated, decoy_seqs, decoy_labels = (
+                            wasp2_rust.merge_and_fetch_decoy_windows_py(
+                                str(ref_path),
+                                [
+                                    (str(h_ch), int(h_lo), int(h_hi))
+                                    for h_ch, h_lo, h_hi in raw_hits
+                                ],
+                                DECOY_PAD_BP,
+                                eff_max_decoy_windows,
+                            )
                         )
-                decoy_seqs = []
-                decoy_labels = []
-                saturated = False
-                for h_ch, ivs in sorted(by_ch.items()):
-                    ivs.sort()
-                    merged: list[list[int]] = []
-                    for lo, hi in ivs:
-                        if not merged or lo > merged[-1][1]:
-                            merged.append([lo, hi])
-                        else:
-                            merged[-1][1] = max(merged[-1][1], hi)
-                    for lo, hi in merged:
-                        if len(decoy_labels) >= eff_max_decoy_windows:
-                            saturated = True
+                    else:
+                        saturated, decoy_seqs, decoy_labels = False, [], []
+                elif use_unidir_decoys:
+                    assert fasta is not None
+                    saturated, merged_ivs = wasp2_rust.merge_and_clamp_decoy_intervals_py(
+                        [(str(h_ch), int(h_lo), int(h_hi)) for h_ch, h_lo, h_hi in raw_hits],
+                        contig_lens,
+                        DECOY_PAD_BP,
+                        eff_max_decoy_windows,
+                    )
+                    decoy_seqs = []
+                    decoy_labels = []
+                    for h_ch, lo, hi in merged_ivs:
+                        decoy_seqs.append(fasta.fetch(h_ch, int(lo), int(hi)).upper())
+                        decoy_labels.append(f"{h_ch}:{int(lo) + 1}-{int(hi)}")
+                else:
+                    assert fasta is not None
+                    by_ch: dict[str, list[tuple[int, int]]] = collections.defaultdict(list)
+                    for h_ch, h_lo, h_hi in raw_hits:
+                        if h_ch in contig_lens:
+                            c_len = contig_lens[h_ch]
+                            by_ch[h_ch].append(
+                                (
+                                    max(0, int(h_lo) - DECOY_PAD_BP),
+                                    min(c_len, int(h_hi) + DECOY_PAD_BP),
+                                )
+                            )
+                    decoy_seqs = []
+                    decoy_labels = []
+                    saturated = False
+                    for h_ch, ivs in sorted(by_ch.items()):
+                        ivs.sort()
+                        merged: list[list[int]] = []
+                        for lo, hi in ivs:
+                            if not merged or lo > merged[-1][1]:
+                                merged.append([lo, hi])
+                            else:
+                                merged[-1][1] = max(merged[-1][1], hi)
+                        for lo, hi in merged:
+                            if len(decoy_labels) >= eff_max_decoy_windows:
+                                saturated = True
+                                break
+                            w_seq = fasta.fetch(h_ch, lo, hi).upper()
+                            decoy_seqs.append(w_seq)
+                            decoy_seqs.append(rc_seq(w_seq))
+                            decoy_labels.append(f"{h_ch}:{lo + 1}-{hi}")
+                        if saturated:
                             break
-                        w_seq = fasta.fetch(h_ch, lo, hi).upper()
-                        decoy_seqs.append(w_seq)
-                        decoy_seqs.append(rc_seq(w_seq))
-                        decoy_labels.append(f"{h_ch}:{lo + 1}-{hi}")
-                    if saturated:
-                        break
 
-            decoy_coords_by_frag_idx[f_idx] = decoy_labels
-            is_incomplete = missing_query or orig_unenum or rem_unenum or saturated
-            if missing_query:
-                incomplete_reason_by_frag_idx[f_idx] = "missing_remapped_query_mates"
-            elif f_idx in remap_both_unmapped_by_frag_idx:
-                incomplete_reason_by_frag_idx[f_idx] = "both_remapped_mates_unmapped"
-            elif orig_unenum or rem_unenum:
-                incomplete_reason_by_frag_idx[f_idx] = "unenumerated_mapq0_multimapper"
-            elif saturated:
-                incomplete_reason_by_frag_idx[f_idx] = "decoy_window_cap_exceeded"
+                eval_idx = len(eval_inputs)
+                if (
+                    alt_index is not None
+                    and alt_fasta is not None
+                    and decoy_labels
+                    and not saturated
+                    and not missing_query
+                ):
+                    alt_fragments_checked += 1
+                    focal_specs = _extract_cluster_focal_specs(clusters[c_idx])
+                    verified_lids: list[str] = []
+                    for f_lid, f_ch, f_pos0, f_ref in focal_specs:
+                        ok_alt, alt_rsn = alt_index.verify_competitor_set(
+                            decoy_labels=decoy_labels,
+                            decoy_seqs=decoy_seqs,
+                            raw_hits=raw_hits,
+                            focal_chrom=f_ch,
+                            focal_pos0=f_pos0,
+                            focal_ref=f_ref,
+                            fasta=alt_fasta,
+                        )
+                        if ok_alt:
+                            verified_lids.append(f_lid)
+                        else:
+                            alt_rejection_counts[alt_rsn] += 1
+                    if verified_lids:
+                        alt_verified_lids_by_eval_idx[eval_idx] = frozenset(verified_lids)
+                        if len(verified_lids) == len(focal_specs):
+                            alt_all_loci_exempt_eval_idxs.add(eval_idx)
 
-            ev_item: dict[str, Any] = {
-                "qname": qn,
-                "cluster_index": c_idx,
-                "r1_seq": s1,
-                "r1_qual": q1,
-                "r2_seq": s2,
-                "r2_qual": q2,
-                "cycle_len": max(len(s1), len(s2)),
-                "decoy_windows": decoy_seqs,
-                "decoy_windows_are_unidirectional": use_unidir_decoys,
-                "mapper_search_incomplete": is_incomplete,
-            }
-            if bool(entry.get("orig_has_split_or_discordant", False)) or (
-                f_idx in remap_obs_split_by_frag_idx
-            ):
-                ev_item["has_split_or_discordant_evidence"] = True
-            eval_inputs.append(ev_item)
-        if fasta is not None:
-            fasta.close()
+                decoy_coords_by_frag_idx[f_idx] = decoy_labels
+                is_incomplete = missing_query or orig_unenum or rem_unenum or saturated
+                if missing_query:
+                    incomplete_reason_by_frag_idx[f_idx] = "missing_remapped_query_mates"
+                elif f_idx in remap_both_unmapped_by_frag_idx:
+                    incomplete_reason_by_frag_idx[f_idx] = "both_remapped_mates_unmapped"
+                elif orig_unenum or rem_unenum:
+                    incomplete_reason_by_frag_idx[f_idx] = "unenumerated_mapq0_multimapper"
+                elif saturated:
+                    incomplete_reason_by_frag_idx[f_idx] = "decoy_window_cap_exceeded"
+
+                ev_item: dict[str, Any] = {
+                    "qname": qn,
+                    "cluster_index": c_idx,
+                    "r1_seq": s1,
+                    "r1_qual": q1,
+                    "r2_seq": s2,
+                    "r2_qual": q2,
+                    "cycle_len": max(len(s1), len(s2)),
+                    "decoy_windows": decoy_seqs,
+                    "decoy_windows_are_unidirectional": use_unidir_decoys,
+                    "mapper_search_incomplete": is_incomplete,
+                }
+                if bool(entry.get("orig_has_split_or_discordant", False)) or (
+                    f_idx in remap_obs_split_by_frag_idx
+                ):
+                    ev_item["has_split_or_discordant_evidence"] = True
+                eval_inputs.append(ev_item)
+        finally:
+            if alt_fasta is not None and alt_fasta is not fasta:
+                alt_fasta.close()
+            if fasta is not None:
+                fasta.close()
 
         eff_v7a = (
             bool(v7a_repeat_completion)
@@ -2649,6 +2722,7 @@ def run_combinatorics_filter_remapped(
         if not bundle_is_paired:
             eff_v7a = False
         v7a_stats_meta: dict[str, Any] | None = None
+        v7a_extra_decs_by_eval_idx: dict[int, list[str]] = {}
         if eff_v7a and eval_inputs and hasattr(wasp2_rust, "certify_repeat_incomplete_batch_py"):
             v7a_locs: list[int] = []
             v7a_reqs: list[tuple[dict[str, Any], dict[str, Any], str]] = []
@@ -2684,6 +2758,7 @@ def run_combinatorics_filter_remapped(
                         continue
                     f_idx_e = int(bound_frags[idx_e]["frag_idx"])
                     d_cur = eval_inputs[idx_e]
+                    v7a_extra_decs_by_eval_idx[idx_e] = list(extra_decs)
                     seen_d = set(d_cur["decoy_windows"])
                     d_cur["decoy_windows"] = list(d_cur["decoy_windows"]) + [
                         w for w in extra_decs if w not in seen_d
@@ -2693,6 +2768,7 @@ def run_combinatorics_filter_remapped(
                     incomplete_reason_by_frag_idx.pop(f_idx_e, None)
 
         v7b_second_pass_rescued = 0
+        v7b_repeat_eval_idxs: set[int] = set()
         if complete_repeat_searches and eval_inputs:
             res_locs = [
                 idx_e
@@ -2852,7 +2928,44 @@ def run_combinatorics_filter_remapped(
                         eval_inputs[idx_e]["mapper_search_incomplete"] = False
                         decoy_coords_by_frag_idx[f_idx_b] = dec_l2
                         incomplete_reason_by_frag_idx.pop(f_idx_b, None)
+                        if v7b_hits_by_loc.get(idx_e):
+                            v7b_repeat_eval_idxs.add(idx_e)
                         v7b_second_pass_rescued += 1
+
+        alt_partial_eval_locs: list[tuple[int, frozenset[str]]] = []
+        alt_partial_eval_inputs: list[dict[str, Any]] = []
+        alt_exempt_lids_for_ledger: dict[int, frozenset[str]] = {}
+        alt_fragments_all_loci_exempted = 0
+        alt_fragments_partial_loci_exempted = 0
+        if alt_index is not None and alt_verified_lids_by_eval_idx:
+            for idx_e, verified_lids in sorted(alt_verified_lids_by_eval_idx.items()):
+                if idx_e in v7b_repeat_eval_idxs:
+                    # Never drop second-pass repeat-completion competitors.
+                    continue
+                f_idx_e = int(bound_frags[idx_e]["frag_idx"])
+                ev_d = eval_inputs[idx_e]
+                # Repeat-completion competitors from V7a have no `.alt` provenance and MUST NEVER be dropped.
+                preserved_repeat_decoys = list(v7a_extra_decs_by_eval_idx.get(idx_e, []))
+                if idx_e in alt_all_loci_exempt_eval_idxs:
+                    ev_d["decoy_windows"] = preserved_repeat_decoys
+                    if preserved_repeat_decoys:
+                        ev_d["decoy_windows_are_unidirectional"] = True
+                    decoy_coords_by_frag_idx[f_idx_e] = []
+                    alt_fragments_all_loci_exempted += 1
+                else:
+                    ev_exempt = {
+                        **ev_d,
+                        "decoy_windows": preserved_repeat_decoys,
+                        "decoy_windows_are_unidirectional": (
+                            True
+                            if preserved_repeat_decoys
+                            else ev_d["decoy_windows_are_unidirectional"]
+                        ),
+                    }
+                    alt_partial_eval_locs.append((idx_e, verified_lids))
+                    alt_partial_eval_inputs.append(ev_exempt)
+                    alt_exempt_lids_for_ledger[idx_e] = verified_lids
+                    alt_fragments_partial_loci_exempted += 1
 
         eval_extra_kw: dict[str, Any] = {}
         if emit_haplotype_inferred or en_9c1a or en_9c2:
@@ -2877,6 +2990,24 @@ def run_combinatorics_filter_remapped(
             if eval_inputs
             else []
         )
+        if alt_partial_eval_inputs:
+            alt_partial_rows = wasp2_rust.evaluate_combinatorics_remap_batch_py(
+                clusters,
+                alt_partial_eval_inputs,
+                constructor=c_mode,
+                background_policy=bg_mode,
+                insert_qual=int(bundle["insert_qual"]),
+                num_threads=max(1, int(threads)),
+                **eval_extra_kw,
+            )
+            for (idx_e, verified_lids), p_obj in zip(alt_partial_eval_locs, alt_partial_rows):
+                exempt_by_lid = {str(v["locus_id"]): v for v in p_obj["verdicts"]}
+                eval_rows[idx_e]["verdicts"] = [
+                    exempt_by_lid[str(v["locus_id"])]
+                    if str(v["locus_id"]) in verified_lids and str(v["locus_id"]) in exempt_by_lid
+                    else v
+                    for v in eval_rows[idx_e]["verdicts"]
+                ]
 
         accepted_by_qn_map: dict[str, dict[str, tuple[str, str]]] = collections.defaultdict(dict)
         inferred_by_qn_map: dict[str, dict[str, str]] = collections.defaultdict(dict)
@@ -2935,7 +3066,11 @@ def run_combinatorics_filter_remapped(
                         "best_cf_decoy_score": round(float(v["best_cf_decoy_score"]), 4)
                         if float(v["best_cf_decoy_score"]) > -1e100
                         else None,
-                        "decoy_loci": ",".join(decoy_coords_by_frag_idx.get(f_idx, [])),
+                        "decoy_loci": (
+                            ""
+                            if lid in alt_exempt_lids_for_ledger.get(row_idx, frozenset())
+                            else ",".join(decoy_coords_by_frag_idx.get(f_idx, []))
+                        ),
                         "bwa_query_alignments": remap_bwa_trace_by_frag_idx.get(f_idx, []),
                         "query_sequences": bound_frags[row_idx].get("query_sequences", []),
                     }
@@ -3337,6 +3472,17 @@ def run_combinatorics_filter_remapped(
         "complete_repeat_searches_rescued": v7b_second_pass_rescued,
         "dispositions": dict(sorted(filter_dispositions.items())),
     }
+    if alt_index is not None:
+        audit_payload["alt_contig_projection"] = {
+            "alt_file": str(alt_index.alt_path),
+            "file_corrupt": alt_index.file_corrupt,
+            "valid_alt_contigs": alt_index.valid_alt_contig_count,
+            "ambiguous_alt_contigs": alt_index.ambiguous_alt_contig_count,
+            "fragments_checked": alt_fragments_checked,
+            "fragments_all_loci_exempted": alt_fragments_all_loci_exempted,
+            "fragments_partial_loci_exempted": alt_fragments_partial_loci_exempted,
+            "rejection_reasons": dict(sorted(alt_rejection_counts.items())),
+        }
     audit_json.write_text(json.dumps(audit_payload, indent=2) + "\n", encoding="utf-8")
     success(f"Wrote WASP filtered BAM ({v_mode} mode): {resolved_out_bam}")
     success(f"Wrote indel fragment ledger & trace: {frags_tsv}")
