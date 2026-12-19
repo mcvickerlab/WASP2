@@ -223,7 +223,7 @@ jobs:
 
       - name: Run cargo test
         working-directory: rust
-        run: PYO3_PYTHON=$(command -v python3) cargo test
+        run: PYO3_PYTHON=$(command -v python3) cargo test --locked
 
       - name: Check declared Rust 1.88 minimum
         working-directory: rust
