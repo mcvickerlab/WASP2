@@ -1,0 +1,103 @@
+# Automated Scientific Acceptance & Performance Regression Reporting (CI-D)
+# Runs weekly and on manual dispatch against the default release-built wheel.
+
+name: Scientific Acceptance & Performance Report
+
+on:
+  schedule:
+    - cron: "17 5 * * 0"
+  workflow_dispatch:
+
+concurrency:
+  group: acceptance-report-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  acceptance-report:
+    name: Scientific Acceptance & Performance Report
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install system build and bioinformatics dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libhts-dev \
+            libbz2-dev \
+            liblzma-dev \
+            zlib1g-dev \
+            libssl-dev \
+            pkg-config \
+            libclang-dev \
+            samtools \
+            bcftools \
+            bedtools
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7  # stable
+
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba  # v0.0.11
+
+      - name: Configure sccache
+        run: |
+          echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884  # v10.3.0
+
+      - name: Build and install default wheel with test dependencies
+        run: |
+          uv venv --python "$(command -v python3)" .venv
+          source .venv/bin/activate
+          uv pip install maturin
+          export PYO3_PYTHON="$(command -v python3)"
+          maturin build --locked --release -i "$PYO3_PYTHON" -o "$RUNNER_TEMP/wheels"
+          for wheel in "$RUNNER_TEMP"/wheels/wasp2-*.whl; do
+            uv pip install "${wheel}[plink]" "hypothesis==6.138.15" pytest
+          done
+          uv pip check
+
+      - name: Verify Rust extension and bounded linear default
+        run: |
+          source .venv/bin/activate
+          python3 -c "import wasp2_rust; assert getattr(wasp2_rust, 'RESEARCH_LINEAR', False) is True; assert wasp2_rust.research_linear_enabled() is True"
+
+      - name: Run scientific acceptance gate and performance benchmarks
+        run: |
+          source .venv/bin/activate
+          python3 scripts/scientific_acceptance_report.py \
+            --json-out acceptance-report.json \
+            --markdown-out acceptance-summary.md \
+            --fail-on-regression
+
+      - name: Append report to GitHub Step Summary
+        if: always()
+        run: |
+          if [ -f acceptance-summary.md ]; then
+            cat acceptance-summary.md >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload acceptance report artifacts
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: scientific-acceptance-report-${{ github.sha }}
+          path: |
+            acceptance-report.json
+            acceptance-summary.md
+          retention-days: 30
+          if-no-files-found: warn
