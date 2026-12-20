@@ -17,19 +17,25 @@
   </a>
 </p>
 
+## Highlights (v1.5.0)
+
+- **Unified SNV, Indel (`1–20 bp`), and Joint Workflows**: Select `--variants {snv,indel,joint}` across `wasp2-map` and `wasp2-count`, with paired-end `focal-patch-v2` indel capture rescue enabled by default, fail-closed RNA splice-gap (`CIGAR N`) handling, and a strict GRCh38 `.alt`-contig projection guard (`--alt-file` / auto-discovered `<reference>.alt`).
+- **Upgraded Beta-Binomial Inference**: `--model single` defaults to centered arithmetic with automatic wide `f64` fallback (`--numeric-policy original-csv` retained for legacy archive replay); `--model linear` enables the bounded endpoint-logit optimizer (`research-linear`) by default; `count-cohort` and `--scope per-donor` support locked donor-local cohort analysis.
+- **Hardened Dual-Architecture Containers & HPC Portability**: Multi-stage **Wolfi glibc** OCI images (`linux/amd64` and `linux/arm64`) with CycloneDX SBOMs and strict Trivy release gates (`0 CRITICAL`, `0 HIGH`), Apptainer/Singularity `.sif` support, and `pip install "wasp2[legacy-cpu]"` (`polars-lts-cpu`) for older non-AVX2 x86-64 HPC nodes.
+
 ## Installation
 
 Published packages and container tags may lag behind `dev`. This branch targets
-the unreleased 1.5.0 version. `dev` contains integrated development work;
-unmerged release-candidate fixes require their exact reviewed checkout. Local
-candidate changes may not yet be available on GitHub. Follow the
+WASP2 `1.5.0`. `dev` contains integrated development work; unmerged
+release-candidate fixes require their exact reviewed checkout. Local candidate
+changes may not yet be available on GitHub. Follow the
 [source installation instructions](https://github.com/mcvickerlab/WASP2/blob/dev/docs/source/installation.rst#development-installation)
 and record the source commit when validating a candidate.
 
 ### Bioconda
 
 ```bash
-mamba install -c conda-forge -c bioconda wasp2
+mamba install --strict-channel-priority -c conda-forge -c bioconda wasp2
 ```
 
 ### PyPI
@@ -38,24 +44,39 @@ mamba install -c conda-forge -c bioconda wasp2
 pip install wasp2
 ```
 
-The PyPI package does not install external tools such as `samtools`,
-`bcftools`, or `bedtools`; install those separately.
+The PyPI package includes the compiled Rust extension (with `research-linear`
+enabled by default) and single-cell/H5AD support, but does not install external
+tools such as `samtools`, `bcftools`, or `bedtools`; install those separately.
 
-### Docker
+Optional extras:
+
+- **Older non-AVX2 HPC nodes**: `pip install "wasp2[legacy-cpu]"` (installs `polars-lts-cpu`)
+- **Zarr/Parquet export, PLINK2 PGEN, or CyVCF2**: `pip install "wasp2[export,plink,cyvcf2]"`
+
+### Docker (Wolfi glibc, `linux/amd64` & `linux/arm64`)
 
 Choose an existing tag from the [container registry](https://github.com/mcvickerlab/WASP2/pkgs/container/wasp2)
-and replace `PUBLISHED_TAG` below. A matching source version does not imply a published image.
+and replace `PUBLISHED_TAG` below (for example, `1.5.0` once published). A matching source version does not imply a published image.
 
 ```bash
 docker pull ghcr.io/mcvickerlab/wasp2:PUBLISHED_TAG
 docker run --rm ghcr.io/mcvickerlab/wasp2:PUBLISHED_TAG wasp2-count --help
 ```
 
-### Singularity/Apptainer
+The hardened Wolfi glibc image runs as non-root user `wasp2` and bundles Python 3.13,
+HTSlib/Samtools/BCFtools 1.25, `pysam` 0.24.1, BWA 0.7.18, bedtools 2.31.1, and
+Bowtie2 2.5.5. See the [container usage guide](docs/CONTAINER_USAGE.md) for bind
+mounts, Apptainer/Singularity builds, and CycloneDX SBOM / Trivy verification details.
+
+### Apptainer / Singularity
 
 ```bash
+apptainer pull wasp2.sif docker://ghcr.io/mcvickerlab/wasp2:PUBLISHED_TAG
+apptainer exec --bind "$PWD":/data wasp2.sif wasp2-count --help
+
+# Or with Singularity:
 singularity pull wasp2.sif docker://ghcr.io/mcvickerlab/wasp2:PUBLISHED_TAG
-singularity exec wasp2.sif wasp2-count --help
+singularity exec --bind "$PWD":/data wasp2.sif wasp2-count --help
 ```
 
 ## CLI Tools
@@ -86,9 +107,11 @@ performs the calculations.
 > choose that preprocessing explicitly rather than treating it as equivalent.
 >
 > Bulk and single-cell counting require **biallelic SNVs** by default
-> (equivalent to `bcftools view -m2 -M2 -v snps`). Both counting commands reject
-> `--include-multiallelic`; per-ALT conversion does not establish a supported
-> multiallelic imbalance model. Bulk indel counting is a separate opt-in extension.
+> (`--variants snv`, equivalent to `bcftools view -m2 -M2 -v snps`). Both
+> counting commands reject `--include-multiallelic`; per-ALT conversion does not
+> establish a supported multiallelic imbalance model. For biallelic indels
+> (`1–20 bp`) or unified SNV + indel workflows, pass `--variants indel` or
+> `--variants joint` with `--reference <genome.fa>`.
 
 ### 1. Correct mapping bias
 
@@ -148,8 +171,11 @@ wasp2-analyze find-imbalance cohort_counts \
 
 `--dispersion-scope per-donor` is the default. `--dispersion-scope global`
 fits one nuisance model over retained eligible donor-feature-SNV observations and reuses that exact
-fit for every included donor; testing and BH correction remain donor-local. Both
-`single` and `linear` dispersion models are supported. Linear fits record and
+fit for every included donor; testing and BH correction remain donor-local. Both `single` and `linear` dispersion models are supported (`--model single` is
+the default, using centered arithmetic with automatic wide `f64` fallback, and
+`--numeric-policy original-csv` for legacy archive replay; `--model linear` uses
+the bounded endpoint-logit `research-linear` optimizer enabled by default in
+`v1.5.0`). Linear fits record and
 reuse `linear_d1`, `linear_d2`, `linear_depth_center`, and
 `linear_depth_scale` together.
 New fits preserve the original adjusted-depth coefficients: `linear_depth_center`
@@ -186,12 +212,12 @@ donor and allele identity; coordinate-based IDs are synthesized only when the
 column is absent. Dispersion and provenance metadata report optimizer status
 only when Rust provides it; `parameters_returned` does not assert convergence.
 
-Phasing checks run after depth filtering. Missing GT, identical GT tokens, or
-absence of numeric `0|1`/`1|0` genotypes selects unphased inference. Otherwise,
-every retained GT must have a numeric first allele: mixed `0|0`/`1|1` tokens
-follow archived Python's first-allele behavior, while malformed mixed tokens
-(such as `0/1` or `A|G`) raise an error. For phased inference, prepare a table of
-truly phased heterozygous SNPs; otherwise omit `--phased`.
+Phasing checks run after depth filtering. By default, bulk analysis ignores
+phase unless `--phased` is passed. Explicit `--phased` accepts complete
+`0|1`/`1|0` genotype sets (including a single observed orientation) and fails
+closed (exit code 2) on missing GT, unphased `0/1`, homozygous `0|0`/`1|1`, or
+non-numeric allele tokens (such as `A|G`). For phased inference, supply phased
+heterozygous genotypes; otherwise omit `--phased`.
 
 Valid interior dispersion values are retained without clipping. Exact rho
 endpoints and probability-product underflow use documented finite extensions
@@ -200,10 +226,12 @@ because archived Python is undefined there.
 ## Single-Cell ATAC-seq Example
 
 Counting uses a one-column barcode whitelist; analysis uses a separate
-two-column barcode-to-group mapping. Single-cell phased inference is selected
-only when the retained genotype set is exactly `{0|1, 1|0}`. Mixed phasing
-or a single observed orientation selects unphased inference with a warning,
-including when `--phased` was requested.
+two-column barcode-to-group mapping. By default, single-cell analysis selects
+phased inference automatically whenever all retained heterozygotes are in
+`{"0|1", "1|0"}` (including a single observed orientation), and falls back to
+unphased inference with a warning on mixed calls. Explicit `--phased` fails
+closed (exit code 2) when required phased heterozygous genotypes are missing or
+incompatible, while `--unphased` forces unphased inference.
 
 ```bash
 wasp2-count count-variants-sc \
