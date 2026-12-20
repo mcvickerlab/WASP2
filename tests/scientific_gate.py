@@ -51,8 +51,10 @@ def main():
         if not path.is_relative_to(prefix):
             raise SystemExit(f"Expected installed module under {prefix}, found {path}")
         print(path)
-    if getattr(native, "RESEARCH_LINEAR", False):
-        raise SystemExit("Use the default wheel for the scientific gate")
+    if not getattr(native, "RESEARCH_LINEAR", False) or not native.research_linear_enabled():
+        raise SystemExit(
+            "Use the default wheel with bounded linear fitting for the scientific gate"
+        )
     with TemporaryDirectory() as root:
         xml = Path(root) / "result.xml"
         selection = GateSelection()

@@ -19,6 +19,7 @@ from scripts.compare_archive_analysis import (
     load_archive,
     single_cell_counts,
 )
+from scripts.research_linear_reference import select_linear_fit
 from typer.testing import CliRunner
 
 from analysis.as_analysis_sc import get_imbalance_sc
@@ -229,6 +230,7 @@ def test_bulk_archive_parity(tmp_path, unit, phased, pc):
         region_col=region,
         pseudocount=pc,
         out_file=str(output),
+        numeric_policy="original-csv",
     )
     expected = (
         load_archive()["as_analysis"]
@@ -264,9 +266,11 @@ def test_linear_shape_adapted_reference(tmp_path, unit, phased, pc):
         region_col=region,
         pseudocount=pc,
         out_file=str(output),
+        numeric_policy="original-csv",
     )
     modules = load_archive()
     adapt_linear_reference(modules)
+    select_linear_fit(modules)
     expected = (
         modules["as_analysis"]
         .get_imbalance(

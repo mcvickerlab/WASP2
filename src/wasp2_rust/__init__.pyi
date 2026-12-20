@@ -652,6 +652,12 @@ def unified_make_reads_parallel(
     """
     ...
 
+RESEARCH_LINEAR: bool
+
+def research_linear_enabled() -> bool:
+    """Return True when the bounded linear dispersion optimizer is compiled in."""
+    ...
+
 # Analysis functions
 def analyze_imbalance(
     tsv_path: str,
@@ -660,7 +666,7 @@ def analyze_imbalance(
     method: str = "single",
     phased: bool = False,
     region_col: str | None = None,
-    numeric_policy: str = "original-csv",
+    numeric_policy: str | None = None,
 ) -> list[ImbalanceResult]:
     """Analyze allelic imbalance using beta-binomial model.
 
@@ -695,7 +701,7 @@ def analyze_imbalance_run(
     linear_depth_center: float | None = None,
     linear_depth_scale: float | None = None,
     exact_snv: bool | None = None,
-    numeric_policy: str = "original-csv",
+    numeric_policy: str | None = None,
 ) -> ImbalanceRun:
     """Analyze with optional fixed dispersion and archived chi-square LRT p-values.
 
@@ -710,7 +716,7 @@ def fit_imbalance_dispersion(
     method: str = "single",
     phased: bool = False,
     region_col: str | None = None,
-    numeric_policy: str = "original-csv",
+    numeric_policy: str | None = None,
 ) -> DispersionFit:
     """Fit reusable nuisance parameters from independent SNV observations."""
     ...

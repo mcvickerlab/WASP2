@@ -20,8 +20,8 @@ class AnalysisUnitChoice(str, Enum):
 
 
 class NumericPolicyChoice(str, Enum):
-    original_csv = "original-csv"
     centered = "centered"
+    original_csv = "original-csv"
 
 
 class AnalysisModelChoice(str, Enum):
@@ -302,12 +302,12 @@ def find_imbalance(
         typer.Option(
             "--numeric-policy",
             help=(
-                "Use original-csv for compatibility or centered with the single model. "
-                "Centered requires positive counts after pseudocounts and at most "
-                "65,535 adjusted observations per region."
+                "Arithmetic policy for single dispersion. Defaults to centered with "
+                "automatic fallback to wide when inapplicable; use original-csv for "
+                "legacy compatibility."
             ),
         ),
-    ] = NumericPolicyChoice.original_csv,
+    ] = NumericPolicyChoice.centered,
     fixed_family_fdr: Annotated[
         bool,
         typer.Option(
@@ -340,6 +340,8 @@ def find_imbalance(
             "Choose --unit snv, feature or peak.", param_hint="--scope per-donor"
         )
 
+    policy_source = ctx.get_parameter_source("numeric_policy")
+    explicit_numeric_policy = policy_source is not None and policy_source.name == "COMMANDLINE"
     has_exp_opts = (
         experimental_context_calibration
         or reference is not None
@@ -348,10 +350,14 @@ def find_imbalance(
         or anchor_dispersion_counts is not None
         or fixed_family_fdr
     )
-    if numeric_policy == NumericPolicyChoice.centered and (
-        has_exp_opts
-        or model == AnalysisModelChoice.linear
-        or capture_offset_mode != CaptureOffsetModeChoice.none
+    if (
+        explicit_numeric_policy
+        and numeric_policy == NumericPolicyChoice.centered
+        and (
+            has_exp_opts
+            or model == AnalysisModelChoice.linear
+            or capture_offset_mode != CaptureOffsetModeChoice.none
+        )
     ):
         raise typer.BadParameter(
             "Centered arithmetic requires single dispersion without offsets or context calibration."
@@ -390,11 +396,7 @@ def find_imbalance(
     try:
         run_ai_analysis(
             count_file=counts,
-            **(
-                {"numeric_policy": numeric_policy.value}
-                if numeric_policy == NumericPolicyChoice.centered
-                else {}
-            ),
+            **({"numeric_policy": numeric_policy.value} if explicit_numeric_policy else {}),
             min_count=min,
             model=model.value if model is not None else None,
             pseudocount=pseudocount,
@@ -526,6 +528,7 @@ def find_imbalance_sc(
 
 @app.command(cls=GroupedHelpCommand)
 def compare_imbalance(
+    ctx: typer.Context,
     counts: Annotated[str, typer.Argument(help="Single-cell allele counts in H5AD format.")],
     bc_map: Annotated[
         str,
@@ -603,9 +606,13 @@ def compare_imbalance(
         NumericPolicyChoice,
         typer.Option(
             "--numeric-policy",
-            help="Centered comparison requires one shared marker per feature and positive adjusted counts, with at most 65,535 combined votes.",
+            help=(
+                "Defaults to centered for single-marker features with positive adjusted "
+                "counts (<= 65,535 combined votes), falling back automatically otherwise. "
+                "Use original-csv for legacy compatibility."
+            ),
         ),
-    ] = NumericPolicyChoice.original_csv,
+    ] = NumericPolicyChoice.centered,
 ) -> None:
     """Compare allelic imbalance between groups of cells."""
     try:
@@ -613,10 +620,12 @@ def compare_imbalance(
     except (ImportError, ModuleNotFoundError) as error:
         raise typer.BadParameter("Single-cell comparison requires: pip install wasp2") from error
 
+    policy_source = ctx.get_parameter_source("numeric_policy")
+    explicit_numeric_policy = policy_source is not None and policy_source.name == "COMMANDLINE"
     try:
         run_ai_comparison(
             count_file=counts,
-            numeric_policy=numeric_policy.value,
+            numeric_policy=numeric_policy.value if explicit_numeric_policy else None,
             bc_map=bc_map,
             min_count=min,
             pseudocount=pseudocount,
