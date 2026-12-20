@@ -4,23 +4,21 @@ Analysis Module
 Overview
 --------
 
-``wasp2-analyze`` runs allelic imbalance analysis on bulk or single-cell count
-outputs. The Python CLI calls Rust for bulk inference. Single-cell imbalance
-and differential inference run in Python/SciPy with shared Rust compatibility
-primitives; single-cell counting uses Rust.
-
-Numerical compatibility retains the archived statistical procedures and valid-range
-intermediate precision. Counts remain wide in storage; inputs outside the archive's
-safe range use wide arithmetic. Original and widened references are tested separately.
+``wasp2-analyze`` runs beta-binomial allelic imbalance testing on bulk,
+locked multi-donor cohort, or single-cell count outputs. The Python CLI calls
+the native Rust engine for bulk and per-donor inference. Single-cell imbalance
+and differential inference run in Python/SciPy with shared Rust numerical
+primitives.
 
 Commands:
 
-* ``find-imbalance``: bulk allelic imbalance from TSV counts
+* ``find-imbalance``: bulk and per-donor allelic imbalance from count TSVs or
+  locked cohort count bundles
 * ``find-imbalance-sc``: per-group single-cell imbalance from ``.h5ad`` counts
 * ``compare-imbalance``: differential imbalance between single-cell groups
 
-Bulk Analysis
--------------
+Bulk Analysis (``find-imbalance``)
+----------------------------------
 
 .. code-block:: bash
 
@@ -30,23 +28,119 @@ Bulk Analysis
      --pseudocount 1 \
      --output ai_results.tsv
 
-Useful options:
+Dispersion Models and v1.5.0 Defaults
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-* ``--min`` / ``--min_count``: minimum total count threshold
-* ``--pseudocount``: pseudocount added before modeling
-* ``--model``: dispersion model (currently ``single`` or ``linear`` input)
-* ``--output`` / ``--out_file`` / ``-o``: output TSV path
-* ``--region_col``: explicit region column name if auto-detection is not desired
-* ``--groupby`` (aliases ``--group``, ``--parent_col``, ``--parent``): group on
-  an alternate annotation column, such as a parent gene column. The Rust backend
-  groups SNP observations by this column before deduplication and fitting;
-  this is equivalent to ``--region_col <parent_column>``.
+``--model single`` (Default) and ``NumericPolicy::Auto``
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Donor-Local Bulk Analysis
--------------------------
+The default dispersion model is ``--model single``, which fits a single global
+overdispersion parameter :math:`\rho \in (0, 1)` across retained observations.
 
-Locked cohort count bundles use ``donor_id`` as the donor identity. Analyze the
-bundle directory, its ``count_manifest.json``, or its locked ``counts.tsv.gz``:
+In v1.5.0, the CLI option ``--numeric-policy`` defaults to ``centered``, which
+internally resolves via Rust's ``NumericPolicy::Auto`` when omitted on the
+command line:
+
+* **Automatic centered arithmetic**: uses centered beta-binomial arithmetic
+  when ``--model single`` is active and every retained region has positive
+  adjusted counts (``ref_count > 0`` and ``alt_count > 0`` after adding
+  ``--pseudocount``) with total adjusted region depth :math:`\le 65{,}535`.
+* **Seamless fallback to ``Wide``**: whenever centered arithmetic is
+  inapplicable — including total adjusted region depth ``> 65,535``,
+  non-positive adjusted counts (e.g., ``--pseudocount 0`` with zero counts),
+  ``--model linear``, capture offsets (``--capture-offset-mode`` other than
+  ``none``), or ``--experimental-context-calibration`` — the default policy
+  falls back automatically to checked wide ``f64`` arithmetic without
+  wrapping ``UInt16`` counts.
+* **Fail-closed explicit ``--numeric-policy centered``**: passing
+  ``--numeric-policy centered`` explicitly on the command line together with
+  incompatible options (``--model linear``, capture offsets, or experimental
+  context calibration) or incompatible data fails closed with exit code **2**.
+* **Legacy archive replay (``--numeric-policy original-csv``)**: pass
+  ``--numeric-policy original-csv`` explicitly when bit-for-bit reproduction
+  of legacy archive intermediate arithmetic is required (counts within the
+  archive's safe ``UInt16`` range use legacy precision; larger totals remain
+  protected by checked wide arithmetic).
+
+.. code-block:: bash
+
+   # Default: --model single with automatic centered arithmetic + Wide fallback
+   wasp2-analyze find-imbalance counts.tsv -o ai_results.tsv
+
+   # Legacy archive replay
+   wasp2-analyze find-imbalance counts.tsv \
+     --numeric-policy original-csv \
+     -o ai_results_legacy.tsv
+
+``--model linear`` (Bounded Endpoint-Logit Optimizer by Default)
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+``--model linear`` models overdispersion as a logistic function of sequencing
+depth :math:`N`:
+
+.. math::
+
+   \rho(N) = \operatorname{expit}\!\left(d_1 + d_2 \frac{N - c}{s}\right)
+
+with raw depth :math:`N`, center :math:`c = -2\,\mathrm{pseudocount}`, and
+scale :math:`s = 1`.
+
+In v1.5.0, the repaired bounded endpoint-logit linear optimizer (Cargo
+feature ``research-linear``) is **enabled in default Rust builds**
+(queryable via ``wasp2_rust.research_linear_enabled()`` and recorded
+automatically as ``software.research_linear`` in per-donor
+``.provenance.json`` artifacts):
+
+* Fits the balanced-null objective on a deterministic sufficient histogram of
+  depth and counts, bounding logits within ``[-10, 10]`` at the observed
+  depth endpoints in centered half-range-scaled coordinates before converting
+  back to the four stored nuisance parameters ``linear_d1``, ``linear_d2``,
+  ``linear_depth_center``, and ``linear_depth_scale``.
+* Safeguards every fit against constant-dispersion reference solutions and
+  boundary/edge optima so a failed slope search can never underperform a
+  better flat fit.
+* Uses wide ``f64`` arithmetic automatically (explicit
+  ``--numeric-policy centered --model linear`` is rejected with exit code 2).
+
+.. code-block:: bash
+
+   wasp2-analyze find-imbalance counts.tsv \
+     --model linear \
+     --output ai_linear.tsv
+
+Standard Options for ``find-imbalance``
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+* ``--min`` / ``--min_count <INT>``: minimum total count threshold
+  (default: **10**)
+* ``-p`` / ``--ps`` / ``--pseudo`` / ``--pseudocount <INT>``: pseudocount
+  added to both ``ref_count`` and ``alt_count`` before modeling (default:
+  **1**; raw output counts exclude pseudocounts)
+* ``-o`` / ``--out_file`` / ``--outfile`` / ``--output`` / ``--out <PATH>``:
+  output TSV path (default: ``ai_results.tsv``)
+* ``--phased``: use phased heterozygous genotypes for haplotype inference
+  (default ignores phase; see strict validation rules below)
+* ``-m`` / ``--model <single|linear>``: dispersion model (default: ``single``)
+* ``--region-col`` / ``--region_col <COL>``: explicit feature/region column
+  name (auto-detected when omitted on bulk TSVs; locked feature bundles use
+  ``region``; standalone per-donor feature tables require this option)
+* ``--groupby`` / ``--group`` / ``--parent_col`` / ``--parent <COL>``: group
+  RNA features by an alternate parent column (such as ``gene_id``) before
+  deduplication and fitting
+* ``--per-variant`` / ``--snv-solo`` / ``--per_variant``: test each SNV
+  independently even when a region column is present (cannot be combined with
+  ``--region-col``)
+* ``--numeric-policy <centered|original-csv>``: arithmetic policy for single
+  dispersion (default: ``centered`` with automatic fallback to ``Wide`` when
+  omitted; fail-closed when explicitly requested with incompatible options or
+  data)
+
+Donor-Local Bulk Analysis (``--scope per-donor``)
+-------------------------------------------------
+
+Locked cohort count bundles produced by ``wasp2-count count-cohort`` use
+``donor_id`` as the canonical donor identifier. Pass the bundle directory,
+its ``count_manifest.json``, or its locked ``counts.tsv.gz``:
 
 .. code-block:: bash
 
@@ -58,71 +152,76 @@ bundle directory, its ``count_manifest.json``, or its locked ``counts.tsv.gz``:
      --min-donor-observations 50 \
      --output donor_snv.tsv
 
-The supported units are ``snv`` and ``feature``; ``peak`` is an alias for
-``feature``. SNV analysis is unphased. Feature analysis may use ``--phased`` and
-uses the locked ``region`` column, or an explicit ``--region-col`` for a
-standalone count table. Overlapping feature memberships are retained for feature
-tests and dispersion fitting, matching archived Python's retained SNP-feature
-observations. Deduplication follows Python's chromosome, position, counts, and
-feature key, including GT only when phasing is effective. Different count
-observations at the same SNP are retained. SNV output aggregates those retained
-observations into one result per position, as archived Python does. Allele and
-SNV-ID consistency checks remain enforced.
+Per-donor options (all require ``--scope per-donor``; passing any of these
+explicitly without ``--scope per-donor`` fails closed with exit code **2**):
 
-``--dispersion-scope per-donor`` fits ``single`` or ``linear`` nuisance
-parameters independently for each included donor. ``--dispersion-scope global``
-fits the combined eligible donor-SNP-feature observations and reuses the returned fit ID and
-parameters unchanged in each donor run. In both modes, effect inference and
-Benjamini-Hochberg correction are independent within each donor.
+* ``--scope per-donor``: analyze each donor independently (requires ``--unit``
+  and canonical ``donor_id``; standalone legacy tables may use ``sample``
+  instead, but a locked bundle may not and a table with both columns is
+  rejected)
+* ``--unit <snv|feature|peak>``: statistical unit (``peak`` is an alias for
+  ``feature``)
+* ``--dispersion-scope <per-donor|global>`` (default: ``per-donor``):
 
-A feature-level ``--phased`` request follows archived Python's fallback checks
-within each donor after depth filtering. Missing GT, a single distinct GT, or
-no numeric ``0|1``/``1|0`` genotype selects unphased inference. Allele-string GT
-such as ``A|G`` is retained rather than converted to numeric phase. Provenance
-``donors.phasing`` records each included donor's ``requested_phased``,
-``effective_phased``, and ``fallback_reason`` before phase-aware deduplication;
-``analysis.phased`` remains the
-original request. A shared dispersion fit does not share phasing decisions.
+  * ``per-donor`` fits ``single`` or ``linear`` nuisance parameters
+    independently for each included donor.
+  * ``global`` fits one shared dispersion payload across all combined eligible
+    donor observations and reuses the returned fit ID and parameters unchanged
+    in each donor run.
+  * In both modes, effect inference and Benjamini–Hochberg correction are
+    performed independently within each donor.
 
-QC ``eligible_snv_observations`` and dispersion-sidecar
-``donor_eligible_snv_observations`` count unique eligible SNPs per donor, so
-multiple memberships do not inflate the donor eligibility threshold.
-``fit_observations`` counts actual retained fitting rows: all included donors
-for a global fit, or the individual donor for a per-donor fit.
+* ``--min-donor-observations <INT>`` (default: **50**, ``>= 1``): exclude
+  donors with fewer than this many unique eligible SNVs
+  (``eligible_snv_observations`` counts unique eligible SNPs per donor so
+  overlapping feature memberships do not inflate eligibility)
+* ``--expected-manifest-sha256 <HEX>``: verify the locked bundle manifest
+  against an external SHA-256 digest before analysis
 
-The ``linear`` model carries four inseparable nuisance values:
-``linear_d1``, ``linear_d2``, ``linear_depth_center``, and
-``linear_depth_scale``.
+Per-donor runs default to ``pseudocount = 1`` and write four artifacts
+without overwriting existing files: the result TSV, ``.dispersion.tsv``,
+``.qc.tsv``, and ``.provenance.json``.
 
-Linear fitting follows archived Python's balanced-null objective on
-pseudocounted depth, with Nelder-Mead starting at ``(0, 0)`` and SciPy's default
-simplex, tolerances, and evaluation limits. New fits preserve the original
-adjusted-depth intercept and slope, with ``linear_depth_center`` set to
-``-2 * pseudocount`` and ``linear_depth_scale`` set to 1. This preserves the
-original predictor without rounding from conversion to mean/std coordinates.
-Existing fixed parameter sets use their supplied center and scale. The
-``[-10, 10]`` predictor guard applies during fitting only; testing uses the
-unclipped sigmoid prediction with the existing numerical rho boundary guard.
+* Overlapping feature memberships are retained for feature tests and
+  dispersion fitting; ``fit_observations`` records the retained fitting row
+  count.
+* The four ``linear`` nuisance parameters (``linear_d1``, ``linear_d2``,
+  ``linear_depth_center``, ``linear_depth_scale``) are hashed into the fit ID
+  and echoed identically across fixed-nuisance donor runs, ``.dispersion.tsv``,
+  and ``.provenance.json``.
+* If the count table contains ``snv_id``, its exact text is retained after
+  enforcing a one-to-one mapping with ``(donor, chrom, pos, ref, alt)``; only
+  tables without ``snv_id`` receive synthesized ``chrom:pos:ref:alt`` IDs.
 
-The fit ID includes all four, and fixed-nuisance donor
-runs must echo all four exactly. The dispersion TSV and provenance JSON retain
-these values. They retain optimizer or fit status fields when Rust supplies
-them; otherwise ``fit_status=parameters_returned`` records only that a usable
-parameter payload was returned and does not claim optimizer convergence.
+Strict Phased Genotype Validation (``--phased``)
+------------------------------------------------
 
-The donor-local route defaults to pseudocount 1 and creates result,
-``.dispersion.tsv``, ``.qc.tsv``, and ``.provenance.json`` artifacts without
-overwriting existing files. ``--expected-manifest-sha256`` can pin the locked
-bundle manifest to an external digest. Standalone legacy tables may use
-``sample`` instead of ``donor_id``; a locked bundle may not, and a table with
-both columns is rejected. If the count table has ``snv_id``, its exact text is
-retained after enforcing a one-to-one mapping with donor, chromosome, position,
-reference, and alternate allele. Only tables without the column receive a
-synthesized ``chrom:pos:ref:alt`` identifier, so canonical zero-based input IDs
-are not rewritten.
+In v1.5.0, explicit ``--phased`` validation is enforced consistently across
+bulk analysis, eligible per-donor features, and experimental context
+calibration:
 
-Single-Cell Analysis
---------------------
+* **Per-donor SNV analysis (``--scope per-donor --unit snv``)** is always
+  unphased; passing ``--phased`` is rejected with exit code **2**.
+* **Bulk and per-donor feature analysis with ``--phased``**: after depth
+  filtering (and after excluding donors below ``--min-donor-observations`` in
+  per-donor mode), WASP2 requires a ``GT`` column whose value is strictly
+  ``0|1`` or ``1|0`` at every retained observation.
+
+  * Complete phased sets containing only a single orientation (all ``0|1`` or
+    all ``1|0``) are accepted.
+  * Missing ``GT``, unphased calls (``0/1`` / ``1/0``), homozygous calls, or
+    non-numeric allele strings (such as ``A|G``) fail closed with exit code
+    **2** and report the offending donor/locus.
+  * Donors excluded below ``--min-donor-observations`` do not invalidate
+    eligible donors.
+
+* Per-donor provenance records each included donor's ``requested_phased``,
+  ``effective_phased``, and ``fallback_reason`` under ``donors.phasing``.
+
+Single-Cell Analysis (``find-imbalance-sc`` and ``compare-imbalance``)
+----------------------------------------------------------------------
+
+Within-group single-cell imbalance:
 
 .. code-block:: bash
 
@@ -133,16 +232,7 @@ Single-Cell Analysis
      --min 10 \
      --out_file ai_results.tsv
 
-``barcode_groups.tsv`` is a two-column TSV:
-
-.. code-block:: text
-
-   BARCODE<TAB>GROUP
-
-The command writes one output file per group using the requested output prefix.
-
-Comparative Single-Cell Analysis
---------------------------------
+Between-group comparative imbalance:
 
 .. code-block:: bash
 
@@ -153,86 +243,87 @@ Comparative Single-Cell Analysis
      --groups B_cell --groups T_cell \
      --out_file compare_ai.tsv
 
-``--groups`` accepts repeated options, comma-separated names, or a file with
-one group per line. For example, ``--groups B_cell,T_cell`` and
-``--groups groups.txt`` select the same groups as the command above. Order is
-preserved and duplicate names are removed. An explicitly empty selection is
-rejected. Group names must match the barcode mapping; omitted ``--groups`` uses
-all available groups. ``--sample`` selects one genotype column, rather than a
-list of cell groups or donor samples.
+Key single-cell analysis rules:
 
-This compares allelic imbalance between the requested groups and writes one TSV
-per comparison. Each output has per-group columns ``mu1`` and ``mu2`` alongside
-the pooled-null ``combined_mu``, plus ``null_ll`` / ``alt_ll`` / ``pval`` /
-``fdr_pval``.
+* ``barcode_groups.tsv`` is a headerless two-column TSV: ``BARCODE<TAB>GROUP``.
+* ``--sample`` / ``-s`` selects one genotype column (required whenever the
+  ``.h5ad`` file contains multiple samples).
+* ``--groups`` accepts repeated flags, comma-separated names, or a file with
+  one group per line (order preserved, duplicates removed, empty selection
+  rejected). Omitting ``--groups`` analyzes all available groups (or all
+  pairwise combinations in ``compare-imbalance``).
+* ``--phased`` / ``--unphased``: by default, automatic phasing uses phased
+  inference whenever all retained heterozygotes for the selected sample are
+  phased (``0|1`` or ``1|0``, even a single orientation), and switches to
+  unphased with a warning on mixed calls. Explicit ``--phased`` fails closed
+  on unphased/missing genotypes; explicit ``--unphased`` always ignores phase.
+* ``-z`` / ``--z_cutoff`` removes SNPs and associated regions whose counts
+  exceed the specified Z-score cutoff (default: ``None``).
+* ``compare-imbalance`` also supports ``--numeric-policy {centered|original-csv}``
+  (default: ``centered``). When omitted, single-marker shared features with
+  positive adjusted counts and :math:`\le 65{,}535` combined votes use
+  centered differential arithmetic, falling back automatically for
+  multi-marker or higher-depth regions. Explicit ``--numeric-policy centered``
+  requires one shared marker per feature and fails closed otherwise.
 
-Notes
------
+See :doc:`single_cell` for full single-cell workflow documentation.
 
-* If your count file contains genotype columns for multiple samples, you must
-  provide ``--sample`` for single-cell analysis.
-* For bulk analysis, region columns are auto-detected when present in the count
-  TSV. Use ``--region_col`` only when you need to override that behavior.
+Defaults and Statistical Contracts
+----------------------------------
 
-Defaults and contracts
-----------------------
-
-Both routes retain the archived chi-square LRT p-values (one degree of freedom).
-This is an asymptotic approximation, not an exact finite-sample test. Matching
-the archived implementation does not establish nominal false-positive control
-for every depth, dispersion, SNP configuration, or donor structure; low-count
-and boundary cases require separate calibration. No automatic switch to a
-different test is applied.
-Bulk file input reproduces the archive's intermediate arithmetic for counts in
-its valid UInt16 range. Larger counts retain checked wide arithmetic. Reusable
-dispersion fits record their numerical policy and retain it during testing.
-Unphased feature likelihoods anchor the first SNP to its reference allele and
-average the two orientations only for subsequent SNPs. Input order therefore
-sets the reference orientation; the first SNP is not symmetrized.
-
-- ``pseudocount`` defaults to **1** on both the legacy route and with
-  ``--scope per-donor``. It is added to both ``ref_count`` and
-  ``alt_count`` — Laplace-style shrinkage toward :math:`\mu = 0.5`,
-  before likelihood fitting; raw output counts exclude these pseudocounts.
-- ``min_count`` defaults to **10**. Bulk analysis filters individual SNP
+* **LRT p-values**: both bulk and single-cell routes use a 1-degree-of-freedom
+  chi-square likelihood ratio test (asymptotic approximation). :math:`\rho` is
+  held at its null-model MLE while maximizing the alternative likelihood over
+  :math:`\mu` (profile likelihood; :math:`\rho` is not jointly re-estimated
+  under :math:`H_1`).
+* **Unphased multi-SNP orientation**: unphased feature likelihoods anchor the
+  first SNP to its reference allele and average the two phase orientations
+  only for subsequent SNPs.
+* **``min_count`` (default 10)**: bulk analysis filters individual SNP
   observations on raw ``ref_count + alt_count`` before feature grouping and
-  dispersion fitting. Single-cell imbalance and the shared-SNP comparison first
-  remove SNPs with zero raw allele counts in a group, then apply the minimum
-  to the region's summed raw counts (over shared SNPs for comparison). The
-  Python different-SNP comparison API instead applies the minimum per SNP in
-  each group. Pseudocounts do not make otherwise ineligible counts pass.
-- Beta-binomial LRT: :math:`\rho` is held at its **null-model MLE** while
-  maximizing the alternative likelihood over :math:`\mu` (profile likelihood,
-  df = 1). :math:`\rho` is not jointly re-estimated under :math:`H_1`.
-- Scalar dispersion is fit on :math:`(0,1)`; exact endpoints receive numerical
-  regularization. The linear fit uses pseudocounted depth and a :math:`\pm 10`
-  predictor guard during fitting. Stored coefficients preserve that predictor
-  using :math:`\rho(N)=\operatorname{expit}(d_1+d_2(N-c)/s)` with raw depth
-  :math:`N`, center :math:`c=-2\,\mathrm{pseudocount}` and scale :math:`s=1`.
-- Both backends use Benjamini–Hochberg FDR correction. Bulk uses the Rust
-  implementation; single-cell analysis uses
-  :func:`scipy.stats.false_discovery_control` with ``method='bh'``.
+  dispersion fitting. Single-cell imbalance and shared-SNP comparison remove
+  SNPs with zero raw counts in a group and then apply ``min_count`` to the
+  region's summed raw counts. Pseudocounts do not make ineligible counts pass.
+* **``pseudocount`` (default 1)**: added to both ``ref_count`` and
+  ``alt_count`` (Laplace-style shrinkage toward :math:`\mu = 0.5`) before
+  likelihood fitting; raw output counts exclude pseudocounts.
+* **Benjamini–Hochberg FDR**: bulk uses the Rust BH implementation;
+  single-cell uses :func:`scipy.stats.false_discovery_control` with
+  ``method='bh'``.
 
-See the upstream mapping-filter docs (:doc:`/methods/mapping_filter`) for the
-WASP2 canonical filter contract that applies to both remapping and counting
-steps.
+See :doc:`/methods/mapping_filter` for the upstream WASP2 mapping-filter
+contract.
 
 Outputs
 -------
 
-Typical bulk outputs include:
+* **Bulk ``find-imbalance``**: region or feature identifier, aggregated
+  ``ref_count`` and ``alt_count``, ``mu``, likelihoods, ``pval``, and
+  ``fdr_pval``.
+* **Single-cell ``find-imbalance-sc``**: one TSV per group
+  (default ``ai_results_[GROUP].tsv``) with ``region``, ``num_snps``, ``mu``,
+  ``null_ll``, ``alt_ll``, ``pval``, and ``fdr_pval``.
+* **Single-cell ``compare-imbalance``**: one TSV per group pair
+  (default ``ai_results_[GROUP1]_[GROUP2].tsv``) replacing ``mu`` with
+  ``combined_mu``, ``mu1``, and ``mu2``.
 
-* region or feature identifier
-* aggregated ``ref_count`` and ``alt_count``
-* p-values and FDR-adjusted p-values
+Experimental Options
+--------------------
 
-Single-cell outputs contain ``region``, ``num_snps``, ``mu``, ``null_ll``,
-``alt_ll``, ``pval``, and ``fdr_pval`` in one file per group. They do not
-include aggregated count columns. Differential outputs replace ``mu`` with
-``combined_mu``, ``mu1``, and ``mu2``.
+Capture-Offset Adjustment (``--capture-offset-mode``)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+For indel analyses with known allele-capture asymmetry, ``find-imbalance``
+provides opt-in capture-offset flags (default ``--capture-offset-mode none``):
+
+* ``--capture-offset-mode <none|sidecar|fixed-eta|fixed-log-eta>``
+* ``--capture-offset-file <PATH>``: sidecar TSV/JSON supplying per-indel
+  ``eta_capture_offset`` (and optional ``se_log_eta``) for ``sidecar`` mode
+* ``--capture-offset-value <FLOAT>``: positive :math:`\eta` for ``fixed-eta``
+  or :math:`\log(\eta)` for ``fixed-log-eta``
 
 Experimental Context-Aware Beta-Binomial Calibration (``--experimental-context-calibration``)
----------------------------------------------------------------------------------------------
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 .. warning::
 
@@ -241,18 +332,18 @@ Experimental Context-Aware Beta-Binomial Calibration (``--experimental-context-c
    ``--experimental-context-calibration`` is an opt-in experimental workflow for
    calibrating repeat-tract shorter-allele preference on scoped ``1–20 bp``
    indels (and canonical ``1:1`` SNPs). Default ``wasp2-analyze`` commands
-   remain 100% unchanged when this flag is omitted.
+   remain unchanged when this flag is omitted.
 
 When testing high-depth chromatin or DNA assays containing repeat-tract indels,
 ``wasp2-analyze find-imbalance --experimental-context-calibration`` annotates
 each site's sequence repeat architecture from ``--reference <genome.fa>`` and
 evaluates a context-centered, predictive-dispersion Beta-Binomial likelihood
-ratio test (preserving WASP2's ``mu = mu_REF`` polarity and conventional
-Benjamini-Hochberg ``fdr_pval``):
+ratio test (preserving WASP2's ``mu = mu_REF`` polarity and Benjamini–Hochberg
+``fdr_pval``):
 
 * **Mode A — Independent Matched-Control Calibration**
   (``--calibration-mode matched-control --matched-control-counts <gdna_or_input.tsv>``):
-  Fits hierarchical Empirical-Bayes shrunk stratum null means
+  fits hierarchical Empirical-Bayes shrunk stratum null means
   :math:`\hat{\mu}_{0,\mathrm{REF}}(c)` across
   ``(direction x copy_repeat x tract_bin_5 x motif_group)``, ``deff``-adjusted
   control effective sample sizes :math:`N_{\mathrm{eff,ctrl}}`, and Tarone
@@ -260,15 +351,17 @@ Benjamini-Hochberg ``fdr_pval``):
   :math:`\hat{\rho}_{\mathrm{ctrl,UCB95},c}`. Target dispersion
   :math:`\hat{\rho}_{\mathrm{target}}` can be anchored on external canonical
   SNPs via ``--anchor-dispersion-counts <snv_counts.tsv>`` or fitted via
-  stratum-centered Beta-Binomial MLE on the target observations.
+  stratum-centered Beta-Binomial MLE on target observations.
 * **Mode B — In-Assay Leave-One-Chromosome-Out Calibration**
   (``--calibration-mode loco-in-assay``):
-  For single-sample assays lacking matched genomic DNA or ChIP Input controls,
+  for single-sample assays lacking matched genomic DNA or ChIP Input controls,
   estimates stratum baseline shifts and centered dispersion on chromosome
-  :math:`k` strictly from the other chromosomes :math:`\neq k` using symmetric
-  trimmed + Huber Empirical-Bayes estimation, with a zero-in-contig-leakage
-  fallback guard when fewer than two out-of-contig chromosomes or insufficient
-  stratum counts are available.
+  :math:`k` strictly from chromosomes :math:`\neq k` using symmetric trimmed +
+  Huber Empirical-Bayes estimation, with a zero-in-contig-leakage fallback
+  guard.
+* Pass ``--fixed-family-fdr`` to retain ``< min_count`` hypotheses in the
+  Benjamini–Hochberg multiplicity family with ``pval = 1.0`` under
+  ``--experimental-context-calibration``.
 
 .. code-block:: bash
 
@@ -291,10 +384,12 @@ Benjamini-Hochberg ``fdr_pval``):
 
 Every run writes ``<out_prefix>.context_calibration_audit.json`` containing the
 experimental banner, fitted stratum parameters, dispersion provenance, and
-summary discovery counts. ``--scope per-donor`` and single-cell commands are
-rejected fail-closed with ``--experimental-context-calibration``.
+summary discovery counts. ``--scope per-donor``, explicit
+``--numeric-policy centered``, and single-cell commands are rejected
+fail-closed with ``--experimental-context-calibration``.
 
 Next Steps
 ----------
 
-* :doc:`counting` to generate bulk or single-cell counts
+* :doc:`counting` to generate bulk, cohort, or single-cell counts
+* :doc:`single_cell` for single-cell barcode and comparison workflows
