@@ -14,15 +14,19 @@ WASP2 is a comprehensive suite of tools for unbiased allele-specific analysis of
 Features
 --------
 
-* **Unbiased Mapping**: WASP algorithm for correcting reference bias
-  (van de Geijn et al. 2015, Nat Methods 10.1038/nmeth.3582)
-* **Allele Counting**: Count allele-specific reads from BAM files
-* **Statistical Analysis**: Beta-binomial likelihood-ratio tests for allelic
-  imbalance
-* **Single-Cell Support**: Barcode-aware counting and group-level scATAC-seq
-  inference
-* **Rust-Accelerated**: Rust-backed BAM filtering and counting for large
-  cohorts
+* **Unbiased SNV & Indel Mapping**: WASP allele-swapping for SNVs
+  (van de Geijn et al. 2015, Nat Methods 10.1038/nmeth.3582) plus unified
+  SNV + 1–20 bp indel combinatorics (``--variants joint``) with
+  ``focal-patch-v2`` capture rescue and strict GRCh38 ``.alt`` projection
+* **Allele Counting**: Rust-accelerated bulk, cohort, and genotype-aware
+  SNV/indel counting with provenance verification
+* **Statistical Analysis**: Beta-binomial likelihood-ratio tests with global
+  (``--model single``) and bounded endpoint-logit depth-dependent
+  (``--model linear``) dispersion models
+* **Single-Cell Support**: Barcode-scoped fragment accounting and group-level
+  / differential allelic imbalance inference for scATAC-seq
+* **Rust-Accelerated**: Native ``wasp2_rust`` BAM filtering, counting, Pair-HMM
+  scoring, and bulk statistical inference for large cohorts
 
 Quick Start
 -----------
