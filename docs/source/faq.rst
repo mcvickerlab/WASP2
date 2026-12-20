@@ -25,6 +25,22 @@ The PyPI wheel bundles the Rust extension and htslib but not the system binaries
 Install them via conda (``mamba install -c bioconda samtools bcftools bedtools``)
 or your system package manager.
 
+**How do I run WASP2 on older non-AVX2 HPC nodes, Apple Silicon, or HPC Apptainer/Singularity?**
+
+* **Older x86-64 HPC nodes (no AVX2/BMI2):** Standard ``polars`` wheels can fail
+  with ``Illegal instruction (SIGILL)`` on older compute nodes (such as Intel
+  Ivy Bridge SGE nodes). Install the ``legacy-cpu`` extra in a clean environment:
+  ``pip install "wasp2[legacy-cpu]"`` (which installs ``polars-lts-cpu``), and
+  avoid ``RUSTFLAGS="-C target-cpu=native"`` when building from source for
+  heterogeneous clusters.
+* **Apple Silicon (arm64):** Native macOS 11+ ``arm64`` PyPI wheels,
+  Bioconda/Pixi ``osx-arm64`` builds, and ``linux/arm64`` Docker images are
+  provided; no Rosetta emulation is required.
+* **HPC clusters without Docker:** Pull or build a SIF image with Apptainer or
+  Singularity (``apptainer pull wasp2.sif docker://ghcr.io/mcvickerlab/wasp2:PUBLISHED_TAG``
+  or download the release ``wasp2_<VERSION>.sif`` artifact) and bind-mount data
+  directories with ``--bind "$PWD":/data``. See :doc:`installation` for details.
+
 Input Data
 ----------
 
@@ -75,11 +91,62 @@ Yes. WASP2 CLI processes one sample at a time; run multiple samples in parallel
 with a job scheduler (SLURM, PBS) or use the Nextflow pipelines which handle
 parallelization automatically.
 
-**What is the ``--region`` flag for?**
+**What is the --region flag for?**
 
 Supply a region **file**, such as ``peaks.bed`` or ``genes.gtf``, to restrict
 and annotate overlapping variants. ``--region`` is not a ``chr:start-end``
 interval string. Single-cell region input uses BED peaks.
+
+**How does paired-end indel remapping work by default (focal-patch-v2), and how do I change or disable it?**
+
+In ``v1.5.0``, ``wasp2-map make-reads`` with ``--variants indel`` or
+``--variants joint`` and paired-end original FASTQs (``--fastq-r1`` and
+``--fastq-r2``) defaults to ``--indel-capture-supplement focal-patch-v2`` to
+rescue missed or soft-clipped paired-end reads at indels without introducing
+phase-switch bias. For single-end inputs or ``--bam-unclipped-fallback``, the
+capture supplement is disabled automatically when omitted (passing a supplement
+explicitly with incompatible inputs fails closed).
+
+To disable rescue or select the earlier supplement explicitly, pass:
+
+.. code-block:: bash
+
+   # Disable capture supplement
+   wasp2-map make-reads ... --variants joint --indel-capture-supplement none
+
+   # Explicitly select focal-patch (optional --bwa-bin /path/to/bwa)
+   wasp2-map make-reads ... --variants joint --indel-capture-supplement focal-patch
+
+**How does WASP2 handle GRCh38 ALT contigs during indel filtering?**
+
+When running ``wasp2-map filter-remapped`` on indel or joint bundles aligned to
+a GRCh38 reference with ALT haplotype contigs (``*_alt``), WASP2 automatically
+discovers ``<reference>.alt`` beside the reference FASTA, or uses an explicit
+``--alt-file <genome.fa.alt>``.
+
+The projection guard is strict and fail-closed: a BAM competitor set is exempted
+only when **every** listed BAM competitor for that record/window is an ``*_alt``
+contig with a single unambiguous primary SAM alignment (``flag`` 0 or 16) in the
+``.alt`` file, a contiguous ungapped alignment block (``M``/``=``) covering the
+focal allele plus at least ``±25 bp`` flanks on both sides, and exact canonical
+``A/C/G/T`` sequence identity to the primary chromosome. Non-ALT competitors and
+repeat-completion competitors are never exempted. If ``<reference>.alt`` is
+absent and ``--alt-file`` is omitted, the guard acts as a clean no-op.
+
+**How does WASP2 handle RNA splice gaps (CIGAR N) during indel/joint mapping?**
+
+During ``--variants indel`` and ``--variants joint`` mapping, spliced RNA reads
+containing ``CIGAR N`` intron skips (e.g., from STAR) are evaluated strictly on
+their aligned exon blocks, never across skipped intron intervals:
+
+* Spliced fragments whose intron spans an intronic indel (while neither mate's
+  aligned exon blocks overlap a focal indel) are released untouched to
+  ``keep.bam`` (and in ``joint`` mode, exonic SNV-only overlaps still proceed
+  through SNV remapping).
+* Spliced fragments where an aligned exon block directly overlaps a focal indel
+  are excluded fail-closed (recorded as
+  ``excluded:spliced_n_cigar_overlapping_indel``) rather than constructing
+  invalid linear genomic flank swaps across splice junctions.
 
 Single-Cell
 -----------
@@ -112,6 +179,26 @@ The p-value comes from a likelihood ratio test comparing the beta-binomial model
 under allelic imbalance vs. the null model of balanced expression. The model
 estimates overdispersion from the supplied counts.
 
+**What are the default statistical dispersion and numerical arithmetic policies in v1.5.0?**
+
+* **Default dispersion model (--model single):** ``wasp2-analyze find-imbalance``
+  defaults to ``--model single`` using centered arithmetic
+  (``--numeric-policy centered``) with **automatic fallback** to wide ``f64``
+  (``Wide``) arithmetic whenever centered arithmetic is inapplicable (linear
+  dispersion, adjusted depth ``> 65,535``, non-positive adjusted counts, capture
+  offsets, or ``--experimental-context-calibration``). Explicitly passing
+  ``--numeric-policy centered`` fails closed on incompatible options or data.
+* **Linear dispersion model (--model linear):** Uses the bounded
+  endpoint-logit optimizer (the ``research-linear`` Cargo feature, enabled by
+  default in ``v1.5.0`` builds; verify with
+  ``python -c "import wasp2_rust; print(wasp2_rust.research_linear_enabled())"``).
+  Bounding logits at the observed depth endpoints (``[-10, 10]``) keeps the
+  fitted dispersion curve well-behaved across depth without clipping at
+  prediction time.
+* **Legacy archive replay:** To reproduce pre-1.5.0 archived CSV arithmetic on
+  ``find-imbalance`` or ``compare-imbalance``, pass
+  ``--numeric-policy original-csv``.
+
 **What FDR threshold should I use?**
 
 The standard threshold is FDR < 0.05. For discovery analyses you may want
@@ -133,10 +220,14 @@ step (``wasp2-map``) before counting. See :doc:`user_guide/mapping`.
 
 **For ATAC-seq, do I need to use WASP-remapped BAMs?**
 
-Yes. WASP2 counting applies only the unmapped filter (see :doc:`methods/mapping_filter`
-"Canonical Filter Contract"); it does **not** correct reference mapping bias
-on its own. You must run ``wasp2-map make-reads`` + re-alignment +
-``wasp2-map filter-remapped`` first, then pass the resulting
+Yes. WASP2 counting applies primary-only alignment filtering
+(``!unmapped && !secondary && !supplementary``, SAM flag ``0x904``) — with
+assay-specific duplicate/QC rules (bulk SNVs admit duplicate-marked records
+``0x400``, single-cell SNVs exclude duplicates ``0x400``, and direct indel
+counting excludes duplicates ``0x400`` and QC-fail ``0x200``) — but it does
+**not** correct reference mapping bias on its own (see
+:doc:`methods/mapping_filter`). You must run ``wasp2-map make-reads`` +
+re-alignment + ``wasp2-map filter-remapped`` first, then pass the resulting
 final filtered BAM to ``wasp2-count``. Counting on raw BWA output
 leaves reference bias uncorrected — reads carrying the alt allele are
 systematically under-represented.

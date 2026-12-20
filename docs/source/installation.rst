@@ -5,20 +5,27 @@ Published Packages
 ------------------
 
 Package registries and container tags may lag behind ``dev``. This source
-branch targets the unreleased 1.5.0 version; installing a published package
-does not necessarily include its changes. ``dev`` contains integrated changes;
-unmerged release candidates require the reviewed candidate checkout. Local
-candidate changes may not yet be available from GitHub. Record ``git rev-parse HEAD``
-when testing source code: ``wasp2-count --version`` alone does not identify a commit.
+branch targets WASP2 ``1.5.0``; installing a previously published package does
+not necessarily include changes from ``dev`` until ``v1.5.0`` is published.
+``dev`` contains integrated changes; unmerged release candidates require their
+exact reviewed checkout. Record ``git rev-parse HEAD`` when testing source
+builds, as ``wasp2-count --version`` alone does not identify an unreleased
+commit.
 
 Platforms
 ---------
 
-Release wheels are built for Python 3.10–3.13 on Linux x86-64/ARM64 and
-macOS Intel/Apple Silicon. The configured wheel tags target Linux glibc 2.28+,
-macOS 13+ on Intel, and macOS 11+ on Apple Silicon. CI runs on newer operating
-systems; these tag minima do not establish an executed test on every older OS.
-Windows and older CPU instruction sets are not currently certified.
+Release wheels are built for Python 3.10–3.13 across four platform targets:
+
+* Linux x86-64 (``manylinux_2_28``)
+* Linux ARM64 / aarch64 (``manylinux_2_28``)
+* macOS Intel (x86-64, macOS 13.0+)
+* macOS Apple Silicon (``arm64``, macOS 11.0+)
+
+CI executes on current runners; wheel tag minima reflect the configured build
+targets rather than exhaustive testing on every older OS release. Windows is
+not supported. On older x86-64 HPC nodes lacking AVX2/BMI2 instructions, see
+`Legacy Non-AVX2 HPC CPUs`_ below.
 
 Via Bioconda
 ------------
@@ -27,8 +34,8 @@ Via Bioconda
 
    mamba install --strict-channel-priority -c conda-forge -c bioconda wasp2
 
-Bioconda installs WASP2 together with the external command-line dependencies
-required by the workflows, including ``samtools``, ``bcftools``, and
+Bioconda installs WASP2 together with the external command-line tools required
+by mapping and counting workflows, including ``samtools``, ``bcftools``, and
 ``bedtools``.
 
 Via PyPI
@@ -38,50 +45,126 @@ Via PyPI
 
    pip install wasp2
 
-The PyPI wheel includes the WASP2 Python package and Rust extension, but it
-does not install external tools such as ``samtools``, ``bcftools``, or
-``bedtools``. Install those separately before running mapping or counting.
+The PyPI wheel bundles the WASP2 Python package and compiled Rust extension
+(``wasp2_rust``), including single-cell support (``anndata`` and ``scanpy``)
+and H5AD export. It does **not** install external command-line tools such as
+``samtools``, ``bcftools``, ``bedtools``, or read aligners (``bwa``, ``STAR``,
+``bowtie2``); install those separately via conda/mamba or your system package
+manager.
 
-Via Docker
-----------
+Optional Extras
+~~~~~~~~~~~~~~~
+
+WASP2 defines the following optional dependency extras in ``pyproject.toml``:
+
+* ``wasp2[export]``: Zarr and Parquet export support (``zarr``, ``pyarrow``).
+  H5AD export is included in the base installation.
+* ``wasp2[plink]``: PLINK2 PGEN variant input support (``Pgenlib``).
+* ``wasp2[cyvcf2]``: Optional ``cyvcf2`` VCF/BCF reader backend.
+* ``wasp2[legacy-cpu]``: Installs ``polars-lts-cpu`` for older x86-64 CPUs
+  without AVX2/BMI2 support.
+* ``wasp2[dev]``, ``wasp2[benchmark]``, ``wasp2[docs]``, ``wasp2[rust]``:
+  Contributor testing, benchmarking, documentation, and local build extras.
+
+Install one or more extras together as needed:
+
+.. code-block:: bash
+
+   pip install "wasp2[export,plink]"
+
+Legacy Non-AVX2 HPC CPUs
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+Standard ``polars`` wheels assume AVX2/BMI2 on Linux x86-64 and can crash with
+``Illegal instruction (SIGILL)`` on older HPC compute nodes (such as Intel Ivy
+Bridge SGE nodes). On those clusters, install the ``legacy-cpu`` extra in a
+clean environment (and ensure standard ``polars`` does not shadow
+``polars-lts-cpu``):
+
+.. code-block:: bash
+
+   pip install "wasp2[legacy-cpu]"
+
+If compiling WASP2 from source for a heterogeneous HPC cluster, do **not** set
+``RUSTFLAGS="-C target-cpu=native"``. You can run
+``python3 scripts/check_cpu_and_polars_compat.py`` inside a compute-node job
+to verify CPU flags, ``RUSTFLAGS`` portability, and Polars execution before
+launching production jobs.
+
+Via Docker (Wolfi glibc)
+------------------------
+
+WASP2 publishes a hardened multi-stage **Wolfi glibc** multi-architecture OCI
+image (``linux/amd64`` and ``linux/arm64``) at
+``ghcr.io/mcvickerlab/wasp2``. It bundles Python 3.13, WASP2 with
+``[export]`` extras and the default ``research-linear`` Rust extension,
+HTSlib/Samtools/BCFtools 1.25, ``pysam`` 0.24.1 (HTSlib/Samtools 1.24.1),
+BWA 0.7.18, bedtools 2.31.1, and Bowtie2 2.5.5, and runs as non-root user
+``wasp2``.
 
 Select an existing published tag from the
-`container registry <https://github.com/mcvickerlab/WASP2/pkgs/container/wasp2>`_.
-Replace ``PUBLISHED_TAG`` below with that tag. A source version does not
-guarantee that a matching container has been published.
+`container registry <https://github.com/mcvickerlab/WASP2/pkgs/container/wasp2>`_
+and replace ``PUBLISHED_TAG`` below:
 
 .. code-block:: bash
 
    docker pull ghcr.io/mcvickerlab/wasp2:PUBLISHED_TAG
 
-   docker run --rm ghcr.io/mcvickerlab/wasp2:PUBLISHED_TAG wasp2-count --help
    docker run --rm ghcr.io/mcvickerlab/wasp2:PUBLISHED_TAG wasp2-map --help
+   docker run --rm ghcr.io/mcvickerlab/wasp2:PUBLISHED_TAG wasp2-count --help
    docker run --rm ghcr.io/mcvickerlab/wasp2:PUBLISHED_TAG wasp2-analyze --help
 
-Via Singularity/Apptainer
--------------------------
-
-For HPC environments that require SIF images:
+Mount your data directory to ``/data`` when running workflows:
 
 .. code-block:: bash
 
-   singularity pull wasp2.sif docker://ghcr.io/mcvickerlab/wasp2:PUBLISHED_TAG
-   singularity exec wasp2.sif wasp2-count --help
+   docker run --rm --user "$(id -u):$(id -g)" -v "$PWD":/data \
+     ghcr.io/mcvickerlab/wasp2:PUBLISHED_TAG \
+     wasp2-count count-variants /data/sample.bam /data/variants.vcf.gz \
+     --samples sample1 --out_file /data/counts.tsv
 
-or with Apptainer:
+Via Apptainer / Singularity
+---------------------------
+
+For HPC environments using SIF images, pull directly from GHCR:
 
 .. code-block:: bash
 
    apptainer pull wasp2.sif docker://ghcr.io/mcvickerlab/wasp2:PUBLISHED_TAG
-   apptainer exec wasp2.sif wasp2-count --help
+   apptainer exec --bind "$PWD":/data wasp2.sif wasp2-count --help
+
+Or with Singularity:
+
+.. code-block:: bash
+
+   singularity pull wasp2.sif docker://ghcr.io/mcvickerlab/wasp2:PUBLISHED_TAG
+   singularity exec --bind "$PWD":/data wasp2.sif wasp2-count --help
+
+You can also build a SIF locally from ``Singularity.def`` in the repository
+(``apptainer build wasp2.sif Singularity.def``) or download the attested
+``wasp2_<VERSION>.sif`` artifact attached to each GitHub Release. See
+``docs/CONTAINER_USAGE.md`` in the repository for full container and
+supply-chain verification details.
 
 Development Installation
 ------------------------
 
-Source builds require Rust 1.88 or newer, a C/C++ compiler, and libclang.
-The build backend declares CMake as a build dependency. Pixi supplies these
-tools together with the runtime dependencies (Pixi 0.82 or newer); published wheels do not need
-the compilation toolchain.
+Building from source requires:
+
+* Rust ``1.88`` or newer (``rustc`` and ``cargo``)
+* A C/C++ compiler, ``cmake`` (``>=3.14``), ``libclang``, and ``pkg-config``
+* ``maturin`` (``>=1.6,<2.0``)
+
+In ``rust/Cargo.toml``, the ``research-linear`` feature (bounded endpoint-logit
+linear dispersion optimizer) is enabled in **default Cargo features**, so
+standard source builds include it automatically without extra flags.
+
+Using Pixi (Recommended for Development)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Pixi (``0.82`` or newer) installs the complete Rust/C toolchain, Python, and
+external bioinformatics tools (``samtools``, ``bcftools``, ``bedtools``,
+``htslib``, ``bwa``) in one step:
 
 .. code-block:: bash
 
@@ -91,28 +174,35 @@ the compilation toolchain.
    pixi run verify
    git rev-parse HEAD
 
-These commands install the current ``dev`` branch. For candidate validation,
-check out the reviewed branch or commit before ``pixi install``. Use the existing
-checkout for unpublished local candidates; cloning ``dev`` does not include them.
-Keep the source checkout, compiled extension and validation results together.
+Using Cargo / Maturin Directly
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-Optional Export Formats
------------------------
-
-Zarr and Parquet exports require additional packages:
+If you manage your own Python environment and system dependencies:
 
 .. code-block:: bash
 
-   pip install "wasp2[export]"
+   git clone --branch dev https://github.com/mcvickerlab/WASP2.git
+   cd WASP2
+   pip install "maturin>=1.6,<2.0"
+   maturin develop --release -m rust/Cargo.toml
+   # Or editable install with optional extras:
+   pip install -e ".[export,dev]"
 
-Source installations can use ``pip install -e ".[export]"``. The Docker
-image includes these dependencies. H5AD export uses the base installation.
+For candidate validation, check out the exact reviewed branch or commit before
+building and keep the source checkout, compiled extension, and validation
+outputs together.
 
-Verification
-------------
+Verify Your Installation
+------------------------
+
+Confirm that all three CLI entry points work and that the Rust extension loads
+with ``research-linear`` enabled:
 
 .. code-block:: bash
 
-   wasp2-count --help
    wasp2-map --help
+   wasp2-count --help
    wasp2-analyze --help
+   python -c "import wasp2, wasp2_rust; print(wasp2.__version__, wasp2_rust.research_linear_enabled())"
+
+Expected Python output prints the installed version (e.g., ``1.5.0 True``).
