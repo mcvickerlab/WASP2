@@ -36,8 +36,17 @@
 //! For reads with few variants, targeted lookup is faster than building full maps.
 
 use anyhow::Result;
-use rust_htslib::bam::{self, ext::BamRecordExtensions};
+use rust_htslib::bam;
 use rustc_hash::FxHashMap;
+
+/// BAM CIGAR operation codes (from SAM/BAM specification).
+const BAM_CMATCH: u32 = 0;
+const BAM_CINS: u32 = 1;
+const BAM_CDEL: u32 = 2;
+const BAM_CREF_SKIP: u32 = 3;
+const BAM_CSOFT_CLIP: u32 = 4;
+const BAM_CEQUAL: u32 = 7;
+const BAM_CDIFF: u32 = 8;
 
 /// Position mapping result for a reference position
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,7 +62,8 @@ pub enum QueryPosition {
     NotCovered,
 }
 
-/// Build reference-to-query position mappings using rust-htslib's aligned_pairs_full
+/// Build reference-to-query position mappings directly from the raw BAM CIGAR
+/// buffer without allocating an intermediate `Vec<Cigar>` or `aligned_pairs_full` vector.
 ///
 /// This is the Rust equivalent of Python's:
 /// ```python
@@ -72,69 +82,200 @@ pub enum QueryPosition {
 /// O(n) where n = alignment length. Builds ~n entries in each map.
 /// Consider using `find_query_position()` for single lookups.
 pub fn build_ref2query_maps(read: &bam::Record) -> (FxHashMap<i64, usize>, FxHashMap<i64, usize>) {
-    let mut ref2query_left: FxHashMap<i64, usize> = FxHashMap::default();
-    let mut ref2query_right: FxHashMap<i64, usize> = FxHashMap::default();
-
-    // Collect aligned pairs: [Option<query_pos>, Option<ref_pos>]
-    // - Both Some: matched base
-    // - query=Some, ref=None: insertion
-    // - query=None, ref=Some: deletion
-    let pairs: Vec<[Option<i64>; 2]> = read.aligned_pairs_full().collect();
-
-    if pairs.is_empty() {
-        return (ref2query_left, ref2query_right);
+    let raw_cigar = read.raw_cigar();
+    if raw_cigar.is_empty() {
+        return (FxHashMap::default(), FxHashMap::default());
     }
 
-    // Forward pass: build left mapping
-    let mut last_query_pos: Option<usize> = None;
-    for pair in &pairs {
-        let query_pos = pair[0];
-        let ref_pos = pair[1];
-
-        if let Some(rp) = ref_pos {
-            if let Some(qp) = query_pos {
-                // Matched base
-                ref2query_left.insert(rp, qp as usize);
-                last_query_pos = Some(qp as usize);
-            } else {
-                // Deletion: use last known query position (left flank)
-                if let Some(lqp) = last_query_pos {
-                    ref2query_left.insert(rp, lqp);
-                }
+    let mut ref_span: usize = 0;
+    for &raw in raw_cigar {
+        let len = (raw >> 4) as usize;
+        match raw & 0b1111 {
+            BAM_CMATCH | BAM_CEQUAL | BAM_CDIFF | BAM_CDEL | BAM_CREF_SKIP => {
+                ref_span += len;
             }
-        } else if let Some(qp) = query_pos {
-            // Insertion: just update last_query_pos
-            last_query_pos = Some(qp as usize);
+            _ => {}
         }
     }
 
-    // Backward pass: build right mapping
-    let mut next_query_pos: Option<usize> = None;
-    for pair in pairs.iter().rev() {
-        let query_pos = pair[0];
-        let ref_pos = pair[1];
+    let mut ref2query_left: FxHashMap<i64, usize> = FxHashMap::default();
+    let mut ref2query_right: FxHashMap<i64, usize> = FxHashMap::default();
+    ref2query_left.reserve(ref_span);
+    ref2query_right.reserve(ref_span);
 
-        if let Some(rp) = ref_pos {
-            if let Some(qp) = query_pos {
-                // Matched base
-                ref2query_right.insert(rp, qp as usize);
-                next_query_pos = Some(qp as usize);
-            } else {
-                // Deletion: use next known query position (right flank)
+    // Forward pass: build left mapping and compute end coordinates.
+    let mut query_pos: usize = 0;
+    let mut ref_pos: i64 = read.pos();
+    let mut last_query_pos: Option<usize> = None;
+
+    for &raw in raw_cigar {
+        let len = (raw >> 4) as usize;
+        if len == 0 {
+            continue;
+        }
+        match raw & 0b1111 {
+            BAM_CMATCH | BAM_CEQUAL | BAM_CDIFF => {
+                for offset in 0..len {
+                    ref2query_left.insert(ref_pos + offset as i64, query_pos + offset);
+                }
+                query_pos += len;
+                ref_pos += len as i64;
+                last_query_pos = Some(query_pos - 1);
+            }
+            BAM_CINS | BAM_CSOFT_CLIP => {
+                query_pos += len;
+                last_query_pos = Some(query_pos - 1);
+            }
+            BAM_CDEL | BAM_CREF_SKIP => {
+                if let Some(lqp) = last_query_pos {
+                    for offset in 0..len {
+                        ref2query_left.insert(ref_pos + offset as i64, lqp);
+                    }
+                }
+                ref_pos += len as i64;
+            }
+            _ => {}
+        }
+    }
+
+    // Backward pass: build right mapping from end coordinates.
+    let mut next_query_pos: Option<usize> = None;
+    for &raw in raw_cigar.iter().rev() {
+        let len = (raw >> 4) as usize;
+        if len == 0 {
+            continue;
+        }
+        match raw & 0b1111 {
+            BAM_CMATCH | BAM_CEQUAL | BAM_CDIFF => {
+                query_pos -= len;
+                ref_pos -= len as i64;
+                for offset in 0..len {
+                    ref2query_right.insert(ref_pos + offset as i64, query_pos + offset);
+                }
+                next_query_pos = Some(query_pos);
+            }
+            BAM_CINS | BAM_CSOFT_CLIP => {
+                query_pos -= len;
+                next_query_pos = Some(query_pos);
+            }
+            BAM_CDEL | BAM_CREF_SKIP => {
+                ref_pos -= len as i64;
                 if let Some(nqp) = next_query_pos {
-                    ref2query_right.insert(rp, nqp);
+                    for offset in 0..len {
+                        ref2query_right.insert(ref_pos + offset as i64, nqp);
+                    }
                 }
             }
-        } else if let Some(qp) = query_pos {
-            // Insertion: just update next_query_pos
-            next_query_pos = Some(qp as usize);
+            _ => {}
         }
     }
 
     (ref2query_left, ref2query_right)
 }
 
-/// Find query position for a single reference position by walking CIGAR
+/// Resolve left/right query positions for a slice of reference intervals `(ref_start, ref_end)`
+/// directly from `read.raw_cigar()` without building full-read HashMaps.
+///
+/// For each `(ref_start, ref_end)`, produces `(ref2query_left.get(&ref_start), ref2query_right.get(&(ref_end - 1)))`,
+/// matching `build_ref2query_maps` bit-for-bit.
+pub(crate) fn resolve_ref_intervals_left_right(
+    read: &bam::Record,
+    intervals: &[(i64, i64)],
+    out: &mut smallvec::SmallVec<[(Option<usize>, Option<usize>); 8]>,
+) {
+    out.clear();
+    out.resize(intervals.len(), (None, None));
+    if intervals.is_empty() {
+        return;
+    }
+    let raw_cigar = read.raw_cigar();
+    if raw_cigar.is_empty() {
+        return;
+    }
+
+    // Forward pass: resolve `ref_start` -> left query pos, and track total query/ref end.
+    let mut query_pos: usize = 0;
+    let mut ref_pos: i64 = read.pos();
+    let mut last_query_pos: Option<usize> = None;
+
+    for &raw in raw_cigar {
+        let len = (raw >> 4) as usize;
+        if len == 0 {
+            continue;
+        }
+        match raw & 0b1111 {
+            BAM_CMATCH | BAM_CEQUAL | BAM_CDIFF => {
+                let end = ref_pos + len as i64;
+                for (slot, &(ref_start, _)) in out.iter_mut().zip(intervals.iter()) {
+                    if slot.0.is_none() && ref_start >= ref_pos && ref_start < end {
+                        slot.0 = Some(query_pos + (ref_start - ref_pos) as usize);
+                    }
+                }
+                query_pos += len;
+                ref_pos = end;
+                last_query_pos = Some(query_pos - 1);
+            }
+            BAM_CINS | BAM_CSOFT_CLIP => {
+                query_pos += len;
+                last_query_pos = Some(query_pos - 1);
+            }
+            BAM_CDEL | BAM_CREF_SKIP => {
+                let end = ref_pos + len as i64;
+                if let Some(lqp) = last_query_pos {
+                    for (slot, &(ref_start, _)) in out.iter_mut().zip(intervals.iter()) {
+                        if slot.0.is_none() && ref_start >= ref_pos && ref_start < end {
+                            slot.0 = Some(lqp);
+                        }
+                    }
+                }
+                ref_pos = end;
+            }
+            _ => {}
+        }
+    }
+
+    // Backward pass: resolve `ref_end - 1` -> right query pos.
+    let mut next_query_pos: Option<usize> = None;
+    for &raw in raw_cigar.iter().rev() {
+        let len = (raw >> 4) as usize;
+        if len == 0 {
+            continue;
+        }
+        match raw & 0b1111 {
+            BAM_CMATCH | BAM_CEQUAL | BAM_CDIFF => {
+                let end = ref_pos;
+                query_pos -= len;
+                ref_pos -= len as i64;
+                for (slot, &(_, ref_end)) in out.iter_mut().zip(intervals.iter()) {
+                    let target = ref_end - 1;
+                    if slot.1.is_none() && target >= ref_pos && target < end {
+                        slot.1 = Some(query_pos + (target - ref_pos) as usize);
+                    }
+                }
+                next_query_pos = Some(query_pos);
+            }
+            BAM_CINS | BAM_CSOFT_CLIP => {
+                query_pos -= len;
+                next_query_pos = Some(query_pos);
+            }
+            BAM_CDEL | BAM_CREF_SKIP => {
+                let end = ref_pos;
+                ref_pos -= len as i64;
+                if let Some(nqp) = next_query_pos {
+                    for (slot, &(_, ref_end)) in out.iter_mut().zip(intervals.iter()) {
+                        let target = ref_end - 1;
+                        if slot.1.is_none() && target >= ref_pos && target < end {
+                            slot.1 = Some(nqp);
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Find query position for a single reference position by walking raw CIGAR ops
 ///
 /// This is more efficient than building full maps when you only need 1-4 lookups.
 ///
@@ -147,43 +288,41 @@ pub fn build_ref2query_maps(read: &bam::Record) -> (FxHashMap<i64, usize>, FxHas
 /// - `None` if the position is in a deletion or outside alignment
 ///
 /// # Performance
-/// O(k) where k = number of CIGAR operations (typically <10)
+/// O(k) where k = number of CIGAR operations (typically <10), zero heap allocation.
+#[inline]
 pub fn find_query_position(read: &bam::Record, target_ref_pos: i64) -> Option<usize> {
-    use rust_htslib::bam::record::Cigar;
-
-    let cigar = read.cigar();
     let mut query_pos: usize = 0;
     let mut ref_pos = read.pos();
+    if target_ref_pos < ref_pos {
+        return None;
+    }
 
-    for op in cigar.iter() {
-        match op {
-            Cigar::Match(len) | Cigar::Equal(len) | Cigar::Diff(len) => {
-                // Check if target is in this match block
-                if target_ref_pos >= ref_pos && target_ref_pos < ref_pos + (*len as i64) {
-                    let offset = (target_ref_pos - ref_pos) as usize;
-                    return Some(query_pos + offset);
+    for &raw in read.raw_cigar() {
+        let len = (raw >> 4) as usize;
+        match raw & 0b1111 {
+            BAM_CMATCH | BAM_CEQUAL | BAM_CDIFF => {
+                let end = ref_pos + len as i64;
+                if target_ref_pos < end {
+                    return Some(query_pos + (target_ref_pos - ref_pos) as usize);
                 }
-                query_pos += *len as usize;
-                ref_pos += *len as i64;
+                query_pos += len;
+                ref_pos = end;
             }
-            Cigar::Ins(len) | Cigar::SoftClip(len) => {
-                // Only query advances
-                query_pos += *len as usize;
+            BAM_CINS | BAM_CSOFT_CLIP => {
+                query_pos += len;
             }
-            Cigar::Del(len) | Cigar::RefSkip(len) => {
-                // Only reference advances - position is in deletion
-                if target_ref_pos >= ref_pos && target_ref_pos < ref_pos + (*len as i64) {
-                    return None; // Position is deleted
+            BAM_CDEL | BAM_CREF_SKIP => {
+                let end = ref_pos + len as i64;
+                if target_ref_pos < end {
+                    return None;
                 }
-                ref_pos += *len as i64;
+                ref_pos = end;
             }
-            Cigar::HardClip(_) | Cigar::Pad(_) => {
-                // No advancement
-            }
+            _ => {}
         }
     }
 
-    None // Position not found
+    None
 }
 
 /// Find query position with flanking information for deletions
@@ -195,39 +334,41 @@ pub fn find_query_position(read: &bam::Record, target_ref_pos: i64) -> Option<us
 /// - `QueryPosition::Deleted { left, right }` - position is deleted, use flanks
 /// - `QueryPosition::NotCovered` - position outside alignment
 pub fn find_query_position_with_flanks(read: &bam::Record, target_ref_pos: i64) -> QueryPosition {
-    use rust_htslib::bam::record::Cigar;
-
-    let cigar = read.cigar();
     let mut query_pos: usize = 0;
     let mut ref_pos = read.pos();
+    if target_ref_pos < ref_pos {
+        return QueryPosition::NotCovered;
+    }
     let mut last_query_pos: usize = 0;
 
-    for op in cigar.iter() {
-        match op {
-            Cigar::Match(len) | Cigar::Equal(len) | Cigar::Diff(len) => {
-                if target_ref_pos >= ref_pos && target_ref_pos < ref_pos + (*len as i64) {
+    for &raw in read.raw_cigar() {
+        let len = (raw >> 4) as usize;
+        match raw & 0b1111 {
+            BAM_CMATCH | BAM_CEQUAL | BAM_CDIFF => {
+                let end = ref_pos + len as i64;
+                if target_ref_pos < end {
                     let offset = (target_ref_pos - ref_pos) as usize;
                     return QueryPosition::Mapped(query_pos + offset);
                 }
-                query_pos += *len as usize;
-                ref_pos += *len as i64;
+                query_pos += len;
+                ref_pos = end;
                 last_query_pos = query_pos.saturating_sub(1);
             }
-            Cigar::Ins(len) | Cigar::SoftClip(len) => {
-                query_pos += *len as usize;
+            BAM_CINS | BAM_CSOFT_CLIP => {
+                query_pos += len;
                 last_query_pos = query_pos.saturating_sub(1);
             }
-            Cigar::Del(len) | Cigar::RefSkip(len) => {
-                if target_ref_pos >= ref_pos && target_ref_pos < ref_pos + (*len as i64) {
-                    // Position is in deletion - return flanking positions
+            BAM_CDEL | BAM_CREF_SKIP => {
+                let end = ref_pos + len as i64;
+                if target_ref_pos < end {
                     return QueryPosition::Deleted {
                         left_flank: last_query_pos,
-                        right_flank: query_pos, // Next query position after deletion
+                        right_flank: query_pos,
                     };
                 }
-                ref_pos += *len as i64;
+                ref_pos = end;
             }
-            Cigar::HardClip(_) | Cigar::Pad(_) => {}
+            _ => {}
         }
     }
 
@@ -332,9 +473,8 @@ pub fn apply_cigar_aware_substitution(
 /// - `M`, `=`, `X`, and `D` advance reference coordinates within the current exon block.
 /// - `I`, `S`, `H`, and `P` consume 0 reference bases without breaking the exon block.
 /// - `N` (`Cigar::RefSkip`) closes the current exon block and skips the intron.
+#[inline]
 pub fn exon_ref_blocks(read: &bam::Record) -> smallvec::SmallVec<[(i32, i32); 4]> {
-    use rust_htslib::bam::record::Cigar;
-
     let mut blocks: smallvec::SmallVec<[(i32, i32); 4]> = smallvec::SmallVec::new();
     let mut cur_ref: i64 = read.pos();
     if cur_ref < 0 {
@@ -342,10 +482,10 @@ pub fn exon_ref_blocks(read: &bam::Record) -> smallvec::SmallVec<[(i32, i32); 4]
     }
     let mut block_start: Option<i64> = None;
 
-    for op in read.cigar().iter() {
-        match op {
-            Cigar::Match(len) | Cigar::Equal(len) | Cigar::Diff(len) | Cigar::Del(len) => {
-                let l = *len as i64;
+    for &raw in read.raw_cigar() {
+        let l = (raw >> 4) as i64;
+        match raw & 0b1111 {
+            BAM_CMATCH | BAM_CEQUAL | BAM_CDIFF | BAM_CDEL => {
                 if l > 0 {
                     if block_start.is_none() {
                         block_start = Some(cur_ref);
@@ -353,8 +493,7 @@ pub fn exon_ref_blocks(read: &bam::Record) -> smallvec::SmallVec<[(i32, i32); 4]
                     cur_ref += l;
                 }
             }
-            Cigar::RefSkip(len) => {
-                let l = *len as i64;
+            BAM_CREF_SKIP => {
                 if let Some(bs) = block_start.take() {
                     if cur_ref > bs {
                         blocks.push((bs as i32, (cur_ref - 1) as i32));
@@ -362,7 +501,7 @@ pub fn exon_ref_blocks(read: &bam::Record) -> smallvec::SmallVec<[(i32, i32); 4]
                 }
                 cur_ref += l;
             }
-            Cigar::Ins(_) | Cigar::SoftClip(_) | Cigar::HardClip(_) | Cigar::Pad(_) => {}
+            _ => {}
         }
     }
 
@@ -520,5 +659,120 @@ mod tests {
         assert_eq!(seq_segs[2], b"CCC");
         assert_eq!(seq_segs[3], b"DDD");
         assert_eq!(seq_segs[4], b"EEE");
+    }
+
+    #[test]
+    fn test_raw_cigar_maps_and_resolvers_match_aligned_pairs_full() {
+        use rust_htslib::bam::{
+            ext::BamRecordExtensions,
+            record::{Cigar, CigarString},
+        };
+
+        let cases: Vec<(i64, Vec<Cigar>)> = vec![
+            (100, vec![Cigar::Match(20)]),
+            (
+                100,
+                vec![
+                    Cigar::HardClip(4),
+                    Cigar::SoftClip(3),
+                    Cigar::Match(5),
+                    Cigar::Ins(2),
+                    Cigar::Equal(4),
+                    Cigar::Del(3),
+                    Cigar::Diff(4),
+                    Cigar::RefSkip(25),
+                    Cigar::Match(5),
+                    Cigar::SoftClip(2),
+                ],
+            ),
+            (50, vec![Cigar::Del(3), Cigar::Match(6)]),
+            (50, vec![Cigar::Match(6), Cigar::Del(3)]),
+            (50, vec![Cigar::Match(5), Cigar::Del(2), Cigar::Ins(3)]),
+            (50, vec![Cigar::SoftClip(3), Cigar::Del(2), Cigar::Match(5)]),
+        ];
+
+        for (pos, ops) in cases {
+            let qlen: usize = ops
+                .iter()
+                .map(|op| match *op {
+                    Cigar::Match(l)
+                    | Cigar::Ins(l)
+                    | Cigar::SoftClip(l)
+                    | Cigar::Equal(l)
+                    | Cigar::Diff(l) => l as usize,
+                    _ => 0,
+                })
+                .sum();
+            let seq = vec![b'A'; qlen];
+            let qual = vec![30u8; qlen];
+            let mut rec = bam::Record::new();
+            rec.set(b"r1", Some(&CigarString(ops)), &seq, &qual);
+            rec.set_pos(pos);
+
+            // Reference oracle using rust_htslib::aligned_pairs_full()
+            let pairs: Vec<[Option<i64>; 2]> = rec.aligned_pairs_full().collect();
+            let mut oracle_left: FxHashMap<i64, usize> = FxHashMap::default();
+            let mut oracle_right: FxHashMap<i64, usize> = FxHashMap::default();
+            let mut last_q: Option<usize> = None;
+            for p in &pairs {
+                match (p[0], p[1]) {
+                    (Some(q), Some(r)) => {
+                        oracle_left.insert(r, q as usize);
+                        last_q = Some(q as usize);
+                    }
+                    (None, Some(r)) => {
+                        if let Some(lq) = last_q {
+                            oracle_left.insert(r, lq);
+                        }
+                    }
+                    (Some(q), None) => last_q = Some(q as usize),
+                    (None, None) => {}
+                }
+            }
+            let mut next_q: Option<usize> = None;
+            for p in pairs.iter().rev() {
+                match (p[0], p[1]) {
+                    (Some(q), Some(r)) => {
+                        oracle_right.insert(r, q as usize);
+                        next_q = Some(q as usize);
+                    }
+                    (None, Some(r)) => {
+                        if let Some(nq) = next_q {
+                            oracle_right.insert(r, nq);
+                        }
+                    }
+                    (Some(q), None) => next_q = Some(q as usize),
+                    (None, None) => {}
+                }
+            }
+
+            let (got_left, got_right) = build_ref2query_maps(&rec);
+            assert_eq!(got_left, oracle_left);
+            assert_eq!(got_right, oracle_right);
+
+            // Test resolve_ref_intervals_left_right and find_query_position across full span
+            let end_ref = rec.reference_end() + 2;
+            let intervals: Vec<(i64, i64)> = (pos - 2..end_ref).map(|p| (p, p + 1)).collect();
+            let mut resolved = smallvec::SmallVec::new();
+            resolve_ref_intervals_left_right(&rec, &intervals, &mut resolved);
+            for (&(rs, re), &(gl, gr)) in intervals.iter().zip(resolved.iter()) {
+                assert_eq!(gl, oracle_left.get(&rs).copied());
+                assert_eq!(gr, oracle_right.get(&(re - 1)).copied());
+            }
+
+            let exact_oracle: FxHashMap<i64, usize> = pairs
+                .iter()
+                .filter_map(|p| match (p[0], p[1]) {
+                    (Some(q), Some(r)) => Some((r, q as usize)),
+                    _ => None,
+                })
+                .collect();
+            for rp in pos - 2..end_ref {
+                assert_eq!(
+                    find_query_position(&rec, rp),
+                    exact_oracle.get(&rp).copied()
+                );
+            }
+        }
     }
 }

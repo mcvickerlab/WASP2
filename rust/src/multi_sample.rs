@@ -111,87 +111,88 @@ pub fn parse_intersect_bed_multi<P: AsRef<Path>>(
 ) -> Result<MultiSampleVariants> {
     let file =
         File::open(intersect_bed.as_ref()).context("Failed to open intersection BED file")?;
-    let reader = BufReader::with_capacity(1024 * 1024, file);
+    let mut reader = BufReader::with_capacity(1024 * 1024, file);
 
     let mut variants: MultiSampleVariants = FxHashMap::default();
-    let mut seen = FxHashMap::default();
+    let expected_cols = 11 + num_samples;
+    let mut line = String::with_capacity(256 + num_samples * 6);
 
     let mut line_count = 0;
     let mut skipped_count = 0;
 
-    for line in reader.lines() {
-        let line = line?;
+    while reader.read_line(&mut line)? > 0 {
+        let trimmed = line.strip_suffix('\n').unwrap_or(&line);
+        let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
         line_count += 1;
 
-        let fields: Vec<&str> = line.split('\t').collect();
-
         // Expected columns: 11 base columns + num_samples genotype columns
-        let expected_cols = 11 + num_samples;
-        if fields.len() < expected_cols {
+        if trimmed.bytes().filter(|&b| b == b'\t').count() + 1 < expected_cols {
             skipped_count += 1;
+            line.clear();
             continue;
         }
 
-        // Parse basic fields
-        let chrom = fields[0].to_string();
-        let start = fields[1]
+        let mut fields = trimmed.split('\t');
+        let chrom_str = fields.next().unwrap_or("");
+        let start = fields
+            .next()
+            .unwrap_or("")
             .parse::<u32>()
             .context("Failed to parse read start")?;
-        let stop = fields[2]
+        let stop = fields
+            .next()
+            .unwrap_or("")
             .parse::<u32>()
             .context("Failed to parse read stop")?;
-        let read_with_mate = fields[3];
-
-        // Parse VCF fields
-        let vcf_start = fields[7]
+        let read_with_mate = fields.next().unwrap_or("");
+        let _mapq = fields.next();
+        let _strand = fields.next();
+        let _vcf_chrom = fields.next();
+        let vcf_start = fields
+            .next()
+            .unwrap_or("")
             .parse::<u32>()
             .context("Failed to parse vcf_start")?;
-        let vcf_stop = fields[8]
+        let vcf_stop = fields
+            .next()
+            .unwrap_or("")
             .parse::<u32>()
             .context("Failed to parse vcf_stop")?;
-        let ref_allele = fields[9].to_ascii_uppercase();
-        let alt_allele = fields[10].to_ascii_uppercase();
+        let ref_allele = fields.next().unwrap_or("").to_ascii_uppercase();
+        let alt_allele = fields.next().unwrap_or("").to_ascii_uppercase();
 
-        // Parse read name and mate
-        let parts: Vec<&str> = read_with_mate.split('/').collect();
-        if parts.len() != 2 {
+        // Parse read name and mate (must contain exactly one '/')
+        let Some((read_name_str, mate_str)) = read_with_mate.split_once('/') else {
             skipped_count += 1;
+            line.clear();
+            continue;
+        };
+        if mate_str.contains('/') {
+            skipped_count += 1;
+            line.clear();
             continue;
         }
-        let read_name = parts[0].as_bytes().to_vec();
-        let mate = parts[1]
+        let read_name_bytes = read_name_str.as_bytes();
+        let mate = mate_str
             .parse::<u8>()
             .context("Failed to parse mate number")?;
 
-        // One alignment can overlap multiple variants. Suppress only repeated
-        // intersections for the same mate, alignment and variant.
-        let key = (
-            read_name.clone(),
-            chrom.clone(),
-            start,
-            stop,
-            mate,
-            vcf_start,
-            vcf_stop,
-            ref_allele.clone(),
-            alt_allele.clone(),
-        );
         // Resolve indices using this variant's alleles before sequence generation.
         let mut sample_alleles = Vec::with_capacity(num_samples);
         let mut phase_sets = Vec::with_capacity(num_samples);
-        for gt in &fields[11..expected_cols] {
+        for gt in fields.take(num_samples) {
             if gt.contains('.') {
                 sample_alleles.push((".".to_string(), ".".to_string()));
                 phase_sets.push(None);
                 continue;
             }
             let call = Call::parse(vcf_start, gt, &ref_allele, &alt_allele)
-                .with_context(|| format!("Invalid genotype at {chrom}:{}", vcf_start + 1))?;
+                .with_context(|| format!("Invalid genotype at {chrom_str}:{}", vcf_start + 1))?;
             let ps = match call.group {
                 PhaseGroup::Block(ps) => ps,
                 PhaseGroup::Site(_) if call.first == call.second => None,
                 PhaseGroup::Site(_) => {
-                    anyhow::bail!("Unphased heterozygote at {chrom}:{}", vcf_start + 1)
+                    anyhow::bail!("Unphased heterozygote at {chrom_str}:{}", vcf_start + 1)
                 }
             };
             sample_alleles.push((
@@ -201,33 +202,58 @@ pub fn parse_intersect_bed_multi<P: AsRef<Path>>(
             phase_sets.push(ps);
         }
 
-        // Compare resolved alleles so equivalent numeric and base calls agree.
-        let spans = variants.entry(read_name).or_default();
-        let index = *seen.entry(key).or_insert(spans.len());
-        if let Some(previous) = spans.get(index) {
-            if previous.sample_alleles != sample_alleles || previous.phase_sets != phase_sets {
-                anyhow::bail!(ConflictingGenotypes {
-                    chrom,
-                    position: u64::from(vcf_start) + 1,
-                });
+        // One alignment can overlap multiple variants. Suppress only repeated
+        // intersections for the same mate, alignment and variant.
+        if let Some(spans) = variants.get_mut(read_name_bytes) {
+            if let Some(previous) = spans.iter().find(|s| {
+                s.vcf_start == vcf_start
+                    && s.vcf_stop == vcf_stop
+                    && s.mate == mate
+                    && s.start == start
+                    && s.stop == stop
+                    && s.chrom == chrom_str
+                    && s.ref_allele == ref_allele
+                    && s.alt_allele == alt_allele
+            }) {
+                if previous.sample_alleles != sample_alleles || previous.phase_sets != phase_sets {
+                    anyhow::bail!(ConflictingGenotypes {
+                        chrom: chrom_str.to_string(),
+                        position: u64::from(vcf_start) + 1,
+                    });
+                }
+                line.clear();
+                continue;
             }
-            continue;
+            spans.push(VariantSpanMulti {
+                chrom: chrom_str.to_string(),
+                start,
+                stop,
+                vcf_start,
+                vcf_stop,
+                mate,
+                ref_allele,
+                alt_allele,
+                sample_alleles,
+                phase_sets,
+            });
+        } else {
+            variants.insert(
+                read_name_bytes.to_vec(),
+                vec![VariantSpanMulti {
+                    chrom: chrom_str.to_string(),
+                    start,
+                    stop,
+                    vcf_start,
+                    vcf_stop,
+                    mate,
+                    ref_allele,
+                    alt_allele,
+                    sample_alleles,
+                    phase_sets,
+                }],
+            );
         }
-
-        let span = VariantSpanMulti {
-            chrom,
-            start,
-            stop,
-            vcf_start,
-            vcf_stop,
-            mate,
-            ref_allele,
-            alt_allele,
-            sample_alleles,
-            phase_sets,
-        };
-
-        spans.push(span);
+        line.clear();
     }
 
     eprintln!(
@@ -244,20 +270,28 @@ pub fn parse_intersect_bed_multi<P: AsRef<Path>>(
 // Fragment haplotypes
 // ============================================================================
 
-/// Visit phase blocks in order of their first heterozygote. Put the smaller
-/// allele first there, so binary assignment order is lexicographic even for
-/// interleaved blocks. A donor's first K signatures suffice for the global
-/// first K. This bounds work even when every site belongs to a separate block.
-fn fragment_haplotypes(variants: &[&VariantSpanMulti], limit: usize) -> BTreeSet<Vec<String>> {
-    let mut unique = BTreeSet::new();
+/// Zero-copy borrowed haplotype signature builder used in hot remapping loops.
+/// Uses `SmallVec<[&str; 8]>` and reuses per-donor scratch buffers so repeated
+/// donor haplotypes incur zero String clones or heap allocations.
+fn fragment_haplotypes_borrowed<'a>(
+    variants: &[&'a VariantSpanMulti],
+    limit: usize,
+) -> BTreeSet<smallvec::SmallVec<[&'a str; 8]>> {
+    let mut unique: BTreeSet<smallvec::SmallVec<[&'a str; 8]>> = BTreeSet::new();
     let Some(first) = variants.first() else {
         return unique;
     };
+    let mut blocks: FxHashMap<(&'a str, Option<u32>), (usize, bool)> = FxHashMap::default();
+    let mut sites: smallvec::SmallVec<[(&'a str, &'a str, Option<(usize, bool)>); 8]> =
+        smallvec::SmallVec::with_capacity(variants.len());
+
     'donor: for sample in 0..first.sample_alleles.len() {
-        let mut blocks = FxHashMap::default();
-        let mut sites = Vec::with_capacity(variants.len());
+        blocks.clear();
+        sites.clear();
         for v in variants {
             let (a, b) = &v.sample_alleles[sample];
+            let a = a.as_str();
+            let b = b.as_str();
             if a == "." || b == "." {
                 continue 'donor;
             }
@@ -273,20 +307,15 @@ fn fragment_haplotypes(variants: &[&VariantSpanMulti], limit: usize) -> BTreeSet
         let width = blocks.len();
         let count = 1usize.checked_shl(width as u32).unwrap_or(usize::MAX);
         for rank in 0..count.min(limit) {
-            let signature = sites
-                .iter()
-                .map(|&(a, b, axis)| {
-                    let second = axis.is_some_and(|(index, reverse)| {
-                        let bit = rank.checked_shr((width - index - 1) as u32).unwrap_or(0);
-                        reverse ^ (bit & 1 != 0)
-                    });
-                    if second {
-                        b.clone()
-                    } else {
-                        a.clone()
-                    }
-                })
-                .collect();
+            let mut signature: smallvec::SmallVec<[&'a str; 8]> =
+                smallvec::SmallVec::with_capacity(sites.len());
+            for &(a, b, axis) in &sites {
+                let second = axis.is_some_and(|(index, reverse)| {
+                    let bit = rank.checked_shr((width - index - 1) as u32).unwrap_or(0);
+                    reverse ^ (bit & 1 != 0)
+                });
+                signature.push(if second { b } else { a });
+            }
             unique.insert(signature);
             if unique.len() > limit {
                 unique.pop_last();
@@ -294,6 +323,17 @@ fn fragment_haplotypes(variants: &[&VariantSpanMulti], limit: usize) -> BTreeSet
         }
     }
     unique
+}
+
+/// Visit phase blocks in order of their first heterozygote. Put the smaller
+/// allele first there, so binary assignment order is lexicographic even for
+/// interleaved blocks. A donor's first K signatures suffice for the global
+/// first K. This bounds work even when every site belongs to a separate block.
+fn fragment_haplotypes(variants: &[&VariantSpanMulti], limit: usize) -> BTreeSet<Vec<String>> {
+    fragment_haplotypes_borrowed(variants, limit)
+        .into_iter()
+        .map(|sig| sig.into_iter().map(str::to_owned).collect())
+        .collect()
 }
 
 // The legacy helpers have no sequence budget. Do not expand a multi-block
@@ -340,8 +380,9 @@ pub fn apply_allele_substitutions_cigar_aware(
         return Ok((seq.to_vec(), qual.to_vec()));
     }
 
-    // Convert variants to position tuples for segmentation
-    let mut variant_positions: Vec<(usize, usize)> = Vec::with_capacity(variants.len());
+    // Convert variants to position tuples for direct zero-allocation slicing
+    let mut variant_positions: smallvec::SmallVec<[(usize, usize); 8]> =
+        smallvec::SmallVec::with_capacity(variants.len());
 
     for variant in variants.iter() {
         let ref_start = variant.vcf_start as i64;
@@ -360,71 +401,142 @@ pub fn apply_allele_substitutions_cigar_aware(
             .map(|&p| p + 1)
             .ok_or_else(|| anyhow::anyhow!("Variant at ref {} not in right map", ref_end - 1))?;
 
-        // Split sites and gapped alignments can project to overlapping query
-        // intervals. Such a template has no unambiguous sequence to swap.
-        let previous_end = variant_positions.last().map_or(0, |&(_, end)| end);
-        anyhow::ensure!(
-            previous_end <= query_start
-                && query_start < query_end
-                && query_end <= seq.len()
-                && query_end <= qual.len(),
-            "Invalid or overlapping query interval at reference position {ref_start}"
-        );
-        // A comma-separated ALT list can still describe only SNVs.
-        // A deletion maps to its two flanks, never a valid SNV interval.
-        if variant.ref_allele.len() == 1 && variant.alt_allele.split(',').all(|alt| alt.len() == 1)
-        {
-            anyhow::ensure!(
-                query_end - query_start == 1,
-                "SNV at reference position {ref_start} does not map to a single base"
-            );
-        }
+        validate_variant_query_interval(
+            variant,
+            query_start,
+            query_end,
+            variant_positions.last().map_or(0, |&(_, end)| end),
+            seq.len(),
+            qual.len(),
+        )?;
         variant_positions.push((query_start, query_end));
     }
 
-    // Segment the sequence at variant positions
-    let (seq_segments, qual_segments) =
-        cigar_utils::segment_sequence(seq, qual, &variant_positions);
+    let allele_refs: smallvec::SmallVec<[&str; 8]> = alleles.iter().map(String::as_str).collect();
+    Ok(apply_resolved_substitutions(
+        seq,
+        qual,
+        &variant_positions,
+        &allele_refs,
+    ))
+}
 
-    // Build new sequence with allele substitutions
+#[inline]
+fn validate_variant_query_interval(
+    variant: &VariantSpanMulti,
+    query_start: usize,
+    query_end: usize,
+    previous_end: usize,
+    seq_len: usize,
+    qual_len: usize,
+) -> Result<()> {
+    let ref_start = variant.vcf_start as i64;
+    anyhow::ensure!(
+        previous_end <= query_start
+            && query_start < query_end
+            && query_end <= seq_len
+            && query_end <= qual_len,
+        "Invalid or overlapping query interval at reference position {ref_start}"
+    );
+    if variant.ref_allele.len() == 1 && variant.alt_allele.split(',').all(|alt| alt.len() == 1) {
+        anyhow::ensure!(
+            query_end - query_start == 1,
+            "SNV at reference position {ref_start} does not map to a single base"
+        );
+    }
+    Ok(())
+}
+
+/// Resolve and validate all variant `(query_start, query_end)` intervals for a read ONCE
+/// directly from `read.raw_cigar()`, avoiding per-haplotype HashMap construction.
+fn resolve_variant_positions_for_read(
+    read: &rust_htslib::bam::Record,
+    seq_len: usize,
+    qual_len: usize,
+    variants: &[&VariantSpanMulti],
+) -> Result<smallvec::SmallVec<[(usize, usize); 8]>> {
+    let mut positions: smallvec::SmallVec<[(usize, usize); 8]> =
+        smallvec::SmallVec::with_capacity(variants.len());
+    if variants.is_empty() {
+        return Ok(positions);
+    }
+    let mut intervals: smallvec::SmallVec<[(i64, i64); 8]> =
+        smallvec::SmallVec::with_capacity(variants.len());
+    for v in variants {
+        intervals.push((v.vcf_start as i64, v.vcf_stop as i64));
+    }
+    let mut resolved: smallvec::SmallVec<[(Option<usize>, Option<usize>); 8]> =
+        smallvec::SmallVec::new();
+    cigar_utils::resolve_ref_intervals_left_right(read, &intervals, &mut resolved);
+
+    for (variant, &(left, right)) in variants.iter().zip(resolved.iter()) {
+        let ref_start = variant.vcf_start as i64;
+        let ref_end = variant.vcf_stop as i64;
+        let query_start = left.ok_or_else(|| {
+            anyhow::anyhow!(
+                "Variant at ref {ref_start} not in left map (read may not cover variant)"
+            )
+        })?;
+        let query_end = right
+            .map(|p| p + 1)
+            .ok_or_else(|| anyhow::anyhow!("Variant at ref {} not in right map", ref_end - 1))?;
+        let previous_end = positions.last().map_or(0, |&(_, end)| end);
+        validate_variant_query_interval(
+            variant,
+            query_start,
+            query_end,
+            previous_end,
+            seq_len,
+            qual_len,
+        )?;
+        positions.push((query_start, query_end));
+    }
+    Ok(positions)
+}
+
+/// Apply allele substitutions directly from pre-validated `(query_start, query_end)` slices
+/// without intermediate `segment_sequence` vector allocations.
+#[inline]
+fn apply_resolved_substitutions(
+    seq: &[u8],
+    qual: &[u8],
+    variant_positions: &[(usize, usize)],
+    alleles: &[&str],
+) -> (Vec<u8>, Vec<u8>) {
+    if variant_positions.is_empty() {
+        return (seq.to_vec(), qual.to_vec());
+    }
     let mut new_seq = Vec::with_capacity(seq.len());
     let mut new_qual = Vec::with_capacity(qual.len());
+    let mut last_end = 0usize;
 
-    for (i, (seq_seg, qual_seg)) in seq_segments.iter().zip(qual_segments.iter()).enumerate() {
-        if i % 2 == 0 {
-            // Non-variant segment: copy as-is
-            new_seq.extend_from_slice(seq_seg);
-            new_qual.extend_from_slice(qual_seg);
-        } else {
-            // Variant segment: substitute with allele
-            let variant_idx = i / 2;
-            if variant_idx < alleles.len() {
-                let allele = &alleles[variant_idx];
-                let allele_bytes = allele.as_bytes();
+    for (variant_idx, &(query_start, query_end)) in variant_positions.iter().enumerate() {
+        new_seq.extend_from_slice(&seq[last_end..query_start]);
+        new_qual.extend_from_slice(&qual[last_end..query_start]);
 
-                new_seq.extend_from_slice(allele_bytes);
+        if variant_idx < alleles.len() {
+            let allele_bytes = alleles[variant_idx].as_bytes();
+            new_seq.extend_from_slice(allele_bytes);
 
-                // Handle quality scores for length changes
-                let orig_len = seq_seg.len();
-                let allele_len = allele_bytes.len();
-
-                if allele_len == orig_len {
-                    // Same length: use original qualities
-                    new_qual.extend_from_slice(qual_seg);
-                } else if allele_len < orig_len {
-                    // Deletion: truncate qualities
-                    new_qual.extend_from_slice(&qual_seg[..allele_len.min(qual_seg.len())]);
-                } else {
-                    // Insertion: use original + fill extra with Q30
-                    new_qual.extend_from_slice(qual_seg);
-                    let extra_needed = allele_len.saturating_sub(orig_len);
-                    new_qual.extend(std::iter::repeat_n(30u8, extra_needed));
-                }
+            let orig_len = query_end - query_start;
+            let allele_len = allele_bytes.len();
+            let qual_seg = &qual[query_start..query_end];
+            if allele_len == orig_len {
+                new_qual.extend_from_slice(qual_seg);
+            } else if allele_len < orig_len {
+                new_qual.extend_from_slice(&qual_seg[..allele_len.min(qual_seg.len())]);
+            } else {
+                new_qual.extend_from_slice(qual_seg);
+                let extra_needed = allele_len.saturating_sub(orig_len);
+                new_qual.extend(std::iter::repeat_n(30u8, extra_needed));
             }
         }
+        last_end = query_end;
     }
 
-    Ok((new_seq, new_qual))
+    new_seq.extend_from_slice(&seq[last_end..]);
+    new_qual.extend_from_slice(&qual[last_end..]);
+    (new_seq, new_qual)
 }
 
 /// Legacy function for backwards compatibility (DEPRECATED)
@@ -649,15 +761,16 @@ pub fn swap_alleles_for_chrom_multi(
     let mut r1_writer = BufWriter::with_capacity(1024 * 1024, r1_file);
     let mut r2_writer = BufWriter::with_capacity(1024 * 1024, r2_file);
 
-    // Pair reads using HashMap
     // Pair reads with strict mate-flag and duplicate-primary validation
     use rustc_hash::FxHashSet;
     let mut read_dict: FxHashMap<Vec<u8>, bam::Record> = FxHashMap::default();
     let mut corrupt_qnames: FxHashSet<Vec<u8>> = FxHashSet::default();
     let mut completed_qnames: FxHashSet<Vec<u8>> = FxHashSet::default();
+    let mut free_records: Vec<bam::Record> = Vec::new();
+    let mut read = bam::Record::new();
 
-    for result in bam.records() {
-        let read = result.context("Failed to read BAM record")?;
+    while let Some(result) = bam.read(&mut read) {
+        result.context("Failed to read BAM record")?;
 
         if read.is_secondary() || read.is_supplementary() {
             stats.reads_discarded += 1;
@@ -681,11 +794,10 @@ pub fn swap_alleles_for_chrom_multi(
             continue;
         }
 
-        let read_name = qname_slice.to_vec();
-
-        if let Some(mate) = read_dict.remove(&read_name) {
+        if let Some((read_name, mate)) = read_dict.remove_entry(qname_slice) {
             if read.is_first_in_template() == mate.is_first_in_template() {
                 corrupt_qnames.insert(read_name);
+                free_records.push(mate);
                 stats.reads_discarded += 2;
                 continue;
             }
@@ -694,23 +806,27 @@ pub fn swap_alleles_for_chrom_multi(
 
             // Determine R1 and R2
             let (read1, read2) = if read.is_first_in_template() {
-                (read, mate)
+                (&read, &mate)
             } else {
-                (mate, read)
+                (&mate, &read)
             };
 
             // Process this pair
             process_read_pair_multi(
-                &read1,
-                &read2,
+                read1,
+                read2,
                 variants,
                 &mut r1_writer,
                 &mut r2_writer,
                 &mut stats,
                 max_seqs,
             )?;
+            free_records.push(mate);
         } else {
-            read_dict.insert(read_name, read);
+            let read_name = qname_slice.to_vec();
+            let next_rec = free_records.pop().unwrap_or_default();
+            let stored = std::mem::replace(&mut read, next_rec);
+            read_dict.insert(read_name, stored);
         }
     }
 
@@ -744,86 +860,98 @@ fn process_read_pair_multi<W: Write>(
 
     stats.pairs_with_variants += 1;
 
-    // Get original sequences for comparison
-    let r1_seq = read1.seq().as_bytes();
-    let r2_seq = read2.seq().as_bytes();
-
     // Select columns jointly across both mates, preserving donor/haplotype
     // correspondence even when one mate has fewer unique allele patterns.
-    let mut all_variants: Vec<&VariantSpanMulti> = read_variants.iter().collect();
+    let mut all_variants: smallvec::SmallVec<[&VariantSpanMulti; 8]> =
+        read_variants.iter().collect();
     // Sort the signature as well as the substitutions. Either mate may
     // have been encountered first in the alignment stream.
-    all_variants.sort_by_key(|v| (v.mate, v.vcf_start, v.vcf_stop));
+    all_variants.sort_unstable_by_key(|v| (v.mate, v.vcf_start, v.vcf_stop));
     let split = all_variants.partition_point(|v| v.mate == 1);
     let (r1_variants, r2_variants) = all_variants.split_at(split);
-    let mut pairs_to_write = Vec::new();
+
     // At most one signature can reproduce the original pair.
-    for alleles in fragment_haplotypes(&all_variants, max_seqs.saturating_add(1)) {
+    let haplotypes = fragment_haplotypes_borrowed(&all_variants, max_seqs.saturating_add(1));
+    if haplotypes.is_empty() {
+        return Ok(());
+    }
+
+    // Decode sequences and resolve CIGAR query intervals ONCE per mate (outside haplotype loop).
+    let mut r1_seq = Vec::with_capacity(read1.seq_len());
+    let mut r2_seq = Vec::with_capacity(read2.seq_len());
+    crate::seq_decode::decode_seq_into(read1, &mut r1_seq);
+    crate::seq_decode::decode_seq_into(read2, &mut r2_seq);
+    let r1_qual = read1.qual();
+    let r2_qual = read2.qual();
+
+    let (r1_positions, r2_positions) = match (
+        resolve_variant_positions_for_read(read1, r1_seq.len(), r1_qual.len(), r1_variants),
+        resolve_variant_positions_for_read(read2, r2_seq.len(), r2_qual.len(), r2_variants),
+    ) {
+        (Ok(first), Ok(second)) => (first, second),
+        // As in the archived remapper, a gap at a required variant
+        // invalidates the pair rather than silently dropping a haplotype.
+        _ => return Ok(()),
+    };
+
+    let mut pairs_to_write = Vec::with_capacity(haplotypes.len().min(max_seqs));
+    for alleles in haplotypes {
         if pairs_to_write.len() == max_seqs {
             break;
         }
-        let generate =
-            |read: &rust_htslib::bam::Record, variants: &[&VariantSpanMulti], bases: &[String]| {
-                let (left, right) = cigar_utils::build_ref2query_maps(read);
-                apply_allele_substitutions_cigar_aware(
-                    &read.seq().as_bytes(),
-                    read.qual(),
-                    variants,
-                    bases,
-                    &left,
-                    &right,
-                )
-            };
         let (one, two) = alleles.split_at(split);
-        let ((r1_hap_seq, r1_hap_qual), (r2_hap_seq, r2_hap_qual)) = match (
-            generate(read1, r1_variants, one),
-            generate(read2, r2_variants, two),
-        ) {
-            (Ok(first), Ok(second)) => (first, second),
-            // As in the archived remapper, a gap at a required variant
-            // invalidates the pair rather than silently dropping a haplotype.
-            _ => return Ok(()),
-        };
+        let (r1_hap_seq, r1_hap_qual) =
+            apply_resolved_substitutions(&r1_seq, r1_qual, &r1_positions, one);
+        let (r2_hap_seq, r2_hap_qual) =
+            apply_resolved_substitutions(&r2_seq, r2_qual, &r2_positions, two);
         if r1_hap_seq != r1_seq || r2_hap_seq != r2_seq {
             pairs_to_write.push((r1_hap_seq, r1_hap_qual, r2_hap_seq, r2_hap_qual));
         }
     }
     let r1_pos = read1.pos() as u32;
     let r2_pos = read2.pos() as u32;
-    let mut write_num = 0;
-
+    let mut write_num = 0usize;
     let write_total = pairs_to_write.len();
+    let r1_rev = read1.is_reverse();
+    let r2_rev = read2.is_reverse();
+    let read_name_str = String::from_utf8_lossy(read_name);
+    let mut name_buf: Vec<u8> = Vec::with_capacity(read_name_str.len() + 48);
+    let mut seq_buf: Vec<u8> = Vec::new();
+    let mut qual_buf: Vec<u8> = Vec::new();
+    let mut int_buf = itoa::Buffer::new();
 
     for (r1_hap_seq, r1_hap_qual, r2_hap_seq, r2_hap_qual) in pairs_to_write {
         write_num += 1;
         stats.haplotypes_generated += 2;
 
-        // Generate WASP read name
-        let new_name = format!(
-            "{}_WASP_{}_{}_{}_{}",
-            String::from_utf8_lossy(read_name),
-            r1_pos,
-            r2_pos,
-            write_num,
-            write_total
-        );
+        name_buf.clear();
+        name_buf.extend_from_slice(read_name_str.as_bytes());
+        name_buf.extend_from_slice(b"_WASP_");
+        name_buf.extend_from_slice(int_buf.format(r1_pos).as_bytes());
+        name_buf.push(b'_');
+        name_buf.extend_from_slice(int_buf.format(r2_pos).as_bytes());
+        name_buf.push(b'_');
+        name_buf.extend_from_slice(int_buf.format(write_num).as_bytes());
+        name_buf.push(b'_');
+        name_buf.extend_from_slice(int_buf.format(write_total).as_bytes());
 
-        // Write R1 FASTQ
-        write_oriented_fastq_record(
+        write_oriented_fastq_record_buffered(
             r1_writer,
-            &new_name,
+            &name_buf,
             &r1_hap_seq,
             &r1_hap_qual,
-            read1.is_reverse(),
+            r1_rev,
+            &mut seq_buf,
+            &mut qual_buf,
         )?;
-
-        // Write R2 FASTQ
-        write_oriented_fastq_record(
+        write_oriented_fastq_record_buffered(
             r2_writer,
-            &new_name,
+            &name_buf,
             &r2_hap_seq,
             &r2_hap_qual,
-            read2.is_reverse(),
+            r2_rev,
+            &mut seq_buf,
+            &mut qual_buf,
         )?;
     }
 
@@ -857,11 +985,14 @@ pub fn swap_alleles_for_chrom_multi_single(
 
     let mut seen_qnames: FxHashSet<Vec<u8>> = FxHashSet::default();
     let mut corrupt_qnames: FxHashSet<Vec<u8>> = FxHashSet::default();
-    let mut staged: FxHashMap<Vec<u8>, Vec<(String, Vec<u8>, Vec<u8>, bool)>> =
+    let mut staged: FxHashMap<Vec<u8>, Vec<(Vec<u8>, Vec<u8>, Vec<u8>, bool)>> =
         FxHashMap::default();
+    let mut read = bam::Record::new();
+    let mut orig_seq: Vec<u8> = Vec::new();
+    let mut int_buf = itoa::Buffer::new();
 
-    for result in bam.records() {
-        let read = result.context("Failed to read BAM record")?;
+    while let Some(result) = bam.read(&mut read) {
+        result.context("Failed to read BAM record")?;
         if read.is_secondary() || read.is_supplementary() {
             stats.reads_discarded += 1;
             continue;
@@ -894,109 +1025,120 @@ pub fn swap_alleles_for_chrom_multi_single(
         };
         stats.pairs_with_variants += 1;
 
-        let mut sorted: Vec<&VariantSpanMulti> = read_variants.iter().collect();
-        sorted.sort_by_key(|v| (v.vcf_start, v.vcf_stop));
+        let mut sorted: smallvec::SmallVec<[&VariantSpanMulti; 8]> = read_variants.iter().collect();
+        sorted.sort_unstable_by_key(|v| (v.vcf_start, v.vcf_stop));
 
-        let orig_seq = read.seq().as_bytes();
-        let (left, right) = cigar_utils::build_ref2query_maps(&read);
+        let haplotypes = fragment_haplotypes_borrowed(&sorted, max_seqs.saturating_add(1));
+        if haplotypes.is_empty() {
+            continue;
+        }
 
-        let mut haps_to_write = Vec::new();
-        let mut aborted = false;
-        for alleles in fragment_haplotypes(&sorted, max_seqs.saturating_add(1)) {
+        crate::seq_decode::decode_seq_into(&read, &mut orig_seq);
+        let qual = read.qual();
+        let Ok(positions) =
+            resolve_variant_positions_for_read(&read, orig_seq.len(), qual.len(), &sorted)
+        else {
+            continue;
+        };
+
+        let mut haps_to_write = Vec::with_capacity(haplotypes.len().min(max_seqs));
+        for alleles in haplotypes {
             if haps_to_write.len() == max_seqs {
                 break;
             }
-            match apply_allele_substitutions_cigar_aware(
-                &orig_seq,
-                read.qual(),
-                &sorted,
-                &alleles,
-                &left,
-                &right,
-            ) {
-                Ok((h_seq, h_qual)) => {
-                    if h_seq != orig_seq {
-                        haps_to_write.push((h_seq, h_qual));
-                    }
-                }
-                Err(_) => {
-                    aborted = true;
-                    break;
-                }
+            let (h_seq, h_qual) =
+                apply_resolved_substitutions(&orig_seq, qual, &positions, &alleles);
+            if h_seq != orig_seq {
+                haps_to_write.push((h_seq, h_qual));
             }
         }
-        if aborted || haps_to_write.is_empty() {
+        if haps_to_write.is_empty() {
             continue;
         }
 
         let r_pos = read.pos() as u32;
         let write_total = haps_to_write.len();
         let is_rev = read.is_reverse();
+        let read_name_str = String::from_utf8_lossy(&read_name);
         let mut entries = Vec::with_capacity(write_total);
         for (idx, (h_seq, h_qual)) in haps_to_write.into_iter().enumerate() {
             stats.haplotypes_generated += 1;
-            let new_name = format!(
-                "{}_WASP_{}_0_{}_{}",
-                String::from_utf8_lossy(&read_name),
-                r_pos,
-                idx + 1,
-                write_total
-            );
+            let mut new_name = Vec::with_capacity(read_name_str.len() + 32);
+            new_name.extend_from_slice(read_name_str.as_bytes());
+            new_name.extend_from_slice(b"_WASP_");
+            new_name.extend_from_slice(int_buf.format(r_pos).as_bytes());
+            new_name.extend_from_slice(b"_0_");
+            new_name.extend_from_slice(int_buf.format(idx + 1).as_bytes());
+            new_name.push(b'_');
+            new_name.extend_from_slice(int_buf.format(write_total).as_bytes());
             entries.push((new_name, h_seq, h_qual, is_rev));
         }
         staged.insert(read_name, entries);
     }
 
+    let mut seq_buf: Vec<u8> = Vec::new();
+    let mut qual_buf: Vec<u8> = Vec::new();
     for (_qn, entries) in staged {
         for (new_name, h_seq, h_qual, is_rev) in entries {
-            write_oriented_fastq_record(&mut fq_writer, &new_name, &h_seq, &h_qual, is_rev)?;
+            write_oriented_fastq_record_buffered(
+                &mut fq_writer,
+                &new_name,
+                &h_seq,
+                &h_qual,
+                is_rev,
+                &mut seq_buf,
+                &mut qual_buf,
+            )?;
         }
     }
     fq_writer.flush()?;
     Ok(stats)
 }
 
-fn write_oriented_fastq_record<W: Write>(
+fn write_oriented_fastq_record_buffered<W: Write>(
     writer: &mut BufWriter<W>,
-    name: &str,
+    name: &[u8],
     seq: &[u8],
     qual: &[u8],
     reverse: bool,
+    seq_buf: &mut Vec<u8>,
+    qual_buf: &mut Vec<u8>,
 ) -> Result<()> {
+    writer.write_all(b"@")?;
+    writer.write_all(name)?;
+    writer.write_all(b"\n")?;
     if reverse {
-        let sequence: Vec<u8> = seq
-            .iter()
-            .rev()
-            .map(|base| match base {
+        seq_buf.clear();
+        seq_buf.reserve(seq.len());
+        for &base in seq.iter().rev() {
+            seq_buf.push(match base {
                 b'A' | b'a' => b'T',
                 b'C' | b'c' => b'G',
                 b'G' | b'g' => b'C',
                 b'T' | b't' => b'A',
                 _ => b'N',
-            })
-            .collect();
-        let qualities: Vec<u8> = qual.iter().rev().copied().collect();
-        write_fastq_record(writer, name, &sequence, &qualities)
+            });
+        }
+        writer.write_all(seq_buf)?;
+        writer.write_all(b"\n+\n")?;
+        qual_buf.clear();
+        qual_buf.reserve(qual.len());
+        for &q in qual.iter().rev() {
+            qual_buf.push(q + 33);
+        }
+        writer.write_all(qual_buf)?;
+        writer.write_all(b"\n")?;
     } else {
-        write_fastq_record(writer, name, seq, qual)
+        writer.write_all(seq)?;
+        writer.write_all(b"\n+\n")?;
+        qual_buf.clear();
+        qual_buf.reserve(qual.len());
+        for &q in qual {
+            qual_buf.push(q + 33);
+        }
+        writer.write_all(qual_buf)?;
+        writer.write_all(b"\n")?;
     }
-}
-
-/// Write a FASTQ record
-fn write_fastq_record<W: Write>(
-    writer: &mut BufWriter<W>,
-    name: &str,
-    seq: &[u8],
-    qual: &[u8],
-) -> Result<()> {
-    writeln!(writer, "@{name}")?;
-    writer.write_all(seq)?;
-    writeln!(writer)?;
-    writeln!(writer, "+")?;
-    // Convert quality scores to ASCII (Phred+33)
-    let qual_ascii: Vec<u8> = qual.iter().map(|q| q + 33).collect();
-    writer.write_all(&qual_ascii)?;
-    writeln!(writer)?;
     Ok(())
 }
 

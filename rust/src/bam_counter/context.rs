@@ -4,12 +4,17 @@ use pyo3::{
     exceptions::{PyIOError, PyValueError},
     PyResult,
 };
-use rust_htslib::{
-    bam,
-    bam::record::{Aux, Cigar},
-    bam::Read,
-};
-use std::collections::BTreeMap;
+use rust_htslib::{bam, bam::record::Aux, bam::Read};
+use rustc_hash::FxHashMap;
+
+const DECODE_BASE: &[u8; 16] = b"=ACMGRSVTWYHKDBN";
+const BAM_CMATCH: u32 = 0;
+const BAM_CDEL: u32 = 2;
+const BAM_CREF_SKIP: u32 = 3;
+const BAM_CSOFT_CLIP: u32 = 4;
+const BAM_CHARD_CLIP: u32 = 5;
+const BAM_CEQUAL: u32 = 7;
+const BAM_CDIFF: u32 = 8;
 
 pub(super) type Site = (String, u32, String, String, Vec<(String, String)>);
 pub(super) type Vote = (usize, String, String, String, String);
@@ -142,21 +147,30 @@ struct TemplateMatch {
     right: i64,
 }
 
-fn score(t: &[Template], q: &[u8], relative: i64) -> TemplateMatch {
+fn score(
+    t: &[Template],
+    q: &[u8],
+    prefix_valid: &[u16; 513],
+    total_valid: u16,
+    relative: i64,
+) -> TemplateMatch {
     let mut best = BAD;
     let mut covers = false;
     let (mut left, mut right) = (0, 0);
+    let q_len = q.len();
+    let q_len_i64 = q_len as i64;
     for h in t {
         let center = h.left + relative;
         let lo = (center - SLOP).max(0);
-        let hi = (center + SLOP).min(h.seq.len() as i64 - q.len() as i64);
+        let hi = (center + SLOP).min(h.seq.len() as i64 - q_len_i64);
+        let mut limit = best.min(3);
         for i in lo..=hi {
-            let s = &h.seq[i as usize..i as usize + q.len()];
+            let s = &h.seq[i as usize..i as usize + q_len];
             let mut d = 0;
             for (&x, &y) in q.iter().zip(s) {
                 if x != 0 && x != y {
                     d += 1;
-                    if d > best.min(3) {
+                    if d > limit {
                         break;
                     }
                 }
@@ -164,24 +178,20 @@ fn score(t: &[Template], q: &[u8], relative: i64) -> TemplateMatch {
             if d > best {
                 continue;
             }
-            let outside = q
-                .iter()
-                .enumerate()
-                .filter(|(k, x)| {
-                    let p = i + *k as i64;
-                    **x != 0 && (p < h.left || p >= h.right)
-                })
-                .count();
-            let inside = i < h.right && i + q.len() as i64 > h.left && outside >= MIN_ANCHOR;
+            let left_k = (h.left - i).clamp(0, q_len_i64) as usize;
+            let right_k = (h.right - i).clamp(0, q_len_i64) as usize;
+            let outside = (prefix_valid[left_k] + (total_valid - prefix_valid[right_k])) as usize;
+            let inside = i < h.right && i + q_len_i64 > h.left && outside >= MIN_ANCHOR;
             if d < best {
                 best = d;
+                limit = best.min(3);
                 covers = inside;
                 left = h.left - i;
-                right = i + q.len() as i64 - h.right;
+                right = i + q_len_i64 - h.right;
             } else if d == best {
                 covers &= inside;
                 left = left.max(h.left - i);
-                right = right.max(i + q.len() as i64 - h.right);
+                right = right.max(i + q_len_i64 - h.right);
             }
         }
     }
@@ -193,31 +203,65 @@ fn score(t: &[Template], q: &[u8], relative: i64) -> TemplateMatch {
     }
 }
 fn observe(z: &bam::Record, pos: i64, t: &[Vec<Template>; 2], minq: u8) -> Evidence {
-    let c = z.cigar();
-    if c.iter().any(|x| matches!(x, Cigar::RefSkip(_))) {
-        return Partial;
-    }
-    let aligned: u32 = c
-        .iter()
-        .map(|x| match x {
-            Cigar::Match(n) | Cigar::Equal(n) | Cigar::Diff(n) => *n,
-            _ => 0,
-        })
-        .sum();
-    let mut q = z.seq().as_bytes();
-    let delta = z.pos() - c.leading_softclips() - pos;
-    if aligned < MIN_ANCHOR as u32 || q.len() > 512 || z.qual().len() != q.len() {
-        return Partial;
-    }
-    for (x, &v) in q.iter_mut().zip(z.qual()) {
-        if !b"ACGT".contains(x) || v < minq || (minq != 0 && v == 255) {
-            *x = 0;
+    let raw_cigar = z.raw_cigar();
+    let mut aligned: u32 = 0;
+    let mut end_pos: i64 = z.pos();
+    for &raw in raw_cigar {
+        let len = raw >> 4;
+        match raw & 0b1111 {
+            BAM_CREF_SKIP => return Partial,
+            BAM_CMATCH | BAM_CEQUAL | BAM_CDIFF => {
+                aligned += len;
+                end_pos += len as i64;
+            }
+            BAM_CDEL => {
+                end_pos += len as i64;
+            }
+            _ => {}
         }
     }
-    if q.iter().filter(|&&x| x != 0).count() < MIN_ANCHOR {
+    let seq_len = z.seq_len();
+    let qual = z.qual();
+    if aligned < MIN_ANCHOR as u32 || seq_len > 512 || qual.len() != seq_len {
         return Partial;
     }
-    let [reference, alternate] = t.each_ref().map(|h| score(h, &q, delta));
+    let leading_soft = match (raw_cigar.first().copied(), raw_cigar.get(1).copied()) {
+        (Some(a), Some(b)) if (a & 0b1111) == BAM_CHARD_CLIP && (b & 0b1111) == BAM_CSOFT_CLIP => {
+            (b >> 4) as i64
+        }
+        (Some(a), _) if (a & 0b1111) == BAM_CSOFT_CLIP => (a >> 4) as i64,
+        _ => 0,
+    };
+    let delta = z.pos() - leading_soft - pos;
+
+    // Decode 4-bit BAM sequence into stack buffer while masking low-qual/non-ACGT
+    // bases and building prefix_valid counts in a single pass.
+    let mut q_arr = [0u8; 512];
+    let mut prefix_valid = [0u16; 513];
+    let encoded = z.seq().encoded;
+    let mut valid_count: u16 = 0;
+    for (idx, &v) in qual.iter().enumerate() {
+        let packed = encoded[idx >> 1];
+        let nibble = if (idx & 1) == 0 {
+            packed >> 4
+        } else {
+            packed & 0x0F
+        };
+        let b = DECODE_BASE[nibble as usize];
+        let keep = matches!(b, b'A' | b'C' | b'G' | b'T') && v >= minq && (minq == 0 || v != 255);
+        if keep {
+            q_arr[idx] = b;
+            valid_count += 1;
+        }
+        prefix_valid[idx + 1] = valid_count;
+    }
+    if (valid_count as usize) < MIN_ANCHOR {
+        return Partial;
+    }
+    let q = &q_arr[..seq_len];
+    let [reference, alternate] = t
+        .each_ref()
+        .map(|h| score(h, q, &prefix_valid, valid_count, delta));
     let (r, a) = (reference.distance, alternate.distance);
     if r == BAD || a == BAD {
         return Partial;
@@ -228,7 +272,7 @@ fn observe(z: &bam::Record, pos: i64, t: &[Vec<Template>; 2], minq: u8) -> Evide
         (a, r, &alternate, Alt)
     };
     if best > 2 {
-        return if z.pos() <= pos && c.end_pos() > pos {
+        return if z.pos() <= pos && end_pos > pos {
             Other
         } else {
             Partial
@@ -251,7 +295,7 @@ fn observe(z: &bam::Record, pos: i64, t: &[Vec<Template>; 2], minq: u8) -> Evide
     let [ref_len, alt_len] = t.each_ref().map(|h| h[0].right - h[0].left);
     let gap = (ref_len - alt_len).abs();
     let matched_len = if r < a { ref_len } else { alt_len };
-    if q.len() as i64 - matched_len + ref_len.max(alt_len) > 512
+    if seq_len as i64 - matched_len + ref_len.max(alt_len) > 512
         || t.iter().flatten().any(|h| {
             h.left < matched.left + gap || h.seq.len() as i64 - h.right < matched.right + gap
         })
@@ -268,12 +312,18 @@ fn io(e: impl ToString) -> pyo3::PyErr {
 }
 pub(super) fn count(path: &str, sites: Vec<Site>, minq: u8, trace: bool) -> PyResult<ResultRows> {
     let mut out = Vec::new();
-    let counts = visit(path, sites, minq, None, false, |idx, _, rg, name, state| {
-        if trace {
+    let counts = visit(
+        path,
+        sites,
+        minq,
+        None,
+        false,
+        trace,
+        |idx, _, rg, name, state| {
             let (label, reason) = state.label();
             out.push((idx, rg, name, label.to_owned(), reason.to_owned()));
-        }
-    })?;
+        },
+    )?;
     Ok((counts, out))
 }
 
@@ -291,6 +341,7 @@ pub(super) fn fragments(
         sites,
         minq,
         cells,
+        true,
         true,
         |idx, cell, rg, name, state| {
             let (label, reason) = state.label();
@@ -317,10 +368,15 @@ fn visit(
     minq: u8,
     cells: Option<&std::collections::HashMap<String, usize>>,
     direct_bam: bool,
+    need_emit: bool,
     mut emit: impl FnMut(usize, usize, String, String, Evidence),
 ) -> PyResult<Vec<[u64; 5]>> {
     let mut reader = bam::IndexedReader::from_path(path).map_err(io)?;
     let mut counts = vec![[0_u64; 5]; sites.len()];
+    let mut z = bam::Record::new();
+    let mut key_buf: Vec<u8> = Vec::with_capacity(104);
+    let mut by_fragment: FxHashMap<Box<[u8]>, Evidence> = FxHashMap::default();
+    let mut sorted_fragments: Vec<(Box<[u8]>, Evidence)> = Vec::new();
 
     for (idx, (chrom, p, r, a, flanks)) in sites.into_iter().enumerate() {
         // Joint SNVs use the CIGAR projection, never the indel window scorer.
@@ -352,9 +408,11 @@ fn visit(
                 (pos + r.len() as i64 + pad).min(len),
             ))
             .map_err(io)?;
-        let mut by_fragment = BTreeMap::new();
-        for rec in reader.records() {
-            let z = rec.map_err(io)?;
+        by_fragment.clear();
+        let ref_byte = r.as_bytes()[0];
+        let alt_byte = a.as_bytes()[0];
+        while let Some(rec) = reader.read(&mut z) {
+            rec.map_err(io)?;
             if !record_eligible(&z, t.is_some(), cells.is_some()) {
                 continue;
             }
@@ -367,13 +425,16 @@ fn visit(
             }
             let cell = if let Some(map) = cells {
                 match z.aux(b"CB") {
-                    Ok(Aux::String(cb)) if map.contains_key(cb) => map[cb],
+                    Ok(Aux::String(cb)) => match map.get(cb) {
+                        Some(&c) => c,
+                        None => continue,
+                    },
                     _ => continue,
                 }
             } else {
                 0
             };
-            let (rg, name) = super::fragment_key(&z)?;
+            let (rg, name) = super::fragment_key_parts(&z)?;
             let v = if super::invalid_mate_identity(&z) {
                 Malformed
             } else if let Some(templates) = &t {
@@ -386,24 +447,56 @@ fn visit(
                     Partial
                 } else {
                     match z.seq()[i] {
-                        b if b == r.as_bytes()[0] => Ref,
-                        b if b == a.as_bytes()[0] => Alt,
+                        b if b == ref_byte => Ref,
+                        b if b == alt_byte => Alt,
                         _ => Other,
                     }
                 }
             };
-            let state = by_fragment.entry((cell, rg, name)).or_insert(Partial);
-            *state = merge(*state, v);
+            // Pack big-endian cell index + RG + NUL + QNAME:
+            // - Big-endian u64 preserves integer sort order for `cell`
+            // - NUL terminates `rg` (which never contains NUL), preserving `(rg, name)` sort order
+            // - Enables zero-allocation `&[u8]` lookups in `FxHashMap<Box<[u8]>, Evidence>`
+            key_buf.clear();
+            key_buf.extend_from_slice(&(cell as u64).to_be_bytes());
+            key_buf.extend_from_slice(rg.as_bytes());
+            key_buf.push(0);
+            key_buf.extend_from_slice(name.as_bytes());
+            if let Some(state) = by_fragment.get_mut(key_buf.as_slice()) {
+                *state = merge(*state, v);
+            } else {
+                by_fragment.insert(Box::from(key_buf.as_slice()), merge(Partial, v));
+            }
         }
-        for ((cell, rg, name), state) in by_fragment {
-            counts[idx][match state {
-                Ref => 0,
-                Alt => 1,
-                Both | Weak | Conflict => 2,
-                Other => 3,
-                Partial | Malformed => 4,
-            }] += 1;
-            emit(idx, cell, rg, name, state);
+        if need_emit {
+            sorted_fragments.clear();
+            sorted_fragments.extend(by_fragment.drain());
+            sorted_fragments.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            for (packed, state) in sorted_fragments.drain(..) {
+                counts[idx][match state {
+                    Ref => 0,
+                    Alt => 1,
+                    Both | Weak | Conflict => 2,
+                    Other => 3,
+                    Partial | Malformed => 4,
+                }] += 1;
+                let cell = u64::from_be_bytes(packed[..8].try_into().unwrap_or([0; 8])) as usize;
+                let rest = &packed[8..];
+                let sep = rest.iter().position(|&b| b == 0).unwrap_or(0);
+                let rg = String::from_utf8_lossy(&rest[..sep]).into_owned();
+                let name = String::from_utf8_lossy(&rest[sep + 1..]).into_owned();
+                emit(idx, cell, rg, name, state);
+            }
+        } else {
+            for (_, state) in by_fragment.drain() {
+                counts[idx][match state {
+                    Ref => 0,
+                    Alt => 1,
+                    Both | Weak | Conflict => 2,
+                    Other => 3,
+                    Partial | Malformed => 4,
+                }] += 1;
+            }
         }
     }
     Ok(counts)

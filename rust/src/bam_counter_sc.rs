@@ -2,14 +2,15 @@
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 use rayon::prelude::*;
-use rust_htslib::{bam, bam::Read as BamRead};
+use rust_htslib::{bam, bam::ext::BamRecordExtensions, bam::record::Aux, bam::Read as BamRead};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::collections::HashMap;
+use std::fmt::Write as FmtWrite;
 use std::path::Path;
 
 use crate::bam_counter::{
-    extract_wi_wa_call, fragment_key, invalid_mate_identity, record_ws_is_zero, snv_eligible,
-    Allele, FragmentKey, FragmentVote,
+    fragment_key_parts, invalid_mate_identity, pack_fragment_key, record_ws_is_zero, snv_eligible,
+    Allele, CompactFragmentKey, FragmentVote, FETCH_CLUSTER_GAP,
 };
 use crate::cigar_utils::find_query_position;
 
@@ -172,23 +173,40 @@ impl BamCounterSC {
             });
         }
 
-        // Parse barcode dict into a plain Rust HashMap so it can cross the GIL boundary.
-        let mut bc_map: HashMap<String, usize> = HashMap::with_capacity(bc_dict.len());
+        // Parse barcode dict into an FxHashMap so it can cross the GIL boundary with fast lookups.
+        let mut bc_map: FxHashMap<String, usize> = FxHashMap::default();
+        bc_map.reserve(bc_dict.len());
         for (k, v) in bc_dict.iter() {
             let bc: String = k.extract()?;
             let idx: usize = v.extract()?;
             bc_map.insert(bc, idx);
         }
 
-        py.detach(|| self.count_bc_alleles_impl(&rust_regions, &bc_map, min_qual, threads))
+        py.detach(|| self.count_bc_alleles_impl_fx(&rust_regions, &bc_map, min_qual, threads))
     }
 }
 
 impl BamCounterSC {
+    #[cfg(test)]
     fn count_bc_alleles_impl(
         &self,
         regions: &[ScRegion],
         bc_dict: &HashMap<String, usize>,
+        min_qual: u8,
+        threads: usize,
+    ) -> PyResult<(ScCoo, ScQc)> {
+        let mut bc_map: FxHashMap<String, usize> = FxHashMap::default();
+        bc_map.reserve(bc_dict.len());
+        for (k, &v) in bc_dict {
+            bc_map.insert(k.clone(), v);
+        }
+        self.count_bc_alleles_impl_fx(regions, &bc_map, min_qual, threads)
+    }
+
+    fn count_bc_alleles_impl_fx(
+        &self,
+        regions: &[ScRegion],
+        bc_dict: &FxHashMap<String, usize>,
         min_qual: u8,
         threads: usize,
     ) -> PyResult<(ScCoo, ScQc)> {
@@ -211,8 +229,10 @@ impl BamCounterSC {
         } else {
             grouped.iter().map(process).collect::<PyResult<Vec<_>>>()?
         };
+        let total_entries: usize = partials.iter().map(|(_, p, _)| p.len()).sum();
         let mut combined: ScCounts = FxHashMap::default();
-        let mut qc = HashMap::new();
+        combined.reserve(total_entries);
+        let mut qc = HashMap::with_capacity(partials.len());
         for (chrom, partial, stats) in partials {
             qc.insert(chrom, stats);
             for (key, (r, a, o)) in partial {
@@ -233,18 +253,22 @@ impl BamCounterSC {
         Ok((out, qc))
     }
 
-    /// Process a single chromosome SNP-major with a per-SNP narrow fetch.
+    /// Process a single chromosome SNP-major with clustered fetching + sliding active record window.
     ///
     /// Resolve paired calls within each cell at the first classifiable site.
     /// A REF/ALT conflict consumes the fragment without emitting a count.
     /// A deletion or missing base leaves the fragment available for later sites.
+    ///
+    /// Coalesces monotonically ordered nearby variants (gap <= 16 KiB) into a single BAM fetch
+    /// while preserving exact per-variant BAM record order, `htslib::bam_endpos` overlap semantics,
+    /// and QC statistics.
     ///
     /// Returns a map keyed by (snp_idx, bc_idx) -> (ref, alt, other).
     fn process_chromosome_reads(
         &self,
         chrom: &str,
         regions: &[(usize, ScRegion)],
-        bc_dict: &HashMap<String, usize>,
+        bc_dict: &FxHashMap<String, usize>,
         min_qual: u8,
     ) -> PyResult<(ScCounts, HashMap<String, u64>)> {
         let mut bam = bam::IndexedReader::from_path(&self.bam_path).map_err(|e| {
@@ -272,158 +296,293 @@ impl BamCounterSC {
             return Ok((counts, stats.into_map()));
         }
 
-        let mut seen_by_cell: FxHashMap<usize, FxHashSet<FragmentKey>> = FxHashMap::default();
-
-        // Reuse ONE Record buffer across all fetches on this chromosome to avoid
-        // per-read allocations. `record` persists across `bam.fetch(...)` calls.
-        let mut record = bam::record::Record::new();
+        let mut seen_by_cell: FxHashMap<usize, FxHashSet<CompactFragmentKey>> =
+            FxHashMap::default();
+        let tid = bam.header().tid(chrom.as_bytes());
 
         let mut skipped_records: u32 = 0;
         const MAX_SKIP_WARNINGS: u32 = 5;
 
-        // SNP-major: iterate variants in INPUT ORDER (the encounter index is the
-        // stable order from Python's snp_list). `_enc_idx` is unused now because
-        // earliest-SNP assignment is implied by the SNP loop order itself.
-        for (_enc_idx, region) in regions.iter() {
-            // region.pos is 1-based; fetch [pos-1, pos-1 + ref_len) for SNPs, and pad +-50 bp
-            // for indels so soft-clipped WI/WA-tagged combinatorics reads near the indel anchor
-            // are always captured and matched by exact `target_lid`.
+        let region_fetch_bounds = |region: &ScRegion| -> (i64, i64, i64, bool) {
             let start = (region.pos.saturating_sub(1)) as i64;
             let end = (start + (region.ref_allele.len().max(1) as i64)).max(region.pos as i64);
-            let target_lid = format!(
-                "{}:{}:{}:{}",
-                chrom, region.pos, region.ref_allele, region.alt_allele
-            );
             let region_is_indel = region.ref_allele.len() != 1 || region.alt_allele.len() != 1;
             let (fetch_start, fetch_end) = if region_is_indel {
                 (start.saturating_sub(50), end + 50)
             } else {
                 (start, end)
             };
-            if let Err(e) = bam.fetch((chrom, fetch_start, fetch_end)) {
-                eprintln!("[WARN] Failed to fetch {chrom}:{fetch_start}-{fetch_end}: {e}. Skipping variant.");
+            (start, fetch_start, fetch_end, region_is_indel)
+        };
+
+        type CellVotes<'a> = FxHashMap<CompactFragmentKey, (FragmentVote, &'a str)>;
+        let mut votes: FxHashMap<usize, CellVotes<'_>> = FxHashMap::default();
+        let mut free_cell_maps: Vec<CellVotes<'_>> = Vec::new();
+        let mut key_buf: Vec<u8> = Vec::with_capacity(96);
+        let mut lid_buf: String = String::with_capacity(64);
+        let mut active: Vec<(i64, bam::Record)> = Vec::new();
+        let mut next_active: Vec<(i64, bam::Record)> = Vec::new();
+        let mut free_records: Vec<bam::Record> = Vec::new();
+
+        let mut cursor = 0usize;
+        while cursor < regions.len() {
+            let (_, first_fetch_start, first_fetch_end, _) =
+                region_fetch_bounds(&regions[cursor].1);
+            let Some(tid_u32) = tid else {
+                eprintln!(
+                    "[WARN] Failed to fetch {chrom}:{first_fetch_start}-{first_fetch_end}: unknown reference sequence. Skipping variant."
+                );
+                cursor += 1;
+                continue;
+            };
+
+            let mut prev_start = first_fetch_start;
+            let mut cluster_end = first_fetch_end;
+            let mut cluster_hi = cursor + 1;
+            while cluster_hi < regions.len() {
+                let (_, next_start, next_end, _) = region_fetch_bounds(&regions[cluster_hi].1);
+                if next_start < prev_start || next_start > cluster_end + FETCH_CLUSTER_GAP {
+                    break;
+                }
+                prev_start = next_start;
+                cluster_end = cluster_end.max(next_end);
+                cluster_hi += 1;
+            }
+
+            if let Err(e) = bam.fetch((tid_u32, first_fetch_start, cluster_end)) {
+                eprintln!(
+                    "[WARN] Failed to fetch {chrom}:{first_fetch_start}-{first_fetch_end}: {e}. Skipping variant."
+                );
+                cursor += 1;
                 continue;
             }
 
-            // 0-based reference position used for query-position lookup.
-            let target_ref_pos = start;
-            type CellVotes<'a> = FxHashMap<FragmentKey, (FragmentVote, &'a str)>;
-            let mut votes: FxHashMap<usize, CellVotes<'_>> = FxHashMap::default();
+            let mut pending: Option<(i64, bam::Record)> = None;
+            let mut eof = false;
 
-            while let Some(res) = bam.read(&mut record) {
-                match res {
-                    Ok(_) => {}
-                    Err(e) => {
-                        skipped_records += 1;
-                        if skipped_records <= MAX_SKIP_WARNINGS {
-                            eprintln!("[WARN] Skipped corrupted BAM record on {chrom}: {e}");
+            // SNP-major: iterate variants in INPUT ORDER (the encounter index is the
+            // stable order from Python's snp_list).
+            for (_enc_idx, region) in &regions[cursor..cluster_hi] {
+                let (target_ref_pos, fetch_start, fetch_end, region_is_indel) =
+                    region_fetch_bounds(region);
+
+                next_active.clear();
+                for entry in active.drain(..) {
+                    if entry.0 > fetch_start {
+                        next_active.push(entry);
+                    } else {
+                        free_records.push(entry.1);
+                    }
+                }
+                std::mem::swap(&mut active, &mut next_active);
+
+                if let Some((p_end, p_rec)) = pending.take() {
+                    if p_rec.pos() < fetch_end {
+                        if p_end > fetch_start {
+                            active.push((p_end, p_rec));
+                        } else {
+                            free_records.push(p_rec);
                         }
-                        continue;
+                    } else {
+                        pending = Some((p_end, p_rec));
                     }
-                }
-                if !snv_eligible(&record, true) {
-                    continue;
                 }
 
-                // Read the CB (cell barcode) aux tag; skip reads without one.
-                // Borrowed &str (no allocation); map to index then drop the borrow.
-                let cb = match record.aux(b"CB") {
-                    Ok(rust_htslib::bam::record::Aux::String(s)) => s,
-                    _ => {
-                        stats.reads_skipped_no_barcode += 1;
-                        continue;
-                    }
-                };
-                // Map barcode -> index via bc_dict; skip barcodes not present (matches Python).
-                let (barcode, &bc_idx) = match bc_dict.get_key_value(cb) {
-                    Some(entry) => entry,
-                    None => {
-                        stats.reads_skipped_barcode_no_index += 1;
-                        continue;
-                    }
-                };
-                let seen = seen_by_cell.entry(bc_idx).or_default();
-                let key = fragment_key(&record)?;
-                if seen.contains(&key) {
-                    stats.reads_skipped_prev_counted += 1;
-                    continue;
-                }
-                let cell = votes.entry(bc_idx).or_default();
-                if !region_is_indel && invalid_mate_identity(&record) {
-                    cell.insert(key, (FragmentVote::invalid_mate(), barcode.as_str()));
-                    continue;
-                }
-                let previous = cell.get_mut(&key);
-                if previous.is_some() {
-                    stats.reads_skipped_prev_counted += 1;
-                    if region_is_indel {
-                        continue;
-                    }
-                }
-                if record.seq_len() == 0 {
-                    if previous.is_none() {
-                        stats.reads_skipped_no_sequence += 1;
-                    }
-                    continue;
-                }
-
-                let allele = if let Some(call) = extract_wi_wa_call(&record, &target_lid) {
-                    Allele::certified(call)
-                } else {
-                    if record_ws_is_zero(&record) || region_is_indel {
-                        continue;
-                    }
-                    let Some(qpos) = find_query_position(&record, target_ref_pos) else {
-                        if previous.is_none() {
-                            stats.reads_skipped_no_aln_pos += 1;
+                if pending.is_none() && !eof {
+                    let mut rec = free_records.pop().unwrap_or_default();
+                    loop {
+                        match bam.read(&mut rec) {
+                            Some(Ok(())) => {
+                                if !snv_eligible(&rec, true) {
+                                    continue;
+                                }
+                                let ref_end = rec.reference_end();
+                                if rec.pos() >= fetch_end {
+                                    pending = Some((ref_end, rec));
+                                    break;
+                                }
+                                if ref_end > fetch_start {
+                                    active.push((ref_end, rec));
+                                    rec = free_records.pop().unwrap_or_default();
+                                }
+                            }
+                            Some(Err(e)) => {
+                                skipped_records += 1;
+                                if skipped_records <= MAX_SKIP_WARNINGS {
+                                    eprintln!(
+                                        "[WARN] Skipped corrupted BAM record on {chrom}: {e}"
+                                    );
+                                }
+                                continue;
+                            }
+                            None => {
+                                eof = true;
+                                free_records.push(rec);
+                                break;
+                            }
                         }
-                        continue;
+                    }
+                }
+
+                let mut lid_ready = false;
+
+                for (_, record) in &active {
+                    if record.pos() >= fetch_end {
+                        break;
+                    }
+
+                    // Read the CB (cell barcode) aux tag; skip reads without one.
+                    // Borrowed &str (no allocation); map to index then drop the borrow.
+                    let cb = match record.aux(b"CB") {
+                        Ok(Aux::String(s)) => s,
+                        _ => {
+                            stats.reads_skipped_no_barcode += 1;
+                            continue;
+                        }
                     };
-                    let quals = record.qual();
-                    if min_qual > 0
-                        && (qpos >= quals.len() || quals[qpos] == 255 || quals[qpos] < min_qual)
+                    // Map barcode -> index via bc_dict; skip barcodes not present (matches Python).
+                    let (barcode, &bc_idx) = match bc_dict.get_key_value(cb) {
+                        Some(entry) => entry,
+                        None => {
+                            stats.reads_skipped_barcode_no_index += 1;
+                            continue;
+                        }
+                    };
+                    let (rg, name) = fragment_key_parts(record)?;
+                    let key_slice = pack_fragment_key(&mut key_buf, rg, name);
+                    if seen_by_cell
+                        .get(&bc_idx)
+                        .is_some_and(|seen| seen.contains(key_slice))
                     {
+                        stats.reads_skipped_prev_counted += 1;
                         continue;
                     }
-                    let seq = record.seq();
-                    if qpos >= seq.len() {
-                        if previous.is_none() {
-                            stats.reads_skipped_seq_error += 1;
+                    let cell = votes
+                        .entry(bc_idx)
+                        .or_insert_with(|| free_cell_maps.pop().unwrap_or_default());
+                    if !region_is_indel && invalid_mate_identity(record) {
+                        if let Some(slot) = cell.get_mut(key_slice) {
+                            *slot = (FragmentVote::invalid_mate(), barcode.as_str());
+                        } else {
+                            cell.insert(
+                                Box::from(key_slice),
+                                (FragmentVote::invalid_mate(), barcode.as_str()),
+                            );
                         }
                         continue;
                     }
-                    let base: &[u8] = match seq[qpos] {
-                        b'A' => b"A",
-                        b'C' => b"C",
-                        b'G' => b"G",
-                        b'T' => b"T",
-                        b'N' => b"N",
-                        _ => b"",
-                    };
-                    Allele::classify(base, &region.ref_allele, &region.alt_allele)
-                };
-
-                if let Some((vote, _)) = previous {
-                    vote.observe(allele);
-                } else {
-                    cell.insert(key, (FragmentVote::new(allele), barcode.as_str()));
-                }
-            }
-            for (bc_idx, cell) in votes {
-                let seen = seen_by_cell.entry(bc_idx).or_default();
-                for (name, (vote, barcode)) in cell {
-                    if vote.has_invalid_mate() {
+                    let previous = cell.get_mut(key_slice);
+                    if previous.is_some() {
+                        stats.reads_skipped_prev_counted += 1;
+                        if region_is_indel {
+                            continue;
+                        }
+                    }
+                    if record.seq_len() == 0 {
+                        if previous.is_none() {
+                            stats.reads_skipped_no_sequence += 1;
+                        }
                         continue;
                     }
-                    seen.insert(name);
-                    if let Some(allele) = vote.resolve() {
-                        allele.count(counts.entry((region.snp_idx, bc_idx)).or_default());
-                        barcodes.insert(barcode);
-                        stats.reads_counted += 1;
+
+                    let wi_call = if let Ok(Aux::String(wi_s)) = record.aux(b"WI") {
+                        if let Ok(Aux::String(wa_s)) = record.aux(b"WA") {
+                            if !lid_ready {
+                                lid_buf.clear();
+                                let _ = write!(
+                                    &mut lid_buf,
+                                    "{chrom}:{}:{}:{}",
+                                    region.pos, region.ref_allele, region.alt_allele
+                                );
+                                lid_ready = true;
+                            }
+                            wi_s.split(',')
+                                .zip(wa_s.split(','))
+                                .find(|&(lid, call_s)| {
+                                    lid == lid_buf && (call_s == "REF" || call_s == "ALT")
+                                })
+                                .map(|(_, call_s)| call_s)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    let allele = if let Some(call) = wi_call {
+                        Allele::certified(call)
+                    } else {
+                        if record_ws_is_zero(record) || region_is_indel {
+                            continue;
+                        }
+                        let Some(qpos) = find_query_position(record, target_ref_pos) else {
+                            if previous.is_none() {
+                                stats.reads_skipped_no_aln_pos += 1;
+                            }
+                            continue;
+                        };
+                        let quals = record.qual();
+                        if min_qual > 0
+                            && (qpos >= quals.len() || quals[qpos] == 255 || quals[qpos] < min_qual)
+                        {
+                            continue;
+                        }
+                        let seq = record.seq();
+                        if qpos >= seq.len() {
+                            if previous.is_none() {
+                                stats.reads_skipped_seq_error += 1;
+                            }
+                            continue;
+                        }
+                        let base: &[u8] = match seq[qpos] {
+                            b'A' => b"A",
+                            b'C' => b"C",
+                            b'G' => b"G",
+                            b'T' => b"T",
+                            b'N' => b"N",
+                            _ => b"",
+                        };
+                        Allele::classify(base, &region.ref_allele, &region.alt_allele)
+                    };
+
+                    if let Some((vote, _)) = previous {
+                        vote.observe(allele);
+                    } else {
+                        cell.insert(
+                            Box::from(key_slice),
+                            (FragmentVote::new(allele), barcode.as_str()),
+                        );
                     }
                 }
+                for (bc_idx, mut cell) in votes.drain() {
+                    if !cell.is_empty() {
+                        let seen = seen_by_cell.entry(bc_idx).or_default();
+                        for (name, (vote, barcode)) in cell.drain() {
+                            if vote.has_invalid_mate() {
+                                continue;
+                            }
+                            seen.insert(name);
+                            if let Some(allele) = vote.resolve() {
+                                allele.count(counts.entry((region.snp_idx, bc_idx)).or_default());
+                                barcodes.insert(barcode);
+                                stats.reads_counted += 1;
+                            }
+                        }
+                    }
+                    if free_cell_maps.len() < 1024 {
+                        free_cell_maps.push(cell);
+                    }
+                }
+                stats.num_snps += 1;
             }
-            stats.num_snps += 1;
+
+            for (_, rec) in active.drain(..) {
+                free_records.push(rec);
+            }
+            if let Some((_, rec)) = pending.take() {
+                free_records.push(rec);
+            }
+            cursor = cluster_hi;
         }
         stats.num_barcodes = barcodes.len() as u64;
 
@@ -669,5 +828,111 @@ mod tests {
             .unwrap();
         // Uncertified SNP at 105 is guarded by WS:i:0; indel at 101 is counted as ALT on bc_idx=7:
         assert_eq!(coo, vec![(1, 7, 0, 1, 0)]);
+    }
+
+    #[test]
+    fn sc_counter_is_thread_invariant_across_clusters_indels_and_out_of_order_sites() {
+        use rust_htslib::bam::{
+            self,
+            record::{Aux, Cigar, CigarString},
+        };
+        use std::collections::HashMap;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sc_cluster_inv.bam");
+        let mut header = bam::Header::new();
+        for sn in ["chr1", "chr2", "chr3", "chr4"] {
+            header.push_record(
+                bam::header::HeaderRecord::new(b"SQ")
+                    .push_tag(b"SN", sn)
+                    .push_tag(b"LN", 100_000),
+            );
+        }
+        {
+            let mut writer = bam::Writer::from_path(&path, &header, bam::Format::Bam).unwrap();
+            for tid in 0..4i32 {
+                // Dense cluster + nearby indel (triggers fetch_start shrink from 99 -> 64) + far cluster (>16 KiB)
+                // Records must be written in coordinate order for BAI indexing.
+                for (pos, qname, cb, seq_base, wi) in [
+                    (
+                        70i64,
+                        "r_indel",
+                        Some("BC1"),
+                        b'A',
+                        Some(format!("chr{}:115:A:ACG", tid + 1)),
+                    ),
+                    (90i64, "r1", Some("BC1"), b'A', None),
+                    (90i64, "r2", Some("BC2"), b'G', None),
+                    (90i64, "r3", None, b'A', None),
+                    (90i64, "r4", Some("UNKNOWN"), b'A', None),
+                    (50_000i64, "r_far", Some("BC2"), b'G', None),
+                ] {
+                    let mut read = bam::Record::new();
+                    read.set(
+                        qname.as_bytes(),
+                        Some(&CigarString(vec![Cigar::Match(30)])),
+                        &[seq_base; 30],
+                        &[35; 30],
+                    );
+                    read.set_tid(tid);
+                    read.set_pos(pos);
+                    read.set_flags(0);
+                    if let Some(c) = cb {
+                        read.push_aux(b"CB", Aux::String(c)).unwrap();
+                    }
+                    if let Some(lid) = wi {
+                        read.push_aux(b"WI", Aux::String(&lid)).unwrap();
+                        read.push_aux(b"WA", Aux::String("ALT")).unwrap();
+                        read.push_aux(b"WS", Aux::I32(0)).unwrap();
+                    }
+                    writer.write(&read).unwrap();
+                }
+            }
+        }
+        bam::index::build(&path, None, bam::index::Type::Bai, 1).unwrap();
+        let counter = BamCounterSC {
+            bam_path: path.to_str().unwrap().into(),
+        };
+        let bc_dict = HashMap::from([("BC1".into(), 0usize), ("BC2".into(), 1usize)]);
+        let mut regions = Vec::new();
+        let mut snp_idx = 0u32;
+        for c in 1..=4 {
+            let chrom = format!("chr{c}");
+            for (pos, r, a) in [
+                (100u32, "A", "G"),
+                (115u32, "A", "ACG"),
+                (108u32, "A", "G"),
+                (50_010u32, "A", "G"),
+            ] {
+                regions.push(ScRegion {
+                    snp_idx,
+                    chrom: chrom.clone(),
+                    pos,
+                    ref_allele: r.into(),
+                    alt_allele: a.into(),
+                });
+                snp_idx += 1;
+            }
+        }
+
+        let (mut c1, q1) = counter
+            .count_bc_alleles_impl(&regions, &bc_dict, 0, 1)
+            .unwrap();
+        let (mut c2, q2) = counter
+            .count_bc_alleles_impl(&regions, &bc_dict, 0, 2)
+            .unwrap();
+        let (mut c4, q4) = counter
+            .count_bc_alleles_impl(&regions, &bc_dict, 0, 4)
+            .unwrap();
+        c1.sort_unstable();
+        c2.sort_unstable();
+        c4.sort_unstable();
+        assert_eq!(c1, c2);
+        assert_eq!(c1, c4);
+        assert_eq!(q1, q2);
+        assert_eq!(q1, q4);
+        // Verify r_indel (pos=70..100, WI=chr*:115:A:ACG) was captured despite fetch_start shrink!
+        assert!(c1.contains(&(1, 0, 0, 1, 0)));
+        assert!(c1.contains(&(3, 1, 0, 1, 0)));
     }
 }
