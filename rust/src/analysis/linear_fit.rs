@@ -2,13 +2,30 @@
 //! Bound logits at the observed depth endpoints. This keeps the entire fitted
 //! line inside the historical fitting interval without clipping at prediction.
 use super::{
-    nelder_mead_2d, numpy_sum, optimize_dispersion, scipy_bounded_minimize, DispersionParameters,
-    NumericPolicy,
+    betaln_positive, nelder_mead_2d, numpy_sum, optimize_dispersion, scipy_bounded_minimize,
+    BetalnSumCache, DispersionParameters, NumericPolicy, STABLE_LIMIT, WIDE_DEPTH,
 };
 use anyhow::{ensure, Result};
-use std::collections::BTreeMap;
+use rayon::prelude::*;
+use rustc_hash::FxHashMap;
 
 const BOUND: f64 = 10.0;
+
+#[derive(Clone, Copy)]
+struct LinearBin {
+    x: u32,
+    total: u32,
+    combiln: f64,
+    neg_count: f64,
+}
+
+#[derive(Clone, Copy)]
+struct DepthGroup {
+    actual: u32,
+    total: u32,
+    start: usize,
+    end: usize,
+}
 
 pub(super) fn optimize_dispersion_linear(
     k: &[u32],
@@ -50,39 +67,136 @@ pub(super) fn optimize_dispersion_linear(
     };
     // An exact sufficient histogram for a common balanced null. No loss of
     // multiplicities and a stable iteration order for permuted observations.
-    let mut bins = BTreeMap::new();
+    let mut bin_counts: FxHashMap<(u32, u32, u32), usize> =
+        FxHashMap::with_capacity_and_hasher(k.len().min(16_384), Default::default());
     for ((&x, &depth), &actual) in k.iter().zip(n).zip(raw) {
         ensure!(x <= depth, "REF count exceeds depth");
-        *bins
+        *bin_counts
             .entry((actual, depth, x.min(depth - x)))
             .or_insert(0usize) += 1;
     }
-    let bins: Vec<_> = bins.into_iter().collect();
-    let score = |ends: [f64; 2]| {
+    let mut sorted_entries: Vec<((u32, u32, u32), usize)> = bin_counts.into_iter().collect();
+    sorted_entries.sort_unstable_by_key(|&(key, _)| key);
+
+    let bins: Vec<LinearBin> = if sorted_entries.len() >= 1024 {
+        sorted_entries
+            .par_iter()
+            .map(|&((_, total, x), count)| LinearBin {
+                x,
+                total,
+                combiln: policy.combiln(x, total, false),
+                neg_count: -(count as f64),
+            })
+            .collect()
+    } else {
+        sorted_entries
+            .iter()
+            .map(|&((_, total, x), count)| LinearBin {
+                x,
+                total,
+                combiln: policy.combiln(x, total, false),
+                neg_count: -(count as f64),
+            })
+            .collect()
+    };
+
+    let mut groups: Vec<DepthGroup> = Vec::new();
+    let mut g_start = 0usize;
+    while g_start < sorted_entries.len() {
+        let (actual, total, _) = sorted_entries[g_start].0;
+        let mut g_end = g_start + 1;
+        while g_end < sorted_entries.len()
+            && sorted_entries[g_end].0 .0 == actual
+            && sorted_entries[g_end].0 .1 == total
+        {
+            g_end += 1;
+        }
+        groups.push(DepthGroup {
+            actual,
+            total,
+            start: g_start,
+            end: g_end,
+        });
+        g_start = g_end;
+    }
+
+    let score_into = |ends: [f64; 2], terms: &mut Vec<f64>| {
         if !ends.iter().all(|x| x.is_finite() && x.abs() <= BOUND) {
             return f64::INFINITY;
         }
         let p = params(ends);
-        let mut terms = Vec::with_capacity(bins.len());
-        for &((depth, total, x), count) in &bins {
-            let rho = p.rho_at_depth(depth);
-            let alpha = 0.5 * (1.0 - rho) / rho;
-            let Ok(ll) = policy.logpmf(x, total, alpha, alpha, false) else {
-                return f64::INFINITY;
+        terms.clear();
+        let mut last_rho_bits = u64::MAX;
+        let mut last_alpha = 0.0_f64;
+        let mut last_betaln_aa = 0.0_f64;
+        let mut last_has_betaln = false;
+        for &group in &groups {
+            let rho = p.rho_at_depth(group.actual);
+            let rho_bits = rho.to_bits();
+            let (alpha, betaln_aa) = if rho_bits == last_rho_bits {
+                let bl = if last_alpha + last_alpha < STABLE_LIMIT
+                    && f64::from(group.total) < WIDE_DEPTH
+                {
+                    if !last_has_betaln {
+                        last_betaln_aa = betaln_positive(last_alpha, last_alpha);
+                        last_has_betaln = true;
+                    }
+                    last_betaln_aa
+                } else {
+                    0.0
+                };
+                (last_alpha, bl)
+            } else {
+                let alpha = 0.5 * (1.0 - rho) / rho;
+                if !alpha.is_finite() || alpha <= 0.0 {
+                    return f64::INFINITY;
+                }
+                last_rho_bits = rho_bits;
+                last_alpha = alpha;
+                if alpha + alpha < STABLE_LIMIT && f64::from(group.total) < WIDE_DEPTH {
+                    last_betaln_aa = betaln_positive(alpha, alpha);
+                    last_has_betaln = true;
+                    (alpha, last_betaln_aa)
+                } else {
+                    last_has_betaln = false;
+                    (alpha, 0.0)
+                }
             };
-            if !ll.is_finite() {
-                return f64::INFINITY;
+            let mut cache = BetalnSumCache::default();
+            for bin in &bins[group.start..group.end] {
+                let ll = policy.logpmf_precomp_cached(
+                    bin.x,
+                    bin.total,
+                    alpha,
+                    alpha,
+                    bin.combiln,
+                    betaln_aa,
+                    &mut cache,
+                );
+                if !ll.is_finite() {
+                    return f64::INFINITY;
+                }
+                terms.push(bin.neg_count * ll);
             }
-            terms.push(-(count as f64) * ll);
         }
-        numpy_sum(&terms)
+        numpy_sum(terms)
     };
+
     let to_logit = |r: f64| ((r / (1.0 - r)).ln()).clamp(-BOUND, BOUND);
-    let start = to_logit(optimize_dispersion(k, n, policy)?);
+    let (start_res, centered_res) = if hi <= u16::MAX as f64 {
+        let (a, b) = rayon::join(
+            || optimize_dispersion(k, n, policy),
+            || optimize_dispersion(k, n, NumericPolicy::Centered),
+        );
+        (a, Some(b))
+    } else {
+        (optimize_dispersion(k, n, policy), None)
+    };
+    let start = to_logit(start_res?);
+    let mut terms = Vec::with_capacity(bins.len());
     let mut best = [start; 2];
-    let mut value = score(best);
-    let mut consider = |candidate: [f64; 2]| {
-        let candidate_value = score(candidate);
+    let mut value = score_into(best, &mut terms);
+    let mut consider = |candidate: [f64; 2], candidate_value: f64| {
         if candidate_value < value {
             best = candidate;
             value = candidate_value;
@@ -90,43 +204,118 @@ pub(super) fn optimize_dispersion_linear(
     };
     // Keep both feasible constant references and refine the one-dimensional
     // solution. A failed slope search can never replace a better flat fit.
-    if hi <= u16::MAX as f64 {
-        let centered = to_logit(optimize_dispersion(k, n, NumericPolicy::Centered)?);
-        consider([centered; 2]);
+    if let Some(centered_res) = centered_res {
+        let centered = to_logit(centered_res?);
+        let cand = [centered; 2];
+        let v = score_into(cand, &mut terms);
+        consider(cand, v);
     }
-    for x in [
-        -BOUND,
-        BOUND,
-        scipy_bounded_minimize(|x| score([x; 2]), -BOUND, BOUND, 1e-7, 160)?,
-    ] {
-        consider([x; 2]);
+    for x in [-BOUND, BOUND] {
+        let cand = [x; 2];
+        let v = score_into(cand, &mut terms);
+        consider(cand, v);
     }
     if scale > 0.0 {
         // Nelder-Mead's relative simplex step is poorly scaled at zero.
         // Translate each start to [1,1] and use a 0.5-logit initial step.
+        // All 1D flat, 3 Nelder-Mead starts, and 4 edge searches are independent;
+        // run them in parallel and reduce candidates in exact deterministic order.
         let base = start.clamp(-9.0, 9.0);
-        for init in [
-            [base, base],
-            [base - 0.8, base + 0.8],
-            [base + 0.8, base - 0.8],
-        ] {
-            let map = |x: [f64; 2]| {
-                std::array::from_fn(|i| {
-                    init[i] + (x[i] - 1.0) * if init[i] > 0.0 { -10.0 } else { 10.0 }
-                })
-            };
-            let y = nelder_mead_2d(|x| score(map(x)), [1.0; 2], 1e-6, 500)?;
-            consider(map(y.into()));
+        #[derive(Clone, Copy)]
+        enum SearchTask {
+            Flat,
+            Simplex([f64; 2]),
+            Edge { side: f64, axis: usize },
         }
-        // A constrained optimum may live on an edge or at a corner.
-        for side in [-BOUND, BOUND] {
-            for i in 0..2 {
-                let edge = |x| if i == 0 { [side, x] } else { [x, side] };
-                let x = scipy_bounded_minimize(|x| score(edge(x)), -BOUND, BOUND, 1e-7, 160)?;
-                consider(edge(x));
-                consider(edge(-side));
+        let tasks = [
+            SearchTask::Flat,
+            SearchTask::Simplex([base, base]),
+            SearchTask::Simplex([base - 0.8, base + 0.8]),
+            SearchTask::Simplex([base + 0.8, base - 0.8]),
+            SearchTask::Edge {
+                side: -BOUND,
+                axis: 0,
+            },
+            SearchTask::Edge {
+                side: -BOUND,
+                axis: 1,
+            },
+            SearchTask::Edge {
+                side: BOUND,
+                axis: 0,
+            },
+            SearchTask::Edge {
+                side: BOUND,
+                axis: 1,
+            },
+        ];
+        let task_candidates: Vec<(([f64; 2], f64), Option<([f64; 2], f64)>)> = tasks
+            .into_par_iter()
+            .map(
+                |task| -> Result<(([f64; 2], f64), Option<([f64; 2], f64)>)> {
+                    let mut local_terms = Vec::with_capacity(bins.len());
+                    match task {
+                        SearchTask::Flat => {
+                            let x = scipy_bounded_minimize(
+                                |x| score_into([x; 2], &mut local_terms),
+                                -BOUND,
+                                BOUND,
+                                1e-7,
+                                160,
+                            )?;
+                            let cand = [x; 2];
+                            let v = score_into(cand, &mut local_terms);
+                            Ok(((cand, v), None))
+                        }
+                        SearchTask::Simplex(init) => {
+                            let map = |x: [f64; 2]| {
+                                std::array::from_fn(|i| {
+                                    init[i]
+                                        + (x[i] - 1.0) * if init[i] > 0.0 { -10.0 } else { 10.0 }
+                                })
+                            };
+                            let y = nelder_mead_2d(
+                                |x| score_into(map(x), &mut local_terms),
+                                [1.0; 2],
+                                1e-6,
+                                500,
+                            )?;
+                            let cand = map(y.into());
+                            let v = score_into(cand, &mut local_terms);
+                            Ok(((cand, v), None))
+                        }
+                        SearchTask::Edge { side, axis } => {
+                            let edge = |x| if axis == 0 { [side, x] } else { [x, side] };
+                            let x = scipy_bounded_minimize(
+                                |x| score_into(edge(x), &mut local_terms),
+                                -BOUND,
+                                BOUND,
+                                1e-7,
+                                160,
+                            )?;
+                            let c1 = edge(x);
+                            let v1 = score_into(c1, &mut local_terms);
+                            let c2 = edge(-side);
+                            let v2 = score_into(c2, &mut local_terms);
+                            Ok(((c1, v1), Some((c2, v2))))
+                        }
+                    }
+                },
+            )
+            .collect::<Result<Vec<_>>>()?;
+
+        for ((c1, v1), second) in task_candidates {
+            consider(c1, v1);
+            if let Some((c2, v2)) = second {
+                consider(c2, v2);
             }
         }
+    } else {
+        let flat_opt =
+            scipy_bounded_minimize(|x| score_into([x; 2], &mut terms), -BOUND, BOUND, 1e-7, 160)?;
+        let cand = [flat_opt; 2];
+        let v = score_into(cand, &mut terms);
+        consider(cand, v);
     }
     ensure!(value.is_finite(), "nonfinite linear objective");
     let DispersionParameters::Linear {

@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 use crate::scipy_compat::{
-    betabinom_logpmf, betabinom_logpmf_cont, betabinom_logpmf_csv, numpy_sum,
+    betabinom_combiln_csv, betabinom_combiln_csv_both, betabinom_combiln_wide, betabinom_logpmf,
+    betabinom_logpmf_cont, betabinom_logpmf_csv, betabinom_logpmf_precomp,
+    betabinom_logpmf_precomp_cached, betaln_positive, numpy_sum, BetalnSumCache, STABLE_LIMIT,
+    WIDE_DEPTH,
 };
 /// WASP2 Analysis Module - Beta-binomial Allelic Imbalance Detection
 ///
@@ -14,6 +17,8 @@ mod linear_fit;
 #[cfg(feature = "research-linear")]
 use linear_fit::optimize_dispersion_linear;
 use rayon::prelude::*;
+use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 use statrs::distribution::{ChiSquared, ContinuousCDF, Normal};
 use std::collections::{HashMap, HashSet};
 
@@ -110,6 +115,66 @@ impl NumericPolicy {
             Self::OriginalCsv => betabinom_logpmf_csv(k, n, alpha, beta, scalar),
             Self::Wide | Self::Centered | Self::Auto => betabinom_logpmf(k, n, alpha, beta),
         }
+    }
+
+    #[inline]
+    fn combiln(self, k: u32, n: u32, scalar: bool) -> f64 {
+        match self {
+            Self::OriginalCsv => betabinom_combiln_csv(k, n, scalar),
+            Self::Wide | Self::Centered | Self::Auto => betabinom_combiln_wide(k, n),
+        }
+    }
+
+    #[inline]
+    fn combiln_array_and_scalar(self, k: u32, n: u32) -> (f64, f64) {
+        match self {
+            Self::OriginalCsv => betabinom_combiln_csv_both(k, n),
+            Self::Wide | Self::Centered | Self::Auto => {
+                let c = betabinom_combiln_wide(k, n);
+                (c, c)
+            }
+        }
+    }
+
+    #[inline]
+    fn is_wide_zero_n(self) -> bool {
+        !matches!(self, Self::OriginalCsv)
+    }
+
+    #[inline]
+    fn logpmf_precomp(
+        self,
+        k: u32,
+        n: u32,
+        alpha: f64,
+        beta: f64,
+        combiln: f64,
+        betaln_ab: f64,
+    ) -> Result<f64> {
+        betabinom_logpmf_precomp(k, n, alpha, beta, combiln, betaln_ab, self.is_wide_zero_n())
+    }
+
+    #[inline]
+    fn logpmf_precomp_cached(
+        self,
+        k: u32,
+        n: u32,
+        alpha: f64,
+        beta: f64,
+        combiln: f64,
+        betaln_ab: f64,
+        cache: &mut BetalnSumCache,
+    ) -> f64 {
+        betabinom_logpmf_precomp_cached(
+            k,
+            n,
+            alpha,
+            beta,
+            combiln,
+            betaln_ab,
+            self.is_wide_zero_n(),
+            cache,
+        )
     }
 }
 
@@ -289,30 +354,50 @@ fn clamp_rho(rho: f64) -> f64 {
     }
 }
 
+#[derive(Hash, Eq, PartialEq)]
+struct DedupeKeyRef<'a> {
+    chrom: &'a str,
+    pos: u32,
+    ref_allele: Option<&'a str>,
+    alt_allele: Option<&'a str>,
+    region: &'a str,
+    ref_count: u32,
+    alt_count: u32,
+    n: u32,
+    gt: Option<u8>,
+}
+
 /// Deduplicate variants to match Python's `df[keep_cols].drop_duplicates()`.
 ///
 /// Python keeps columns: chrom, pos, ref_count, alt_count, N, region (+ GT if phased)
 /// and removes exact duplicate rows. This ensures parity with Python's behavior.
 fn deduplicate_variants(variants: Vec<VariantCounts>, phased: bool) -> Result<Vec<VariantCounts>> {
-    let mut seen: HashSet<DedupeKey> = HashSet::new();
-    let mut result = Vec::with_capacity(variants.len());
-
-    for v in variants {
-        let key = DedupeKey {
-            chrom: v.chrom.clone(),
-            pos: v.pos,
-            ref_allele: v.ref_allele.clone(),
-            alt_allele: v.alt_allele.clone(),
-            region: v.region.clone(),
-            ref_count: v.ref_count,
-            alt_count: v.alt_count,
-            n: checked_depth(&v)?,
-            gt: if phased { v.gt } else { None },
-        };
-        if seen.insert(key) {
-            result.push(v);
+    let mut keep = vec![false; variants.len()];
+    {
+        let mut seen: FxHashSet<DedupeKeyRef<'_>> =
+            FxHashSet::with_capacity_and_hasher(variants.len(), Default::default());
+        for (idx, v) in variants.iter().enumerate() {
+            let key = DedupeKeyRef {
+                chrom: v.chrom.as_str(),
+                pos: v.pos,
+                ref_allele: v.ref_allele.as_deref(),
+                alt_allele: v.alt_allele.as_deref(),
+                region: v.region.as_str(),
+                ref_count: v.ref_count,
+                alt_count: v.alt_count,
+                n: checked_depth(v)?,
+                gt: if phased { v.gt } else { None },
+            };
+            if seen.insert(key) {
+                keep[idx] = true;
+            }
         }
     }
+    let result = variants
+        .into_iter()
+        .zip(keep)
+        .filter_map(|(v, k)| k.then_some(v))
+        .collect();
     Ok(result)
 }
 
@@ -376,22 +461,27 @@ fn opt_prob_with_policy(
     Ok(-policy.logpmf(k, n, alpha, beta, scalar)?)
 }
 
-/// Calculate beta-binomial log-likelihood for array of counts
-///
-/// Python equivalent: Used in `single_model()` for null/alt likelihood
-fn betabinom_logpmf_sum_with_policy(
-    ref_counts: &[u32],
-    n_array: &[u32],
-    alpha: f64,
-    beta: f64,
+#[inline]
+fn opt_prob_precomp(
+    prob: f64,
+    rho: f64,
+    k: u32,
+    n: u32,
+    combiln: f64,
     policy: NumericPolicy,
 ) -> Result<f64> {
-    let values: Vec<_> = ref_counts
-        .iter()
-        .zip(n_array)
-        .map(|(&k, &n)| policy.logpmf(k, n, alpha, beta, false))
-        .collect::<Result<_>>()?;
-    Ok(numpy_sum(&values))
+    let rho = clamp_rho(rho);
+    let alpha = prob * (1.0 - rho) / rho;
+    let beta = (1.0 - prob) * (1.0 - rho) / rho;
+    if !alpha.is_finite() || !beta.is_finite() || alpha <= 0.0 || beta <= 0.0 {
+        anyhow::bail!("beta-binomial shape parameters must be finite and positive");
+    }
+    let betaln_ab = if alpha + beta < STABLE_LIMIT && f64::from(n) < WIDE_DEPTH {
+        betaln_positive(alpha, beta)
+    } else {
+        0.0
+    };
+    Ok(-policy.logpmf_precomp(k, n, alpha, beta, combiln, betaln_ab)?)
 }
 
 // ============================================================================
@@ -401,29 +491,77 @@ fn betabinom_logpmf_sum_with_policy(
 /// Null likelihood relative to the binomial at p = 1/2. Removing a constant
 /// preserves the optimizer while avoiding system-dependent log-gamma terms.
 /// For t = rho/(1-rho) the two rising factorials use 2t, the total uses t.
-fn null_log_ratio(counts: &[u32], depths: &[u32], max_depth: usize, rho: f64) -> f64 {
+fn null_log_ratio_into(
+    counts: &[u32],
+    depths: &[u32],
+    max_depth: usize,
+    max_allele: usize,
+    rho: f64,
+    allele: &mut Vec<f64>,
+    total: &mut Vec<f64>,
+    terms: &mut Vec<f64>,
+) -> f64 {
     let t = rho / (1.0 - rho);
-    let factors = |step: f64| {
-        let mut prefix = Vec::with_capacity(max_depth + 1);
-        let (mut sum, mut carry) = (0.0, 0.0);
-        prefix.push(sum);
-        for j in 0..max_depth {
-            let y = libm::log1p(step * j as f64) - carry;
-            let next = sum + y;
-            carry = (next - sum) - y;
-            sum = next;
-            prefix.push(sum);
+    let two_t = 2.0 * t;
+
+    // Build total prefix sum; for even j = 2*m, (2*t)*m == t*(2*m) bit-for-bit
+    // in IEEE-754 binary floating point, so reuse the log1p evaluation directly.
+    total.clear();
+    allele.clear();
+    let (mut t_sum, mut t_carry) = (0.0, 0.0);
+    let (mut a_sum, mut a_carry) = (0.0, 0.0);
+    total.push(0.0);
+    allele.push(0.0);
+    for j in 0..max_depth {
+        let lp = libm::log1p(t * j as f64);
+        let y = lp - t_carry;
+        let next = t_sum + y;
+        t_carry = (next - t_sum) - y;
+        t_sum = next;
+        total.push(t_sum);
+
+        if (j & 1) == 0 {
+            let half = j >> 1;
+            if half < max_allele {
+                let ay = lp - a_carry;
+                let anext = a_sum + ay;
+                a_carry = (anext - a_sum) - ay;
+                a_sum = anext;
+                allele.push(a_sum);
+            }
         }
-        prefix
-    };
-    let allele = factors(2.0 * t);
-    let total = factors(t);
-    let terms: Vec<_> = counts
-        .iter()
-        .zip(depths)
-        .map(|(&k, &n)| allele[k as usize] + allele[(n - k) as usize] - total[n as usize])
-        .collect();
-    numpy_sum(&terms)
+    }
+    let done_allele = allele.len().saturating_sub(1);
+    for j in done_allele..max_allele {
+        let y = libm::log1p(two_t * j as f64) - a_carry;
+        let next = a_sum + y;
+        a_carry = (next - a_sum) - y;
+        a_sum = next;
+        allele.push(a_sum);
+    }
+
+    terms.clear();
+    for (&k, &n) in counts.iter().zip(depths) {
+        terms.push(allele[k as usize] + allele[(n - k) as usize] - total[n as usize]);
+    }
+    numpy_sum(terms)
+}
+
+#[cfg(test)]
+fn null_log_ratio(counts: &[u32], depths: &[u32], max_depth: usize, rho: f64) -> f64 {
+    let mut allele = Vec::with_capacity(max_depth + 1);
+    let mut total = Vec::with_capacity(max_depth + 1);
+    let mut terms = Vec::with_capacity(counts.len());
+    null_log_ratio_into(
+        counts,
+        depths,
+        max_depth,
+        max_depth,
+        rho,
+        &mut allele,
+        &mut total,
+        &mut terms,
+    )
 }
 
 /// Optimize dispersion parameter using Brent's method
@@ -431,25 +569,122 @@ fn null_log_ratio(counts: &[u32], depths: &[u32], max_depth: usize, rho: f64) ->
 /// Python equivalent: `minimize_scalar()` in scipy.optimize
 fn optimize_dispersion(ref_counts: &[u32], n_array: &[u32], policy: NumericPolicy) -> Result<f64> {
     if matches!(policy, NumericPolicy::Centered) {
-        let max_depth = n_array.iter().copied().max().unwrap_or_default() as usize;
+        let mut max_depth = 0usize;
+        let mut max_allele = 0usize;
+        for (&k, &n) in ref_counts.iter().zip(n_array) {
+            max_depth = max_depth.max(n as usize);
+            let a = n.saturating_sub(k);
+            max_allele = max_allele.max(k.max(a) as usize);
+        }
         anyhow::ensure!(
             max_depth <= u16::MAX as usize,
             "centered diagnostic supports up to 65535 total votes after pseudocounts"
         );
-        let objective = |rho| -null_log_ratio(ref_counts, n_array, max_depth, clamp_rho(rho));
+        let mut allele = Vec::with_capacity(max_allele + 1);
+        let mut total = Vec::with_capacity(max_depth + 1);
+        let mut terms = Vec::with_capacity(ref_counts.len());
+        let objective = |rho| {
+            -null_log_ratio_into(
+                ref_counts,
+                n_array,
+                max_depth,
+                max_allele,
+                clamp_rho(rho),
+                &mut allele,
+                &mut total,
+                &mut terms,
+            )
+        };
         return scipy_bounded_minimize(objective, 0.0, 1.0, 1e-5, 500);
     }
+
+    // Deduplicate (n, k) pairs sorted by (n, k), precompute shape-independent
+    // combiln once, and scatter unique log-PMFs back into input order before
+    // numpy_sum so both Wide and OriginalCsv remain 0-ULP bit-for-bit identical.
+    let n_obs = ref_counts.len();
+    let mut pair_map: FxHashMap<(u32, u32), u32> =
+        FxHashMap::with_capacity_and_hasher(n_obs.min(16_384), Default::default());
+    let mut unique_keys: Vec<(u32, u32)> = Vec::new();
+    let mut obs_raw_id: Vec<u32> = Vec::with_capacity(n_obs);
+    for (&k, &n) in ref_counts.iter().zip(n_array) {
+        let id = *pair_map.entry((n, k)).or_insert_with(|| {
+            let next = unique_keys.len() as u32;
+            unique_keys.push((n, k));
+            next
+        });
+        obs_raw_id.push(id);
+    }
+
+    let n_unique = unique_keys.len();
+    let mut order: Vec<u32> = (0..n_unique as u32).collect();
+    order.sort_unstable_by_key(|&id| unique_keys[id as usize]);
+    let mut remap = vec![0u32; n_unique];
+    for (sorted_idx, &orig_id) in order.iter().enumerate() {
+        remap[orig_id as usize] = sorted_idx as u32;
+    }
+    for id in &mut obs_raw_id {
+        *id = remap[*id as usize];
+    }
+
+    let unique_bins: Vec<(u32, u32, f64)> = if n_unique >= 1024 {
+        order
+            .par_iter()
+            .map(|&orig_id| {
+                let (n, k) = unique_keys[orig_id as usize];
+                (n, k, policy.combiln(k, n, false))
+            })
+            .collect()
+    } else {
+        order
+            .iter()
+            .map(|&orig_id| {
+                let (n, k) = unique_keys[orig_id as usize];
+                (n, k, policy.combiln(k, n, false))
+            })
+            .collect()
+    };
+
+    let mut bin_ll = vec![0.0_f64; n_unique];
+    let mut values = vec![0.0_f64; n_obs];
+
     // Objective function: negative log-likelihood of null model (prob=0.5)
     let objective = |rho: f64| -> f64 {
         // Clamp rho to prevent division by zero (Issue #228)
         let rho = clamp_rho(rho);
         let alpha = 0.5 * (1.0 - rho) / rho;
-        let beta = 0.5 * (1.0 - rho) / rho;
-
-        match betabinom_logpmf_sum_with_policy(ref_counts, n_array, alpha, beta, policy) {
-            Ok(ll) => -ll, // Return negative for minimization
-            Err(_) => f64::INFINITY,
+        if !alpha.is_finite() || alpha <= 0.0 {
+            return f64::INFINITY;
         }
+        let betaln_aa = if alpha + alpha < STABLE_LIMIT {
+            betaln_positive(alpha, alpha)
+        } else {
+            0.0
+        };
+
+        if n_unique >= 1024 {
+            bin_ll
+                .par_chunks_mut(256)
+                .zip(unique_bins.par_chunks(256))
+                .for_each(|(out_chunk, bin_chunk)| {
+                    let mut cache = BetalnSumCache::default();
+                    for (slot, &(n, k, combiln)) in out_chunk.iter_mut().zip(bin_chunk) {
+                        *slot = policy.logpmf_precomp_cached(
+                            k, n, alpha, alpha, combiln, betaln_aa, &mut cache,
+                        );
+                    }
+                });
+        } else {
+            let mut cache = BetalnSumCache::default();
+            for (slot, &(n, k, combiln)) in bin_ll.iter_mut().zip(&unique_bins) {
+                *slot = policy
+                    .logpmf_precomp_cached(k, n, alpha, alpha, combiln, betaln_aa, &mut cache);
+            }
+        }
+
+        for (slot, &bin_id) in values.iter_mut().zip(&obs_raw_id) {
+            *slot = bin_ll[bin_id as usize];
+        }
+        -numpy_sum(&values)
     };
 
     // Match scipy.optimize.minimize_scalar(method="bounded") used by AHO.
@@ -474,29 +709,86 @@ fn optimize_dispersion_linear(
         anyhow::bail!("cannot fit linear dispersion without observations");
     }
 
+    let n_obs = ref_counts.len();
+    let mut pair_map: FxHashMap<(u32, u32), u32> =
+        FxHashMap::with_capacity_and_hasher(n_obs.min(16_384), Default::default());
+    let mut unique_keys: Vec<(u32, u32)> = Vec::new();
+    let mut obs_raw_id: Vec<u32> = Vec::with_capacity(n_obs);
+    for (&k, &n) in ref_counts.iter().zip(n_array) {
+        let id = *pair_map.entry((n, k)).or_insert_with(|| {
+            let next = unique_keys.len() as u32;
+            unique_keys.push((n, k));
+            next
+        });
+        obs_raw_id.push(id);
+    }
+
+    let n_unique = unique_keys.len();
+    let mut order: Vec<u32> = (0..n_unique as u32).collect();
+    order.sort_unstable_by_key(|&id| unique_keys[id as usize]);
+    let mut remap = vec![0u32; n_unique];
+    for (sorted_idx, &orig_id) in order.iter().enumerate() {
+        remap[orig_id as usize] = sorted_idx as u32;
+    }
+    for id in &mut obs_raw_id {
+        *id = remap[*id as usize];
+    }
+
+    let unique_bins: Vec<(u32, u32, f64)> = order
+        .iter()
+        .map(|&orig_id| {
+            let (n, k) = unique_keys[orig_id as usize];
+            (n, k, policy.combiln(k, n, false))
+        })
+        .collect();
+
+    let mut depth_groups: Vec<(u32, usize, usize)> = Vec::new();
+    let mut start = 0usize;
+    while start < n_unique {
+        let depth = unique_bins[start].0;
+        let mut end = start + 1;
+        while end < n_unique && unique_bins[end].0 == depth {
+            end += 1;
+        }
+        depth_groups.push((depth, start, end));
+        start = end;
+    }
+
+    let mut bin_ll = vec![0.0_f64; n_unique];
+    let mut values = vec![0.0_f64; n_obs];
+
     let objective = |params: [f64; 2]| -> f64 {
         let (d1, d2) = (params[0], params[1]);
         if !d1.is_finite() || !d2.is_finite() {
             return f64::INFINITY;
         }
-        let mut values = Vec::with_capacity(ref_counts.len());
 
-        for (&ref_count, &n) in ref_counts.iter().zip(n_array.iter()) {
+        for &(n, g_start, g_end) in &depth_groups {
             let predictor = d1 + f64::from(n) * d2;
             if predictor.is_nan() {
                 return f64::INFINITY;
             }
             let rho = clamp_rho(expit(predictor.clamp(-10.0, 10.0)));
             let alpha = 0.5 * (1.0 - rho) / rho;
-
-            // Beta-binomial log-pmf with α = β (null: p=0.5)
-            if let Ok(log_pmf) = policy.logpmf(ref_count, n, alpha, alpha, false) {
-                values.push(log_pmf);
-            } else {
+            if !alpha.is_finite() || alpha <= 0.0 {
                 return f64::INFINITY;
+            }
+            let betaln_aa = if alpha + alpha < STABLE_LIMIT && f64::from(n) < WIDE_DEPTH {
+                betaln_positive(alpha, alpha)
+            } else {
+                0.0
+            };
+            let mut cache = BetalnSumCache::default();
+            for idx in g_start..g_end {
+                let (_, k, combiln) = unique_bins[idx];
+                bin_ll[idx] = policy
+                    .logpmf_precomp_cached(k, n, alpha, alpha, combiln, betaln_aa, &mut cache);
             }
         }
 
+        for (slot, &bin_id) in values.iter_mut().zip(&obs_raw_id) {
+            *slot = bin_ll[bin_id as usize];
+        }
         -numpy_sum(&values)
     };
 
@@ -519,22 +811,24 @@ fn optimize_dispersion_linear(
 /// Optimize probability parameter for alternative model
 ///
 /// Python equivalent: `parse_opt()` calling `minimize_scalar(opt_prob, ...)`
-fn optimize_prob(
+fn optimize_prob_precomp(
     ref_counts: &[u32],
     n_array: &[u32],
+    combilns: &[f64],
     disp: f64,
     policy: NumericPolicy,
 ) -> Result<(f64, f64)> {
     // For single SNP, optimize directly
     if ref_counts.len() == 1 {
+        let k = ref_counts[0];
+        let n = n_array[0];
+        let combiln = combilns[0];
         let objective = |prob: f64| -> f64 {
-            opt_prob_with_policy(prob, disp, ref_counts[0], n_array[0], policy, true)
-                .unwrap_or(f64::INFINITY)
+            opt_prob_precomp(prob, disp, k, n, combiln, policy).unwrap_or(f64::INFINITY)
         };
 
         let mu = scipy_bounded_minimize(objective, 0.0, 1.0, 1e-5, 500)?;
-        let k = ref_counts[0];
-        let other = n_array[0] - k;
+        let other = n - k;
         // Concavity gives an upper bound on the improvement over 1/2.
         // Paired terms cancel in the derivative, leaving |k - other|
         // terms of magnitude at most 1/(1/2 + min(k,other)/concentration).
@@ -547,7 +841,7 @@ fn optimize_prob(
         // A tiny gain between two log masses can lose its sign when the
         // masses are evaluated separately. Pair common factors in the
         // likelihood ratio and cap direct summation work at large depths.
-        if bound < 1e-8 && n_array[0] <= 1_000_000 {
+        if bound < 1e-8 && n <= 1_000_000 {
             let (small, large) = (k.min(other), k.max(other));
             let d = if k >= other { mu - 0.5 } else { 0.5 - mu };
             let shift = |i: u32| d / (0.5 + f64::from(i) * factor);
@@ -564,12 +858,23 @@ fn optimize_prob(
         return Ok((alt_ll, mu));
     }
 
-    // For multiple SNPs, sum log-likelihoods
+    // For multiple SNPs, hoist shared rho / alpha / beta / betaln(alpha, beta).
+    let rho = clamp_rho(disp);
     let objective = |prob: f64| -> f64 {
+        let alpha = prob * (1.0 - rho) / rho;
+        let beta = (1.0 - prob) * (1.0 - rho) / rho;
+        if !alpha.is_finite() || !beta.is_finite() || alpha <= 0.0 || beta <= 0.0 {
+            return f64::INFINITY;
+        }
+        let betaln_ab = if alpha + beta < STABLE_LIMIT {
+            betaln_positive(alpha, beta)
+        } else {
+            0.0
+        };
         let mut sum = 0.0;
-        for (k, n) in ref_counts.iter().zip(n_array.iter()) {
-            match opt_prob_with_policy(prob, disp, *k, *n, policy, false) {
-                Ok(nll) => sum += nll,
+        for ((&k, &n), &combiln) in ref_counts.iter().zip(n_array.iter()).zip(combilns.iter()) {
+            match policy.logpmf_precomp(k, n, alpha, beta, combiln, betaln_ab) {
+                Ok(ll) => sum += -ll,
                 Err(_) => return f64::INFINITY,
             }
         }
@@ -603,34 +908,73 @@ fn optimize_prob(
 ///
 /// # Returns
 /// Tuple of (alt_ll, mu) - alternative-model log-likelihood and imbalance proportion
-fn optimize_prob_phased(
+fn optimize_prob_phased_precomp(
     ref_counts: &[u32],
     n_array: &[u32],
+    combilns: &[f64],
     gt_array: &[u8],
     disp: &[f64],
     policy: NumericPolicy,
 ) -> Result<(f64, f64)> {
     // Normalize phase so the first SNP is with respect to ref (matches Python).
     let flip = gt_array.first().is_some_and(|&g| g > 0);
-    let gt_norm: Vec<u8> = gt_array
+    let gt_norm: SmallVec<[u8; 8]> = gt_array
         .iter()
         .map(|&g| if flip { 1 - g } else { g })
         .collect();
+    let uniform_rho = disp.len() <= 1 || disp.iter().all(|&r| r.to_bits() == disp[0].to_bits());
 
     // objective(prob) = Σ opt_prob(|prob - gt_i|, rho_i, ref_i, n_i)
     // rho_i is the per-SNP dispersion (disp[i]) when a per-row slice is supplied,
     // or disp[0] broadcast across all SNPs for the scalar/single case.
     let objective = |prob: f64| -> f64 {
         let mut sum = 0.0;
-        for (i, ((&k, &n), &g)) in ref_counts
+        if uniform_rho {
+            let rho = clamp_rho(disp[0]);
+            let p0 = prob.abs();
+            let a0 = p0 * (1.0 - rho) / rho;
+            let b0 = (1.0 - p0) * (1.0 - rho) / rho;
+            let p1 = (prob - 1.0).abs();
+            let a1 = p1 * (1.0 - rho) / rho;
+            let b1 = (1.0 - p1) * (1.0 - rho) / rho;
+            let mut bl0: Option<f64> = None;
+            let mut bl1: Option<f64> = None;
+            for (((&k, &n), &combiln), &g) in ref_counts
+                .iter()
+                .zip(n_array.iter())
+                .zip(combilns.iter())
+                .zip(gt_norm.iter())
+            {
+                let (alpha, beta, bl_slot) = if g == 0 {
+                    (a0, b0, &mut bl0)
+                } else {
+                    (a1, b1, &mut bl1)
+                };
+                if !alpha.is_finite() || !beta.is_finite() || alpha <= 0.0 || beta <= 0.0 {
+                    return f64::INFINITY;
+                }
+                let betaln_ab = if alpha + beta < STABLE_LIMIT && f64::from(n) < WIDE_DEPTH {
+                    *bl_slot.get_or_insert_with(|| betaln_positive(alpha, beta))
+                } else {
+                    0.0
+                };
+                match policy.logpmf_precomp(k, n, alpha, beta, combiln, betaln_ab) {
+                    Ok(ll) => sum += -ll,
+                    Err(_) => return f64::INFINITY,
+                }
+            }
+            return sum;
+        }
+        for (i, (((&k, &n), &combiln), &g)) in ref_counts
             .iter()
             .zip(n_array.iter())
+            .zip(combilns.iter())
             .zip(gt_norm.iter())
             .enumerate()
         {
             let rho = if disp.len() > 1 { disp[i] } else { disp[0] };
             let phased_prob = (prob - g as f64).abs();
-            match opt_prob_with_policy(phased_prob, rho, k, n, policy, false) {
+            match opt_prob_precomp(phased_prob, rho, k, n, combiln, policy) {
                 Ok(nll) => sum += nll,
                 Err(_) => return f64::INFINITY,
             }
@@ -690,6 +1034,37 @@ fn optimize_prob_unphased_dp_with_policy(
     phase_n: &[u32],
     policy: NumericPolicy,
 ) -> Result<f64> {
+    let first_combiln = policy.combiln(first_ref, first_n, true);
+    let phase_combiln: SmallVec<[f64; 8]> = phase_ref
+        .iter()
+        .zip(phase_n.iter())
+        .map(|(&k, &n)| policy.combiln(k, n, false))
+        .collect();
+    optimize_prob_unphased_dp_precomp(
+        prob,
+        disp,
+        first_ref,
+        first_n,
+        first_combiln,
+        phase_ref,
+        phase_n,
+        &phase_combiln,
+        policy,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn optimize_prob_unphased_dp_precomp(
+    prob: f64,
+    disp: &[f64],
+    first_ref: u32,
+    first_n: u32,
+    first_combiln: f64,
+    phase_ref: &[u32],
+    phase_n: &[u32],
+    phase_combiln: &[f64],
+    policy: NumericPolicy,
+) -> Result<f64> {
     if disp.is_empty() {
         anyhow::bail!("at least one dispersion value is required");
     }
@@ -702,35 +1077,89 @@ fn optimize_prob_unphased_dp_with_policy(
         (disp[0], disp)
     };
 
-    // Average orientations only after the first SNP, as in archived Python.
-    // For each SNP:
-    //   log(0.5 * p1 + 0.5 * p2) = ln(0.5) + logaddexp(ln(p1), ln(p2))
-    let orientation_log_likelihood = |ref_count: u32, n: u32, rho: f64| -> Result<(f64, f64)> {
-        let rho = clamp_rho(rho);
-        let alpha1 = prob * (1.0 - rho) / rho;
-        let beta1 = (1.0 - prob) * (1.0 - rho) / rho;
-        let lp1 = policy.logpmf(ref_count, n, alpha1, beta1, false)?;
-        // Python calls opt_prob(1-prob), recomputing both shape parameters.
-        // Swapping alpha/beta avoids a subtraction and changes last-bit rounding.
-        let opposite_prob = 1.0 - prob;
-        let alpha2 = opposite_prob * (1.0 - rho) / rho;
-        let beta2 = (1.0 - opposite_prob) * (1.0 - rho) / rho;
-        let lp2 = policy.logpmf(ref_count, n, alpha2, beta2, false)?;
-        Ok((lp1, lp2))
-    };
+    let first_rho = clamp_rho(first_disp);
+    let first_alpha = prob * (1.0 - first_rho) / first_rho;
+    let first_beta = (1.0 - prob) * (1.0 - first_rho) / first_rho;
+    if !first_alpha.is_finite()
+        || !first_beta.is_finite()
+        || first_alpha <= 0.0
+        || first_beta <= 0.0
+    {
+        anyhow::bail!("beta-binomial shape parameters must be finite and positive");
+    }
+    let mut cached_rho_bits = first_rho.to_bits();
+    let mut cached_alpha1 = first_alpha;
+    let mut cached_beta1 = first_beta;
+    let mut cached_bl1: Option<f64> = None;
+    let mut cached_alpha2: Option<(f64, f64, Option<f64>)> = None;
 
-    let first_nll = opt_prob_with_policy(prob, first_disp, first_ref, first_n, policy, true)?;
+    let first_bl = if first_alpha + first_beta < STABLE_LIMIT && f64::from(first_n) < WIDE_DEPTH {
+        *cached_bl1.get_or_insert_with(|| betaln_positive(first_alpha, first_beta))
+    } else {
+        0.0
+    };
+    let first_nll = -policy.logpmf_precomp(
+        first_ref,
+        first_n,
+        first_alpha,
+        first_beta,
+        first_combiln,
+        first_bl,
+    )?;
     let mut log_likelihood = -first_nll;
     let mut previous_probability = 1.0;
     let mut product_is_normal = true;
+    let opposite_prob = 1.0 - prob;
 
-    for (i, (&ref_count, &n)) in phase_ref.iter().zip(phase_n.iter()).enumerate() {
-        let rho = if phase_disp.len() > 1 {
+    for (i, ((&ref_count, &n), &combiln)) in phase_ref
+        .iter()
+        .zip(phase_n.iter())
+        .zip(phase_combiln.iter())
+        .enumerate()
+    {
+        let rho = clamp_rho(if phase_disp.len() > 1 {
             phase_disp[i.min(phase_disp.len() - 1)]
         } else {
             phase_disp[0]
+        });
+        let rho_bits = rho.to_bits();
+        if rho_bits != cached_rho_bits {
+            cached_rho_bits = rho_bits;
+            cached_alpha1 = prob * (1.0 - rho) / rho;
+            cached_beta1 = (1.0 - prob) * (1.0 - rho) / rho;
+            cached_bl1 = None;
+            cached_alpha2 = None;
+        }
+        let alpha1 = cached_alpha1;
+        let beta1 = cached_beta1;
+        if !alpha1.is_finite() || !beta1.is_finite() || alpha1 <= 0.0 || beta1 <= 0.0 {
+            anyhow::bail!("beta-binomial shape parameters must be finite and positive");
+        }
+        let bl1 = if alpha1 + beta1 < STABLE_LIMIT && f64::from(n) < WIDE_DEPTH {
+            *cached_bl1.get_or_insert_with(|| betaln_positive(alpha1, beta1))
+        } else {
+            0.0
         };
-        let (lp1, lp2) = orientation_log_likelihood(ref_count, n, rho)?;
+        let lp1 = policy.logpmf_precomp(ref_count, n, alpha1, beta1, combiln, bl1)?;
+
+        // Python calls opt_prob(1-prob), recomputing both shape parameters.
+        // Swapping alpha/beta avoids a subtraction and changes last-bit rounding.
+        let (alpha2, beta2, bl2_slot) = cached_alpha2.get_or_insert_with(|| {
+            let a2 = opposite_prob * (1.0 - rho) / rho;
+            let b2 = (1.0 - opposite_prob) * (1.0 - rho) / rho;
+            (a2, b2, None)
+        });
+        let (alpha2, beta2) = (*alpha2, *beta2);
+        if !alpha2.is_finite() || !beta2.is_finite() || alpha2 <= 0.0 || beta2 <= 0.0 {
+            anyhow::bail!("beta-binomial shape parameters must be finite and positive");
+        }
+        let bl2 = if alpha2 + beta2 < STABLE_LIMIT && f64::from(n) < WIDE_DEPTH {
+            *bl2_slot.get_or_insert_with(|| betaln_positive(alpha2, beta2))
+        } else {
+            0.0
+        };
+        let lp2 = policy.logpmf_precomp(ref_count, n, alpha2, beta2, combiln, bl2)?;
+
         log_likelihood += (0.5_f64).ln() + logaddexp(lp1, lp2);
         if product_is_normal {
             // Preserve the archived sequential probability recurrence when safe.
@@ -771,7 +1200,7 @@ fn logaddexp(a: f64, b: f64) -> f64 {
 /// Bounded Brent minimizer matching SciPy's default scalar-bounded routine.
 fn scipy_bounded_minimize<F>(f: F, x1: f64, x2: f64, xatol: f64, maxfun: usize) -> Result<f64>
 where
-    F: Fn(f64) -> f64,
+    F: FnMut(f64) -> f64,
 {
     scipy_bounded_minimize_traced(f, x1, x2, xatol, maxfun, |_, _, _, _, _| {})
 }
@@ -779,7 +1208,7 @@ where
 /// Diagnostic hook records candidate, objective, updated interval and acceptance.
 /// The regular wrapper supplies an empty hook; no production output is changed.
 fn scipy_bounded_minimize_traced<F, T>(
-    f: F,
+    mut f: F,
     x1: f64,
     x2: f64,
     xatol: f64,
@@ -787,7 +1216,7 @@ fn scipy_bounded_minimize_traced<F, T>(
     mut trace: T,
 ) -> Result<f64>
 where
-    F: Fn(f64) -> f64,
+    F: FnMut(f64) -> f64,
     T: FnMut(f64, f64, f64, f64, bool),
 {
     if !x1.is_finite() || !x2.is_finite() || x1 > x2 {
@@ -887,9 +1316,9 @@ where
 ///
 /// Used for fitting linear dispersion parameters (d1, d2).
 /// Equivalent to scipy's minimize(..., method="Nelder-Mead")
-fn nelder_mead_2d<F>(f: F, x0: [f64; 2], tol: f64, max_iter: usize) -> Result<(f64, f64)>
+fn nelder_mead_2d<F>(mut f: F, x0: [f64; 2], tol: f64, max_iter: usize) -> Result<(f64, f64)>
 where
-    F: Fn([f64; 2]) -> f64,
+    F: FnMut([f64; 2]) -> f64,
 {
     let step = |x: f64| if x == 0.0 { 0.00025 } else { 1.05 * x };
     let mut simplex = [
@@ -1147,6 +1576,323 @@ fn raw_depth(variant: &VariantCounts, pseudocount: u32) -> Result<u32> {
         .ok_or_else(|| anyhow::anyhow!("raw read depth exceeds the supported range"))
 }
 
+/// 6-point Gauss-Legendre nodes and weights on `[0, 1]`.
+const GL6_NODES: [f64; 6] = [
+    0.033_765_242_898_423_99,
+    0.169_395_306_766_867_74,
+    0.380_690_406_958_401_55,
+    0.619_309_593_041_598_5,
+    0.830_604_693_233_132_3,
+    0.966_234_757_101_576,
+];
+const GL6_WEIGHTS: [f64; 6] = [
+    0.085_662_246_189_585_17,
+    0.180_380_786_524_069_3,
+    0.233_956_967_286_345_52,
+    0.233_956_967_286_345_52,
+    0.180_380_786_524_069_3,
+    0.085_662_246_189_585_17,
+];
+
+/// Choose start index `m` in `[start, end]` where `step / (0.5 + m * step - |d|) <= 1 / 30`.
+/// At `u <= 1/30`, the 4-term Euler-Maclaurin remainder (`B_8`) is `< 1e-14`.
+#[inline]
+fn em_split_index(start: u32, end: u32, d_abs: f64, step: f64) -> u32 {
+    const MIN_EM_LEN: u32 = 8;
+    const TARGET_RATIO: f64 = 30.0;
+    if end.saturating_sub(start) < MIN_EM_LEN {
+        return end;
+    }
+    let gap0 = (0.5 - d_abs).max(0.0);
+    // Want 0.5 - |d| + m * step >= TARGET_RATIO * step
+    // => m >= TARGET_RATIO - gap0 / step
+    let needed = if step > 0.0 {
+        let raw = TARGET_RATIO - gap0 / step;
+        if raw <= 0.0 {
+            0u32
+        } else {
+            raw.ceil() as u32
+        }
+    } else {
+        0u32
+    };
+    let m = start.max(needed);
+    if end.saturating_sub(m) < MIN_EM_LEN {
+        end
+    } else {
+        m
+    }
+}
+
+/// Evaluate Euler-Maclaurin odd-derivative correction sum for paired log terms
+/// `g(x) = ln(1 - d^2 / (0.5 + step * x)^2)` at a single endpoint `h = 0.5 + step * x`.
+#[inline]
+fn em_paired_gain_derivs(h: f64, d2: f64, step: f64) -> f64 {
+    let u0 = step / h;
+    let u2 = u0 * u0;
+    let r = d2 / (h * h);
+    let q = 1.0 / (1.0 - r);
+    let q2 = q * q;
+    let q3 = q2 * q;
+    let q5 = q3 * q2;
+    let q7 = q5 * q2;
+
+    let t1 = 2.0 * r * q;
+    let t3 = 2.0 * r * q3 * (6.0 + r * (-3.0 + r));
+    let t5 = 2.0 * r * q5 * (15.0 + r * (-5.0 + r * (10.0 + r * (-5.0 + r))));
+    let t7 =
+        2.0 * r * q7 * (28.0 + r * (14.0 + r * (42.0 + r * (-35.0 + r * (21.0 + r * (-7.0 + r))))));
+
+    let u3 = u0 * u2;
+    let u5 = u3 * u2;
+    let u7 = u5 * u2;
+    (1.0 / 12.0) * u0 * t1 - (1.0 / 360.0) * u3 * t3 + (1.0 / 1260.0) * u5 * t5
+        - (1.0 / 1680.0) * u7 * t7
+}
+
+/// Evaluate Euler-Maclaurin tail `sum_{j=m}^{n-1} ln(1 - d^2 / (0.5 + step * j)^2)`.
+#[inline]
+fn em_paired_gain_tail(m: u32, n: u32, d: f64, step: f64) -> f64 {
+    let d2 = d * d;
+    if d2 == 0.0 {
+        return 0.0;
+    }
+    let len = f64::from(n - m);
+    let hm = 0.5 + f64::from(m) * step;
+    let hn = 0.5 + f64::from(n) * step;
+    let dh = step * len;
+    let d_abs = d.abs();
+
+    let integral = if dh <= 0.2 * (hm - d_abs) {
+        let mut acc = 0.0;
+        for i in 0..6 {
+            let h = hm + dh * GL6_NODES[i];
+            let x = d / h;
+            acc += GL6_WEIGHTS[i] * (-x * x).ln_1p();
+        }
+        len * acc
+    } else {
+        let xn = d / hn;
+        let xm = d / hm;
+        let dh_over_hn = dh / hn;
+        let term1 = len * (-xn * xn).ln_1p();
+        // Overflow-safe factorization of d^2 * dh * (hn + hm) / (hn^2 * (hm^2 - d^2))
+        let arg2 = (xm * xm / (1.0 - xm * xm)) * dh_over_hn * (1.0 + hm / hn);
+        let term2 = (hm / step) * arg2.ln_1p();
+        // Overflow-safe factorization of d * dh / (hn * hm - d^2)
+        let arg3 = (xm * dh_over_hn) / (1.0 - xm * xn);
+        let term3 = -(2.0 * d / step) * arg3.atanh();
+        term1 + term2 + term3
+    };
+
+    let xm = d / hm;
+    let xn = d / hn;
+    let gm = (-xm * xm).ln_1p();
+    let gn = (-xn * xn).ln_1p();
+    let endpoint = -0.5 * (gn - gm);
+    let derivs = em_paired_gain_derivs(hn, d2, step) - em_paired_gain_derivs(hm, d2, step);
+    integral + endpoint + derivs
+}
+
+/// Evaluate Euler-Maclaurin odd-derivative correction sum for extra log terms
+/// `f(x) = ln(1 + signed_d / (0.5 + step * x))` at `h = 0.5 + step * x`.
+#[inline]
+fn em_extra_gain_derivs(h: f64, signed_d: f64, step: f64) -> f64 {
+    let u0 = step / h;
+    let u2 = u0 * u0;
+    let w = signed_d / h;
+    let p = 1.0 / (1.0 + w);
+    let p2 = p * p;
+    let p3 = p2 * p;
+    let p5 = p3 * p2;
+    let p7 = p5 * p2;
+
+    let t1 = -w * p;
+    let t3 = -w * p3 * (3.0 + w * (3.0 + w));
+    let t5 = -w * p5 * (5.0 + w * (10.0 + w * (10.0 + w * (5.0 + w))));
+    let t7 = -w * p7 * (7.0 + w * (21.0 + w * (35.0 + w * (35.0 + w * (21.0 + w * (7.0 + w))))));
+
+    let u3 = u0 * u2;
+    let u5 = u3 * u2;
+    let u7 = u5 * u2;
+    (1.0 / 12.0) * u0 * t1 - (1.0 / 360.0) * u3 * t3 + (1.0 / 1260.0) * u5 * t5
+        - (1.0 / 1680.0) * u7 * t7
+}
+
+/// Evaluate Euler-Maclaurin tail `sum_{j=m}^{n-1} ln(1 + signed_d / (0.5 + step * j))`.
+#[inline]
+fn em_extra_gain_tail(m: u32, n: u32, signed_d: f64, step: f64) -> f64 {
+    if signed_d == 0.0 {
+        return 0.0;
+    }
+    let len = f64::from(n - m);
+    let hm = 0.5 + f64::from(m) * step;
+    let hn = 0.5 + f64::from(n) * step;
+    let dh = step * len;
+
+    let integral = if dh <= 0.2 * (hm - signed_d.abs()) {
+        let mut acc = 0.0;
+        for i in 0..6 {
+            let h = hm + dh * GL6_NODES[i];
+            acc += GL6_WEIGHTS[i] * (signed_d / h).ln_1p();
+        }
+        len * acc
+    } else {
+        let term1 = len * (signed_d / hn).ln_1p();
+        let term2 = (hm / step) * (-(signed_d / (hm + signed_d)) * (dh / hn)).ln_1p();
+        let term3 = (signed_d / step) * (dh / (hm + signed_d)).ln_1p();
+        term1 + term2 + term3
+    };
+
+    let fm = (signed_d / hm).ln_1p();
+    let fn_ = (signed_d / hn).ln_1p();
+    let endpoint = -0.5 * (fn_ - fm);
+    let derivs =
+        em_extra_gain_derivs(hn, signed_d, step) - em_extra_gain_derivs(hm, signed_d, step);
+    integral + endpoint + derivs
+}
+
+/// Evaluate Euler-Maclaurin odd-derivative terms for paired score & info at `h`.
+/// Uses dimensionless `u_p = step / (h + d)` and `u_m = step / (h - d)` (`<= 1/30`)
+/// to avoid intermediate overflow/underflow for arbitrary `step`.
+#[inline]
+fn em_paired_score_derivs(h: f64, d: f64, step: f64) -> (f64, f64) {
+    let inv_p = 1.0 / (h + d);
+    let inv_m = 1.0 / (h - d);
+    let up = step * inv_p;
+    let um = step * inv_m;
+    let up2 = up * up;
+    let um2 = um * um;
+    let up3 = up2 * up;
+    let um3 = um2 * um;
+    let up4 = up2 * up2;
+    let um4 = um2 * um2;
+    let up5 = up4 * up;
+    let um5 = um4 * um;
+    let up7 = up5 * up2;
+    let um7 = um5 * um2;
+
+    // Score: -B_{2r}/(2r) * (up^{2r-1}/(h+d) - um^{2r-1}/(h-d))
+    // Use factored cancellation-free difference for r = 1..4 via
+    // up^k * inv_p - um^k * inv_m = (up^{k+1} - um^{k+1}) / step, with
+    // up - um = -2*d*step / ((h+d)*(h-d)).
+    let inv_z = inv_p * inv_m;
+    let base_diff2 = -4.0 * (h * inv_z) * (d * inv_z) * step; // = s*(inv_p^2 - inv_m^2)
+    let diff4 = base_diff2 * (up2 + um2);
+    let diff6 = base_diff2 * (up4 + up2 * um2 + um4);
+    let diff8 = diff4 * (up4 + um4);
+
+    let ds = -(1.0 / 12.0) * base_diff2 + (1.0 / 120.0) * diff4 - (1.0 / 252.0) * diff6
+        + (1.0 / 240.0) * diff8;
+
+    // Info: -B_{2r} * (up^{2r-1} * inv_p^2 + um^{2r-1} * inv_m^2)
+    let ip2 = inv_p * inv_p;
+    let im2 = inv_m * inv_m;
+    let di = -(1.0 / 6.0) * (up * ip2 + um * im2) + (1.0 / 30.0) * (up3 * ip2 + um3 * im2)
+        - (1.0 / 42.0) * (up5 * ip2 + um5 * im2)
+        + (1.0 / 30.0) * (up7 * ip2 + um7 * im2);
+
+    (ds, di)
+}
+
+#[inline]
+fn em_paired_score_tail(m: u32, n: u32, d: f64, step: f64) -> (f64, f64) {
+    let len = f64::from(n - m);
+    let hm = 0.5 + f64::from(m) * step;
+    let hn = 0.5 + f64::from(n) * step;
+    let dh = step * len;
+
+    let int_s = if d == 0.0 {
+        0.0
+    } else if dh <= 0.2 * (hm - d.abs()) {
+        let mut acc = 0.0;
+        for i in 0..6 {
+            let h = hm + dh * GL6_NODES[i];
+            acc += GL6_WEIGHTS[i] * (-2.0 * d / ((h - d) * (h + d)));
+        }
+        len * acc
+    } else {
+        let xm = d / hm;
+        let xn = d / hn;
+        let arg = (xm * (dh / hn)) / (1.0 - xm * xn);
+        -(2.0 / step) * arg.atanh()
+    };
+
+    let inv_pm = 1.0 / (hm + d);
+    let inv_mm = 1.0 / (hm - d);
+    let inv_pn = 1.0 / (hn + d);
+    let inv_mn = 1.0 / (hn - d);
+    let int_i = len * (inv_pm * inv_pn + inv_mm * inv_mn);
+
+    let inv_zm = inv_pm * inv_mm;
+    let inv_zn = inv_pn * inv_mn;
+    let sm = -2.0 * d * inv_zm;
+    let sn = -2.0 * d * inv_zn;
+    let im = inv_pm * inv_pm + inv_mm * inv_mm;
+    let in_ = inv_pn * inv_pn + inv_mn * inv_mn;
+
+    let (dsm, dim) = em_paired_score_derivs(hm, d, step);
+    let (dsn, din) = em_paired_score_derivs(hn, d, step);
+
+    (
+        int_s - 0.5 * (sn - sm) + (dsn - dsm),
+        int_i - 0.5 * (in_ - im) + (din - dim),
+    )
+}
+
+#[inline]
+fn em_extra_score_derivs(h: f64, signed_d: f64, orientation: f64, step: f64) -> (f64, f64) {
+    let inv = 1.0 / (h + signed_d);
+    let inv2 = inv * inv;
+    let u = step * inv;
+    let u2 = u * u;
+    let u3 = u2 * u;
+    let u5 = u3 * u2;
+    let u7 = u5 * u2;
+
+    let ds = orientation
+        * inv
+        * (-(1.0 / 12.0) * u + (1.0 / 120.0) * u3 - (1.0 / 252.0) * u5 + (1.0 / 240.0) * u7);
+    let di = inv2 * (-(1.0 / 6.0) * u + (1.0 / 30.0) * u3 - (1.0 / 42.0) * u5 + (1.0 / 30.0) * u7);
+    (ds, di)
+}
+
+#[inline]
+fn em_extra_score_tail(m: u32, n: u32, d: f64, orientation: f64, step: f64) -> (f64, f64) {
+    let len = f64::from(n - m);
+    let hm = 0.5 + f64::from(m) * step;
+    let hn = 0.5 + f64::from(n) * step;
+    let dh = step * len;
+    let signed_d = orientation * d;
+    let dm = hm + signed_d;
+    let dn = hn + signed_d;
+
+    let int_s = if dh <= 0.2 * (hm - d.abs()) {
+        let mut acc = 0.0;
+        for i in 0..6 {
+            let h = hm + dh * GL6_NODES[i];
+            acc += GL6_WEIGHTS[i] * (orientation / (h + signed_d));
+        }
+        len * acc
+    } else {
+        (orientation / step) * (dh / dm).ln_1p()
+    };
+    let int_i = len / (dm * dn);
+
+    let sm = orientation / dm;
+    let sn = orientation / dn;
+    let im = 1.0 / (dm * dm);
+    let in_ = 1.0 / (dn * dn);
+
+    let (dsm, dim) = em_extra_score_derivs(hm, signed_d, orientation, step);
+    let (dsn, din) = em_extra_score_derivs(hn, signed_d, orientation, step);
+
+    (
+        int_s - 0.5 * (sn - sm) + (dsn - dsm),
+        int_i - 0.5 * (in_ - im) + (din - dim),
+    )
+}
+
 /// Centered log likelihood for integer beta-binomial observations.
 /// Pair shared rising factors around mu = 1/2 before taking logarithms.
 /// The ratio cancels both the binomial coefficient and shape-sum factors.
@@ -1159,31 +1905,128 @@ struct Contrast {
 }
 
 impl Contrast {
-    fn gain(&self, d: f64) -> f64 {
-        let mut gain = 0.;
+    #[inline]
+    fn gain_with_paired(&self, d: f64) -> (f64, f64) {
+        let mut paired = 0.0;
         for j in 0..self.paired {
+            let x = d / (0.5 + f64::from(j) * self.step);
+            paired += (-x * x).ln_1p();
+        }
+        let mut gain = paired;
+        let signed_d = self.orientation * d;
+        for j in self.paired..self.larger {
+            gain += (signed_d / (0.5 + f64::from(j) * self.step)).ln_1p();
+        }
+        (gain, paired)
+    }
+
+    fn gain(&self, d: f64) -> f64 {
+        self.gain_with_paired(d).0
+    }
+
+    /// Evaluate `(self.gain(d), self.gain(-d), paired_sum)` while computing the
+    /// even paired sum `0..self.paired` only once (0-ULP identical to calling
+    /// `self.gain(d)` and `self.gain(-d)` separately).
+    #[inline]
+    fn gain_pair_with_paired(&self, d: f64) -> (f64, f64, f64) {
+        let mut paired = 0.0;
+        for j in 0..self.paired {
+            let x = d / (0.5 + f64::from(j) * self.step);
+            paired += (-x * x).ln_1p();
+        }
+        let mut a = paired;
+        let mut b = paired;
+        let signed_d = self.orientation * d;
+        for j in self.paired..self.larger {
+            let u = signed_d / (0.5 + f64::from(j) * self.step);
+            a += u.ln_1p();
+            b += (-u).ln_1p();
+        }
+        (a, b, paired)
+    }
+
+    /// Fast O(1) Euler-Maclaurin paired sum (`< 1e-14` error) for grid screening
+    /// and provable upper-bound pruning.
+    #[inline]
+    fn paired_gain_em(&self, d: f64) -> f64 {
+        let split = em_split_index(0, self.paired, d.abs(), self.step);
+        let mut gain = 0.0;
+        for j in 0..split {
             let x = d / (0.5 + f64::from(j) * self.step);
             gain += (-x * x).ln_1p();
         }
-        for j in self.paired..self.larger {
-            gain += (self.orientation * d / (0.5 + f64::from(j) * self.step)).ln_1p();
+        if split < self.paired {
+            gain += em_paired_gain_tail(split, self.paired, d, self.step);
         }
         gain
     }
 
-    fn score(&self, d: f64) -> (f64, f64) {
-        let (mut s, mut info) = (0., 0.);
-        for j in 0..self.paired {
-            let h = 0.5 + f64::from(j) * self.step;
-            let z = (h - d) * (h + d);
-            s -= 2. * d / z;
-            info += 2. * (h * h + d * d) / (z * z);
+    #[inline]
+    fn extra_gain_em(&self, signed_d: f64) -> f64 {
+        let split = em_split_index(self.paired, self.larger, signed_d.abs(), self.step);
+        let mut gain = 0.0;
+        for j in self.paired..split {
+            gain += (signed_d / (0.5 + f64::from(j) * self.step)).ln_1p();
         }
-        for j in self.paired..self.larger {
+        if split < self.larger {
+            gain += em_extra_gain_tail(split, self.larger, signed_d, self.step);
+        }
+        gain
+    }
+
+    #[inline]
+    fn gain_em_with_paired(&self, d: f64) -> (f64, f64) {
+        let paired = self.paired_gain_em(d);
+        (paired + self.extra_gain_em(self.orientation * d), paired)
+    }
+
+    #[inline]
+    fn gain_pair_em_with_paired(&self, d: f64) -> (f64, f64, f64) {
+        let paired = self.paired_gain_em(d);
+        let signed_d = self.orientation * d;
+        let split = em_split_index(self.paired, self.larger, d.abs(), self.step);
+        let (mut pos, mut neg) = (0.0, 0.0);
+        for j in self.paired..split {
+            let u = signed_d / (0.5 + f64::from(j) * self.step);
+            pos += u.ln_1p();
+            neg += (-u).ln_1p();
+        }
+        if split < self.larger {
+            pos += em_extra_gain_tail(split, self.larger, signed_d, self.step);
+            neg += em_extra_gain_tail(split, self.larger, -signed_d, self.step);
+        }
+        (paired + pos, paired + neg, paired)
+    }
+
+    fn score(&self, d: f64) -> (f64, f64) {
+        let d_abs = d.abs();
+        let (mut s, mut info) = (0.0, 0.0);
+        let p_split = em_split_index(0, self.paired, d_abs, self.step);
+        let d2 = d * d;
+        for j in 0..p_split {
             let h = 0.5 + f64::from(j) * self.step;
-            let x = 1. / (h + self.orientation * d);
+            let inv_z = 1.0 / ((h - d) * (h + d));
+            s -= 2.0 * d * inv_z;
+            info += 2.0 * (h * h + d2) * (inv_z * inv_z);
+        }
+        if p_split < self.paired {
+            let (ts, ti) = em_paired_score_tail(p_split, self.paired, d, self.step);
+            s += ts;
+            info += ti;
+        }
+        let e_split = em_split_index(self.paired, self.larger, d_abs, self.step);
+        let signed_d = self.orientation * d;
+        for j in self.paired..e_split {
+            let h = 0.5 + f64::from(j) * self.step;
+            let x = 1.0 / (h + signed_d);
             s += self.orientation * x;
             info += x * x;
+        }
+        if e_split < self.larger {
+            let (ts, ti) =
+                em_extra_score_tail(e_split, self.larger, d, self.orientation, self.step);
+            s += ts;
+            info += ti;
         }
         (s, info)
     }
@@ -1199,7 +2042,7 @@ fn centered_fit(
         depths.iter().map(|&x| u64::from(x)).sum::<u64>() <= 65535,
         "centered diagnostic supports up to 65535 total votes after pseudocounts"
     );
-    let mut rows = Vec::with_capacity(counts.len());
+    let mut rows: SmallVec<[Contrast; 8]> = SmallVec::with_capacity(counts.len());
     for (i, &k) in counts.iter().enumerate() {
         let a = depths[i] - k;
         anyhow::ensure!(
@@ -1215,7 +2058,9 @@ fn centered_fit(
             step: r / (1. - r),
         });
     }
-    let (gain, d) = if phase.is_some() || rows.len() == 1 {
+    let (gain, d) = if rows.len() == 1 && rows[0].paired == rows[0].larger {
+        (0.0, 0.0)
+    } else if phase.is_some() || rows.len() == 1 {
         // Strictly concave with positive counts. Safeguard the Newton step.
         let (mut low, mut high, mut d) = (-0.5, 0.5, 0.);
         for _ in 0..64 {
@@ -1245,12 +2090,11 @@ fn centered_fit(
     } else {
         // The first marker sets the reference orientation. Other markers
         // keep the two orientations with equal prior mass.
-        let gain = |radius: f64| {
+        let gain_exact = |radius: f64| {
             let d = radius * rows[0].orientation;
             let mut sum = rows[0].gain(d);
             for row in &rows[1..] {
-                let a = row.gain(d);
-                let b = row.gain(-d);
+                let (a, b, _) = row.gain_pair_with_paired(d);
                 let z = 0.5 * (a - b).abs();
                 let log_cosh = if z < 20. {
                     (2. * (0.5 * z).sinh().powi(2)).ln_1p()
@@ -1261,34 +2105,66 @@ fn centered_fit(
             }
             sum
         };
+        let gain_grid_em = |radius: f64| -> (f64, f64) {
+            let d = radius * rows[0].orientation;
+            let (mut sum, mut paired_sum) = rows[0].gain_em_with_paired(d);
+            for row in &rows[1..] {
+                let (a, b, p) = row.gain_pair_em_with_paired(d);
+                paired_sum += p;
+                let z = 0.5 * (a - b).abs();
+                let log_cosh = if z < 20. {
+                    (2. * (0.5 * z).sinh().powi(2)).ln_1p()
+                } else {
+                    z + (-2. * z).exp().ln_1p() - std::f64::consts::LN_2
+                };
+                sum += 0.5 * (a + b) + log_cosh;
+            }
+            (sum, paired_sum)
+        };
+        // Exact upper bound on the positive extra terms across all z in [0, 0.5]:
+        // paired terms are strictly decreasing in radius while extra terms are
+        // bounded above by sum_{j=paired}^{larger-1} ln(1 + 0.5 / h_j).
+        let extra_upper_half: f64 = rows.iter().map(|r| r.extra_gain_em(0.5)).sum();
+
         // Refine candidate maxima separately. Mixture objectives can have
         // several stationary points. Always include the balanced null.
         let mut best = (0., 0.);
         let step = 0.5 / 64.;
         let mut before = f64::NEG_INFINITY;
-        let mut here = gain(0.);
+        let mut here = 0.0;
+        let mut here_paired = 0.0;
         for i in 0..=64 {
             let x = f64::from(i) * step;
-            let next = if i >= 63 {
-                f64::NEG_INFINITY
+            let (next, next_paired) = if i >= 63 {
+                (f64::NEG_INFINITY, f64::NEG_INFINITY)
             } else {
-                gain(x + step)
+                gain_grid_em(x + step)
             };
-            if i == 64 || (before <= here && here >= next) {
+            // Screen grid local maxima with a generous margin for the < 1e-14
+            // Euler-Maclaurin approximation; refine candidate brackets with the
+            // exact 0-ULP objective so Brent converges identically to baseline.
+            if i == 64 || (before <= here + 1e-10 && here + 1e-10 >= next) {
                 let radius = scipy_bounded_minimize(
-                    |z| -gain(z),
+                    |z| -gain_exact(z),
                     (x - step).max(0.),
                     (x + step).min(0.5),
                     1e-13,
                     500,
                 )?;
-                let v = gain(radius);
+                let v = gain_exact(radius);
                 if v > best.0 {
                     best = (v, radius * rows[0].orientation);
                 }
             }
+            // Provable branch-and-bound pruning: for every z in [x, 0.5],
+            // gain(z) <= here_paired + extra_upper_half. Every subsequent
+            // iteration k >= i + 1 searches strictly within [x, 0.5].
+            if here_paired + extra_upper_half < best.0 - 1e-6 {
+                break;
+            }
             before = here;
             here = next;
+            here_paired = next_paired;
         }
         best
     };
@@ -1325,49 +2201,101 @@ fn test_fixed_dispersion(
         .map(|&depth| parameters.rho_at_depth(depth))
         .collect();
 
-    let mut region_map: HashMap<String, Vec<usize>> = HashMap::new();
+    let mut region_map: FxHashMap<&str, SmallVec<[usize; 4]>> =
+        FxHashMap::with_capacity_and_hasher(variants.len(), Default::default());
     for (i, variant) in variants.iter().enumerate() {
         region_map
-            .entry(variant.region.clone())
+            .entry(variant.region.as_str())
             .or_default()
             .push(i);
     }
 
-    for (region, indices) in &region_map {
+    for (&region, indices) in &region_map {
         checked_region_sum(indices.iter().map(|&i| n_array[i]), region)?;
     }
 
+    let regions: Vec<(&str, SmallVec<[usize; 4]>)> = region_map.into_iter().collect();
+    let chi2 = ChiSquared::new(1.0).context("Failed to create chi-squared distribution")?;
+    let single_null_precomp: Option<(f64, f64)> = match parameters {
+        DispersionParameters::Single { rho } => {
+            let r = clamp_rho(rho);
+            let alpha = 0.5 * (1.0 - r) / r;
+            let betaln_aa = if alpha.is_finite() && alpha > 0.0 && alpha + alpha < STABLE_LIMIT {
+                betaln_positive(alpha, alpha)
+            } else {
+                0.0
+            };
+            Some((alpha, betaln_aa))
+        }
+        DispersionParameters::Linear { .. } => None,
+    };
+
     eprintln!(
         "Optimizing imbalance likelihood for {} regions...",
-        region_map.len()
+        regions.len()
     );
 
-    let results: Result<Vec<_>> = region_map
+    let results: Result<Vec<_>> = regions
         .par_iter()
         .map(|(region, indices)| -> Result<ImbalanceResult> {
-            let region_ref: Vec<u32> = indices.iter().map(|&i| ref_counts[i]).collect();
-            let region_n: Vec<u32> = indices.iter().map(|&i| n_array[i]).collect();
-            let region_rho: Vec<f64> = indices.iter().map(|&i| rho_array[i]).collect();
+            let len = indices.len();
+            let mut region_ref: SmallVec<[u32; 8]> = SmallVec::with_capacity(len);
+            let mut region_n: SmallVec<[u32; 8]> = SmallVec::with_capacity(len);
+            let mut region_rho: SmallVec<[f64; 8]> = SmallVec::with_capacity(len);
+            let mut region_combiln_arr: SmallVec<[f64; 8]> = SmallVec::with_capacity(len);
+            let mut first_combiln_scalar = 0.0_f64;
+
+            for (pos_idx, &i) in indices.iter().enumerate() {
+                let k = ref_counts[i];
+                let n = n_array[i];
+                region_ref.push(k);
+                region_n.push(n);
+                region_rho.push(rho_array[i]);
+                if pos_idx == 0 {
+                    let (arr, scl) = policy.combiln_array_and_scalar(k, n);
+                    region_combiln_arr.push(arr);
+                    first_combiln_scalar = scl;
+                } else {
+                    region_combiln_arr.push(policy.combiln(k, n, false));
+                }
+            }
 
             let mut null_ll = 0.0;
-            for ((&ref_count, &n), &rho) in region_ref
-                .iter()
-                .zip(region_n.iter())
-                .zip(region_rho.iter())
-            {
-                let alpha = 0.5 * (1.0 - rho) / rho;
-                null_ll += policy.logpmf(ref_count, n, alpha, alpha, false)?;
+            if let Some((alpha, betaln_aa)) = single_null_precomp {
+                for ((&ref_count, &n), &combiln) in region_ref
+                    .iter()
+                    .zip(region_n.iter())
+                    .zip(region_combiln_arr.iter())
+                {
+                    null_ll +=
+                        policy.logpmf_precomp(ref_count, n, alpha, alpha, combiln, betaln_aa)?;
+                }
+            } else {
+                for (((&ref_count, &n), &rho), &combiln) in region_ref
+                    .iter()
+                    .zip(region_n.iter())
+                    .zip(region_rho.iter())
+                    .zip(region_combiln_arr.iter())
+                {
+                    let alpha = 0.5 * (1.0 - rho) / rho;
+                    let betaln_aa = if alpha.is_finite()
+                        && alpha > 0.0
+                        && alpha + alpha < STABLE_LIMIT
+                        && f64::from(n) < WIDE_DEPTH
+                    {
+                        betaln_positive(alpha, alpha)
+                    } else {
+                        0.0
+                    };
+                    null_ll +=
+                        policy.logpmf_precomp(ref_count, n, alpha, alpha, combiln, betaln_aa)?;
+                }
             }
 
             let all_gt = indices.iter().all(|&i| variants[i].gt.is_some());
             let (alt_ll, mu, lrt) = if policy == NumericPolicy::Centered {
-                let phase = if phased && all_gt {
-                    Some(
-                        indices
-                            .iter()
-                            .map(|&i| variants[i].gt.unwrap())
-                            .collect::<Vec<_>>(),
-                    )
+                let phase: Option<SmallVec<[u8; 8]>> = if phased && all_gt {
+                    Some(indices.iter().map(|&i| variants[i].gt.unwrap()).collect())
                 } else {
                     None
                 };
@@ -1375,25 +2303,35 @@ fn test_fixed_dispersion(
                     centered_fit(&region_ref, &region_n, &region_rho, phase.as_deref())?;
                 (null_ll + gain, mu, 2. * gain)
             } else {
-                let (alt_ll, mu) = if phased && indices.len() > 1 && all_gt {
-                    let region_gt: Vec<u8> = indices
+                let (alt_ll, mu) = if phased && len > 1 && all_gt {
+                    let region_gt: SmallVec<[u8; 8]> = indices
                         .iter()
                         .map(|&i| variants[i].gt.expect("gt present (checked by all_gt)"))
                         .collect();
-                    optimize_prob_phased(&region_ref, &region_n, &region_gt, &region_rho, policy)?
-                } else if indices.len() > 1 {
+                    optimize_prob_phased_precomp(
+                        &region_ref,
+                        &region_n,
+                        &region_combiln_arr,
+                        &region_gt,
+                        &region_rho,
+                        policy,
+                    )?
+                } else if len > 1 {
                     let first_ref = region_ref[0];
                     let first_n = region_n[0];
                     let phase_ref = &region_ref[1..];
                     let phase_n = &region_n[1..];
+                    let phase_combiln = &region_combiln_arr[1..];
                     let objective = |prob: f64| -> f64 {
-                        optimize_prob_unphased_dp_with_policy(
+                        optimize_prob_unphased_dp_precomp(
                             prob,
                             &region_rho,
                             first_ref,
                             first_n,
+                            first_combiln_scalar,
                             phase_ref,
                             phase_n,
+                            phase_combiln,
                             policy,
                         )
                         .unwrap_or(f64::INFINITY)
@@ -1403,12 +2341,17 @@ fn test_fixed_dispersion(
                     let alt_ll = -objective(mu);
                     (alt_ll, mu)
                 } else {
-                    optimize_prob(&region_ref, &region_n, region_rho[0], policy)?
+                    optimize_prob_precomp(
+                        &region_ref,
+                        &region_n,
+                        &[first_combiln_scalar],
+                        region_rho[0],
+                        policy,
+                    )?
                 };
 
                 (alt_ll, mu, (-2.0 * (null_ll - alt_ll)).max(0.0))
             };
-            let chi2 = ChiSquared::new(1.0).context("Failed to create chi-squared distribution")?;
             let pval = chi2.sf(lrt);
 
             let total_ref = checked_region_sum(region_ref.iter().copied(), region)?;
@@ -1417,11 +2360,11 @@ fn test_fixed_dispersion(
             let total_n = checked_region_sum([total_ref, total_alt].into_iter(), region)?;
 
             Ok(ImbalanceResult {
-                region: region.clone(),
+                region: (*region).to_string(),
                 ref_count: total_ref,
                 alt_count: total_alt,
                 n: total_n,
-                snp_count: indices.len(),
+                snp_count: len,
                 null_ll,
                 alt_ll,
                 mu,
@@ -1455,7 +2398,8 @@ fn centered_applicable(method: AnalysisMethod, variants: &[VariantCounts]) -> bo
     if method != AnalysisMethod::Single {
         return false;
     }
-    let mut region_depths: HashMap<&str, u64> = HashMap::new();
+    let mut region_depths: FxHashMap<&str, u64> =
+        FxHashMap::with_capacity_and_hasher(variants.len(), Default::default());
     for v in variants {
         if v.ref_count == 0 || v.alt_count == 0 {
             return false;
@@ -3122,5 +4066,97 @@ mod tests {
             },
         )
         .is_err());
+    }
+
+    #[test]
+    fn contrast_euler_maclaurin_matches_direct_sum_across_extremes() {
+        let direct_gain = |c: &Contrast, d: f64| -> f64 {
+            let mut g = 0.0;
+            for j in 0..c.paired {
+                let x = d / (0.5 + f64::from(j) * c.step);
+                g += (-x * x).ln_1p();
+            }
+            for j in c.paired..c.larger {
+                g += (c.orientation * d / (0.5 + f64::from(j) * c.step)).ln_1p();
+            }
+            g
+        };
+        let direct_score = |c: &Contrast, d: f64| -> (f64, f64) {
+            let (mut s, mut info) = (0.0, 0.0);
+            for j in 0..c.paired {
+                let h = 0.5 + f64::from(j) * c.step;
+                let z = (h - d) * (h + d);
+                s -= 2.0 * d / z;
+                info += 2.0 * (h * h + d * d) / (z * z);
+            }
+            for j in c.paired..c.larger {
+                let h = 0.5 + f64::from(j) * c.step;
+                let x = 1.0 / (h + c.orientation * d);
+                s += c.orientation * x;
+                info += x * x;
+            }
+            (s, info)
+        };
+
+        let rhos = [
+            1e-10,
+            1e-6,
+            1e-3,
+            0.018,
+            0.2,
+            0.5,
+            0.99,
+            1.0 - 1e-10,
+            1.0 - 1e-14,
+        ];
+        let ds = [0.0, 1e-12, 1e-6, 0.01, 0.2, 0.45, 0.499, -0.35, -0.499];
+        let shapes = [(1, 200), (50, 50), (50, 200), (500, 1200), (2000, 4500)];
+
+        for &rho in &rhos {
+            let r = clamp_rho(rho);
+            let step = r / (1.0 - r);
+            for &(paired, larger) in &shapes {
+                for &orientation in &[1.0, -1.0] {
+                    let c = Contrast {
+                        paired,
+                        larger,
+                        orientation,
+                        step,
+                    };
+                    for &d in &ds {
+                        let ref_g = direct_gain(&c, d);
+                        let ref_gn = direct_gain(&c, -d);
+                        let (em_g, _) = c.gain_em_with_paired(d);
+                        let (em_a, em_b, _) = c.gain_pair_em_with_paired(d);
+                        let (ex_a, ex_b, _) = c.gain_pair_with_paired(d);
+                        assert_eq!(ex_a.to_bits(), ref_g.to_bits());
+                        assert_eq!(ex_b.to_bits(), ref_gn.to_bits());
+                        let tol_g = 1e-12 * ref_g.abs().max(1.0);
+                        assert!(
+                            (em_g - ref_g).abs() <= tol_g,
+                            "gain_em mismatch rho={rho} d={d} p={paired} l={larger}: em={em_g} ref={ref_g}"
+                        );
+                        assert!(
+                            (em_a - ref_g).abs() <= tol_g
+                                && (em_b - ref_gn).abs() <= 1e-12 * ref_gn.abs().max(1.0),
+                            "gain_pair_em mismatch rho={rho} d={d}"
+                        );
+
+                        let (ref_s, ref_i) = direct_score(&c, d);
+                        let (got_s, got_i) = c.score(d);
+                        let tol_s = 1e-12 * ref_s.abs().max(1.0);
+                        let tol_i = 1e-12 * ref_i.abs().max(1.0);
+                        assert!(
+                            (got_s - ref_s).abs() <= tol_s,
+                            "score mismatch rho={rho} d={d} p={paired} l={larger}: got={got_s} ref={ref_s}"
+                        );
+                        assert!(
+                            (got_i - ref_i).abs() <= tol_i,
+                            "info mismatch rho={rho} d={d} p={paired} l={larger}: got={got_i} ref={ref_i}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }
