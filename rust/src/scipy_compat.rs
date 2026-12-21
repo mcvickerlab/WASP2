@@ -87,7 +87,8 @@ fn cephes_mul_add(a: f64, b: f64, c: f64) -> f64 {
     }
 }
 
-fn polevl(x: f64, coefficients: &[f64]) -> f64 {
+#[inline(always)]
+fn polevl<const N: usize>(x: f64, coefficients: &[f64; N]) -> f64 {
     let mut result = coefficients[0];
     for &coefficient in &coefficients[1..] {
         result = cephes_mul_add(result, x, coefficient);
@@ -95,7 +96,8 @@ fn polevl(x: f64, coefficients: &[f64]) -> f64 {
     result
 }
 
-fn p1evl(x: f64, coefficients: &[f64]) -> f64 {
+#[inline(always)]
+fn p1evl<const N: usize>(x: f64, coefficients: &[f64; N]) -> f64 {
     let mut result = x + coefficients[0];
     for &coefficient in &coefficients[1..] {
         result = cephes_mul_add(result, x, coefficient);
@@ -194,7 +196,7 @@ fn lgamma_positive(mut x: f64) -> f64 {
 
 // Preserve the upstream operand order rather than rewriting as +=.
 #[allow(clippy::assign_op_pattern)]
-fn betaln_positive(mut a: f64, mut b: f64) -> f64 {
+pub(crate) fn betaln_positive(mut a: f64, mut b: f64) -> f64 {
     if a < b {
         std::mem::swap(&mut a, &mut b);
     }
@@ -216,6 +218,78 @@ fn betaln_positive(mut a: f64, mut b: f64) -> f64 {
     y = gamma_positive(y);
     a = gamma_positive(a);
     b = gamma_positive(b);
+    if y == 0.0 {
+        return f64::INFINITY;
+    }
+    if (a.abs() - y.abs()).abs() > (b.abs() - y.abs()).abs() {
+        y = b / y;
+        y *= a;
+    } else {
+        y = a / y;
+        y *= b;
+    }
+    y.abs().ln()
+}
+
+/// Exact bit-keyed single-entry cache for `lgamma(a + b)` / `gamma(a + b)` when
+/// evaluating `betaln_positive(k + alpha, n - k + alpha)` across multiple `k`
+/// sharing the same depth `n` and dispersion shape `alpha`.
+///
+/// Reuses the cached value only on exact IEEE-754 bit equality of `y = a + b`,
+/// preserving 0-ULP bit-for-bit equivalence with `betaln_positive`.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct BetalnSumCache {
+    y_bits: u64,
+    is_lgamma: bool,
+    y_val: f64,
+}
+
+#[allow(clippy::assign_op_pattern)]
+#[inline]
+pub(crate) fn betaln_positive_cached(mut a: f64, mut b: f64, cache: &mut BetalnSumCache) -> f64 {
+    if a < b {
+        std::mem::swap(&mut a, &mut b);
+    }
+    if a > 1e6 * b && a > 1e6 {
+        let mut r = lgamma_positive(b);
+        r -= b * a.ln();
+        r += b * (1.0 - b) / (2.0 * a);
+        r += b * (1.0 - b) * (1.0 - 2.0 * b) / (12.0 * a * a);
+        r += -b * b * (1.0 - b) * (1.0 - b) / (12.0 * a * a * a);
+        return r;
+    }
+    let mut y = a + b;
+    let y_bits = y.to_bits();
+    if y > MAXGAM || a > MAXGAM || b > MAXGAM {
+        let ly = if cache.is_lgamma && cache.y_bits == y_bits {
+            cache.y_val
+        } else {
+            let v = lgamma_positive(y);
+            cache.y_bits = y_bits;
+            cache.is_lgamma = true;
+            cache.y_val = v;
+            v
+        };
+        let lb = lgamma_positive(b);
+        let la = if a == b { lb } else { lgamma_positive(a) };
+        y = lb - ly;
+        y = la + y;
+        return y;
+    }
+    let gy = if !cache.is_lgamma && cache.y_bits == y_bits && y_bits != 0 {
+        cache.y_val
+    } else {
+        let v = gamma_positive(y);
+        cache.y_bits = y_bits;
+        cache.is_lgamma = false;
+        cache.y_val = v;
+        v
+    };
+    let ga = gamma_positive(a);
+    let gb = if a == b { ga } else { gamma_positive(b) };
+    y = gy;
+    a = ga;
+    b = gb;
     if y == 0.0 {
         return f64::INFINITY;
     }
@@ -280,8 +354,8 @@ pub(crate) fn numpy_sum(values: &[f64]) -> f64 {
 
 // Gamma subtraction loses low bits as the concentration or the depth grows.
 // Below this limit keep the archived arithmetic, including its rounding order.
-const STABLE_LIMIT: f64 = 65536.0;
-const WIDE_DEPTH: f64 = u16::MAX as f64;
+pub(crate) const STABLE_LIMIT: f64 = 65536.0;
+pub(crate) const WIDE_DEPTH: f64 = u16::MAX as f64;
 
 /// log Γ(x + 1) − x log(x) + x, with the removable singularity at zero filled in.
 fn factorial_remainder(x: f64) -> f64 {
@@ -348,6 +422,108 @@ fn stable_mass(k: f64, n: f64, a: f64, b: f64) -> f64 {
     };
     let ratio = log_increment(n, m) - log_increment(k, a) - log_increment(f, b);
     data + prior - mode(a + k, b + f) + ratio
+}
+
+/// Precompute the shape-independent combinatorial log term for wide counts.
+#[inline]
+pub(crate) fn betabinom_combiln_wide(k: u32, n: u32) -> f64 {
+    if k > n || n == 0 || f64::from(n) >= WIDE_DEPTH {
+        return 0.0;
+    }
+    let k = f64::from(k);
+    let n = f64::from(n);
+    -(n + 1.0).ln() - betaln_positive(n - k + 1.0, k + 1.0)
+}
+
+/// Precompute both array (`scalar = false`) and scalar (`scalar = true`)
+/// combinatorial log terms for OriginalCsv from a single `betaln_positive` call.
+#[inline]
+pub(crate) fn betabinom_combiln_csv_both(k: u32, n: u32) -> (f64, f64) {
+    if k > n || f64::from(n) >= WIDE_DEPTH {
+        return (0.0, 0.0);
+    }
+    let k = f64::from(k);
+    let n = f64::from(n);
+    let log_depth = ((n + 1.0) as f32).ln();
+    let combinatorial_beta = betaln_positive(n - k + 1.0, k + 1.0);
+    let array = f64::from(-log_depth - combinatorial_beta as f32);
+    let scalar = -f64::from(log_depth) - combinatorial_beta;
+    (array, scalar)
+}
+
+/// Precompute the shape-independent combinatorial log term for OriginalCsv counts.
+#[inline]
+pub(crate) fn betabinom_combiln_csv(k: u32, n: u32, scalar_observation: bool) -> f64 {
+    if k > n || f64::from(n) >= WIDE_DEPTH {
+        return 0.0;
+    }
+    let k = f64::from(k);
+    let n = f64::from(n);
+    let log_depth = ((n + 1.0) as f32).ln();
+    let combinatorial_beta = betaln_positive(n - k + 1.0, k + 1.0);
+    if scalar_observation {
+        -f64::from(log_depth) - combinatorial_beta
+    } else {
+        f64::from(-log_depth - combinatorial_beta as f32)
+    }
+}
+
+/// Evaluate beta-binomial log-PMF reusing precomputed `combiln` and `betaln(alpha, beta)`.
+/// Bit-for-bit identical (0 ULP) to `betabinom_logpmf` (`wide_zero_n = true`) and
+/// `betabinom_logpmf_csv` (`wide_zero_n = false`).
+#[inline]
+pub(crate) fn betabinom_logpmf_precomp(
+    k: u32,
+    n: u32,
+    alpha: f64,
+    beta: f64,
+    combiln: f64,
+    betaln_ab: f64,
+    wide_zero_n: bool,
+) -> Result<f64> {
+    if !alpha.is_finite() || !beta.is_finite() || alpha <= 0.0 || beta <= 0.0 {
+        bail!("beta-binomial shape parameters must be finite and positive");
+    }
+    if k > n {
+        return Ok(f64::NEG_INFINITY);
+    }
+    if wide_zero_n && n == 0 {
+        return Ok(0.0);
+    }
+    let k = f64::from(k);
+    let n = f64::from(n);
+    if alpha + beta >= STABLE_LIMIT || n >= WIDE_DEPTH {
+        return Ok(stable_mass(k, n, alpha, beta));
+    }
+    Ok(combiln + betaln_positive(k + alpha, n - k + beta) - betaln_ab)
+}
+
+/// Evaluate beta-binomial log-PMF for validated finite positive `(alpha, beta)` using
+/// precomputed `combiln`, `betaln_ab`, and a `BetalnSumCache`. Bit-for-bit identical
+/// (0 ULP) to `betabinom_logpmf` / `betabinom_logpmf_csv`.
+#[inline]
+pub(crate) fn betabinom_logpmf_precomp_cached(
+    k: u32,
+    n: u32,
+    alpha: f64,
+    beta: f64,
+    combiln: f64,
+    betaln_ab: f64,
+    wide_zero_n: bool,
+    cache: &mut BetalnSumCache,
+) -> f64 {
+    if k > n {
+        return f64::NEG_INFINITY;
+    }
+    if wide_zero_n && n == 0 {
+        return 0.0;
+    }
+    let k = f64::from(k);
+    let n = f64::from(n);
+    if alpha + beta >= STABLE_LIMIT || n >= WIDE_DEPTH {
+        return stable_mass(k, n, alpha, beta);
+    }
+    combiln + betaln_positive_cached(k + alpha, n - k + beta, cache) - betaln_ab
 }
 
 /// SciPy-compatible beta-binomial log PMF for wide counts.
@@ -591,6 +767,57 @@ mod tests {
         for shape in [0.0, -1.0, f64::INFINITY, f64::NAN] {
             assert!(betabinom_logpmf(0, 1, shape, 1.0).is_err());
             assert!(betabinom_logpmf(0, 1, 1.0, shape).is_err());
+        }
+    }
+
+    #[test]
+    fn precomp_and_cached_betabinom_are_bit_identical() {
+        let depths = [0u32, 1, 10, 50, 200, 1000, 65534, 65535, 100_000];
+        let rhos = [1e-10, 1e-5, 0.001, 0.03, 0.25, 0.9, 1.0 - 1e-10];
+        for &rho in &rhos {
+            let alpha = 0.5 * (1.0 - rho) / rho;
+            let betaln_aa = if alpha + alpha < STABLE_LIMIT {
+                betaln_positive(alpha, alpha)
+            } else {
+                0.0
+            };
+            let mut cache = BetalnSumCache::default();
+            for &n in &depths {
+                let ks: Vec<u32> = if n <= 10 {
+                    (0..=n).collect()
+                } else {
+                    vec![0, 1, n / 4, n / 2, n / 2 + 1, n - 1, n]
+                };
+                for k in ks {
+                    let ref_wide = betabinom_logpmf(k, n, alpha, alpha).unwrap();
+                    let cw = betabinom_combiln_wide(k, n);
+                    let got_wide =
+                        betabinom_logpmf_precomp(k, n, alpha, alpha, cw, betaln_aa, true).unwrap();
+                    let got_wide_c = betabinom_logpmf_precomp_cached(
+                        k, n, alpha, alpha, cw, betaln_aa, true, &mut cache,
+                    );
+                    assert_eq!(got_wide.to_bits(), ref_wide.to_bits());
+                    assert_eq!(got_wide_c.to_bits(), ref_wide.to_bits());
+
+                    let (c_arr, c_scl) = betabinom_combiln_csv_both(k, n);
+                    assert_eq!(
+                        c_arr.to_bits(),
+                        betabinom_combiln_csv(k, n, false).to_bits()
+                    );
+                    assert_eq!(c_scl.to_bits(), betabinom_combiln_csv(k, n, true).to_bits());
+                    for (scalar, c_csv) in [(false, c_arr), (true, c_scl)] {
+                        let ref_csv = betabinom_logpmf_csv(k, n, alpha, alpha, scalar).unwrap();
+                        let got_csv =
+                            betabinom_logpmf_precomp(k, n, alpha, alpha, c_csv, betaln_aa, false)
+                                .unwrap();
+                        let got_csv_c = betabinom_logpmf_precomp_cached(
+                            k, n, alpha, alpha, c_csv, betaln_aa, false, &mut cache,
+                        );
+                        assert_eq!(got_csv.to_bits(), ref_csv.to_bits());
+                        assert_eq!(got_csv_c.to_bits(), ref_csv.to_bits());
+                    }
+                }
+            }
         }
     }
 }
