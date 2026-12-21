@@ -1,11 +1,20 @@
-Development Guide
-=====================
+Development and Maintainer Guide
+================================
+
+This guide documents the local development setup, scientific and native test
+suites, CI/release architecture, and post-handoff maintenance rules for WASP2.
+
+.. contents:: Contents
+   :local:
+   :depth: 2
 
 Setup
----------
+-----
 
-WASP2 uses Python 3.10–3.13 and Rust 1.88 or newer. Install C/C++ compilers, libclang, CMake, and
-the external tools required by the workflows: samtools, bcftools, and bedtools.
+WASP2 supports Python 3.10–3.13 and requires Rust 1.88 or newer. Install
+C/C++ compilers, ``libclang``, CMake (3.14+), and the external CLI tools used
+by mapping/counting workflows: ``samtools``, ``bcftools``, ``bedtools``,
+``bwa``, and ``bowtie2``.
 
 .. code-block:: bash
 
@@ -13,70 +22,221 @@ the external tools required by the workflows: samtools, bcftools, and bedtools.
    cd WASP2
    python -m venv .venv
    source .venv/bin/activate
-   pip install -e ".[dev,docs]"
+   pip install -e ".[dev,docs,plink]"
    pre-commit install
 
 The clone above selects integrated ``dev``. Unmerged candidate validation must
 use the reviewed candidate branch or commit before installation; unpublished
 local work requires its existing checkout. Record ``git rev-parse HEAD`` with
-the validation results. A shared version number does not prove identical source.
+any validation results—a shared version number does not prove identical source.
 
-The ``dev`` extra provides pytest, Ruff, basedpyright, mypy, build, and
-security tools. Documentation dependencies are in the separate ``docs`` extra.
-Alternatively, let Pixi resolve the environment with ``pixi install -e dev``.
-Use ``pixi run -e dev test`` for tests. No reviewed Pixi lockfile is distributed.
-Install Rust 1.88 or newer before the editable pip installation above; pip
-provides its isolated Maturin/CMake build dependencies. Direct Maturin commands
-also require those tools in the active environment.
+The ``dev`` extra provides ``pytest``, ``ruff``, ``basedpyright``, ``mypy``,
+``build``, and security tools; ``docs`` provides Sphinx and theme dependencies;
+``plink`` enables PGEN variant-source tests. Alternatively, use Pixi with
+``pixi install -e dev`` and ``pixi run -e dev test`` (no reviewed Pixi lockfile
+is distributed).
 
-Checks
-----------
-
-Ruff handles Python linting and formatting with a 100-character line limit.
-Pre-commit also runs file checks, Bandit, Gitleaks, and basedpyright. Add type
-annotations to new public APIs and meaningful regressions for behavior changes.
-
-.. code-block:: bash
-
-   ruff check src tests scripts
-   ruff format --check src tests scripts
-   basedpyright
-   pytest tests/ -v
-   pytest tests/ -v -m "not slow"
-   cargo fmt --manifest-path rust/Cargo.toml --check
-   cargo clippy --manifest-path rust/Cargo.toml -- -D warnings
-   cargo test --manifest-path rust/Cargo.toml
-
-Rebuild the extension after Rust changes:
+Rebuild the compiled Rust extension after Rust changes:
 
 .. code-block:: bash
 
    maturin develop --release --manifest-path rust/Cargo.toml
 
-Parity tests compare native counting and bulk inference against explicit
-Python references. Preserve the statistical contract and keep legacy precision
-limitations distinct from corrected wide-integer reference results. See the
-existing counting and analysis tests for fixture requirements and tolerances.
+Local Checks and Test Suites
+----------------------------
 
-Historical inference tests execute the frozen Python archive with NumPy 1.26.4
-and SciPy 1.13.1. In other environments, those live-reference tests are skipped;
-the frozen-output regressions remain active. A skipped reference test is not
-evidence of compatibility. Do not regenerate expected results from the native
-implementation or loosen tolerances to accept a dependency update.
+Run formatting, linting, type checking, unit/integration tests, and scientific
+invariants locally before opening a pull request:
 
-Native counting and bulk inference are tested through their Python interfaces.
-Single-cell statistical orchestration remains Python/SciPy, with a shared native
-primitive for historical numerical compatibility. A peak or gene can contain
-multiple biallelic SNPs; this is distinct from a multiallelic variant at one
-position. Preserve first-SNP orientation where the archived likelihood uses it.
+.. code-block:: bash
+
+   # Python linting, formatting (100-char limit), type checking, and version sync
+   ruff check src tests scripts
+   ruff format --check src tests scripts
+   basedpyright
+   python3 scripts/release_version.py --check
+
+   # Python test suites
+   pytest tests/ -v -m "not benchmark and not sanity" \
+     --ignore=tests/benchmarks --ignore=tests/sanity
+   pytest tests/ -v -m "not slow"
+
+   # Rust formatting, strict clippy, and locked unit/integration tests
+   cargo fmt --manifest-path rust/Cargo.toml --check
+   cargo clippy --manifest-path rust/Cargo.toml --all-targets -- -D warnings
+   cargo test --locked --manifest-path rust/Cargo.toml
+
+   # Strict Sphinx documentation build (matches CI -W gate)
+   make -C docs html SPHINXOPTS="-W --keep-going"
+
+Scientific Invariant Gates
+^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+In addition to general unit tests, WASP2 maintains dedicated scientific
+invariant suites verifying mapping, counting, phasing, and statistical
+properties:
+
+.. code-block:: bash
+
+   # 1. Seeded Python scientific gate (requires an installed default wheel
+   #    inside an active virtualenv with dev + plink extras and hypothesis)
+   python -m tests.scientific_gate
+
+   # 2. Companion native Rust scientific mapping suite
+   cargo test --locked --manifest-path rust/Cargo.toml --test scientific_mapping
+
+``python -m tests.scientific_gate`` verifies that ``analysis``, ``counting``,
+``mapping``, and ``wasp2_rust`` resolve from the active virtual environment
+with the bounded endpoint-logit linear solver enabled (``RESEARCH_LINEAR``),
+executes seeded scientific property tests and pairwise CLI contract tests, and
+fails closed if any test is skipped or deselected.
+
+Parity and Historical Numerical Contracts
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Parity tests compare native counting and bulk inference against explicit Python
+references. Preserve the statistical contract and keep legacy ``original-csv``
+precision limitations distinct from ``centered`` and ``wide`` results.
+
+Historical inference tests execute the frozen Python archive with
+``numpy==1.26.4`` and ``scipy==1.13.1``. In environments with other versions,
+live-reference tests are skipped while frozen-output regressions remain active.
+A skipped reference test is not evidence of compatibility—never regenerate
+expected results from the native implementation or loosen tolerances to accept
+a dependency update.
+
+Single-cell statistical orchestration remains Python/SciPy with shared Rust
+special-function primitives. A peak or gene can contain multiple biallelic
+variants; preserve first-variant orientation where the archived unphased
+likelihood uses it.
+
+CI, Release, and Maintenance Architecture
+-----------------------------------------
+
+WASP2 organizes GitHub Actions into three tiers so pull requests remain fast
+while release artifacts and long-term dependency drift remain strictly gated.
+
+PR-Time Gates
+^^^^^^^^^^^^^
+
+Every pull request targeting ``dev`` or ``master`` runs:
+
+- **CI** (``.github/workflows/ci.yml``): Python ``ruff check`` /
+  ``ruff format --check`` and ``scripts/release_version.py --check``; Linux
+  ``amd64``/``arm64`` test matrix across Python 3.10–3.13 (including minimum
+  scientific dependency pins and historical ``numpy==1.26.4`` /
+  ``scipy==1.13.1`` parity checks); ``Rust Tests`` (``cargo test --locked``,
+  MSRV Rust 1.88.0 check, ``cargo clippy --all-targets -- -D warnings``,
+  ``cargo fmt --check``); and ``Bounded linear reference wheel`` validation on
+  both architectures.
+- **Build** (``.github/workflows/build.yml``): compiles and smoke-tests Linux
+  and macOS release wheels (``maturin build --locked --release``,
+  ``twine check``, ``scripts/container_smoke_test.sh``) and runs
+  ``python -m tests.scientific_gate`` against the installed Linux wheel on
+  pull requests.
+- **Container CI** (``.github/workflows/docker.yml``): builds dual-arch
+  (``linux/amd64``, ``linux/arm64``) Wolfi/Chainguard glibc multi-stage images,
+  verifies OCI labels and inference invariants, generates and audits CycloneDX
+  SBOMs (``container-sbom.cdx.json`` plus linked native libraries), and scans
+  builder and runtime images with Trivy.
+- **Documentation** (``.github/workflows/docs.yml``): builds Sphinx docs with
+  ``make html SPHINXOPTS="-W --keep-going"`` (any RST warning fails CI),
+  verifies generated API anchors (``api/counting.html``, ``api/analysis.html``,
+  ``api/mapping.html``), and deploys GitHub Pages on pushes to ``master``.
+- **Ecosystem** (``.github/workflows/ecosystem.yml``): lints and tests Galaxy
+  wrappers, Nextflow stub pipelines (``nf-test``), and Nextflow native process
+  regressions.
+- **Security** (``.github/workflows/security.yml``): Python dependency audit
+  and Bandit, ``cargo audit``, full-history Gitleaks secret scanning, and
+  GitHub dependency review.
+- **CodeQL** (``.github/workflows/codeql.yml``): static code analysis on
+  pushes, pull requests, and schedules.
+
+Release-Gated Workflow
+^^^^^^^^^^^^^^^^^^^^^^
+
+**Release** (``.github/workflows/release.yml``) triggers on pull requests to
+``master``, pushed version tags ``v*`` (verified as ancestors of
+``origin/master``), and manual ``workflow_dispatch``. It validates:
+
+- Synchronized release metadata (``scripts/release_version.py --check``, plus
+  ``--release`` on ``v*`` tags requiring a finalized date and version).
+- 16 platform wheels (Linux and macOS across Python 3.10–3.13 and
+  architectures), an independently installed sdist, Pixi candidates, and Conda
+  candidate builds.
+- Dual-arch (``linux/amd64`` and ``linux/arm64``) Wolfi/Chainguard containers
+  under strict Trivy vulnerability gates (**0 CRITICAL / 0 HIGH**, without
+  ``ignore-unfixed``), CycloneDX SBOM generation and native-library baseline
+  checks (``scripts/native_sbom.py``, ``scripts/check_sbom.py``), and
+  Singularity/Apptainer ``.sif`` conversion and smoke testing.
+
+Publication to PyPI, GHCR, and GitHub Releases is disabled unless
+``WASP2_RELEASE_ENABLED`` is explicitly ``true`` and the release approval
+environment gate is approved. Bioconda and Galaxy Tool Shed submissions require
+separate review after PyPI publication; do not submit an unavailable source URL
+as an installable release.
+
+Scheduled Extended, Acceptance, and Maintenance Workflows
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+**Maintenance** (``.github/workflows/maintenance.yml``) runs on daily, weekly,
+and monthly schedules (plus ``workflow_dispatch``) against immutable ``dev``
+and approved published stable commits:
+
+- **Daily**: re-runs the reusable ``CI``, ``Build``, ``Documentation``,
+  ``Security``, ``CodeQL``, ``Ecosystem``, and ``Container CI`` suites against
+  resolved immutable SHAs.
+- **Weekly**: re-scans the approved released GHCR image digest with Trivy
+  (``0 CRITICAL / 0 HIGH``) and generates upstream native dependency update
+  proposals (``scripts/native_updates.py``).
+- **Monthly**: tests clean public installations from PyPI, Bioconda, and GHCR
+  (``scripts/public_install_check.py``).
+
+Complementing ``maintenance.yml`` outside the fast PR loop, scheduled extended
+and acceptance workflows detect deeper regressions without slowing everyday
+review:
+
+- **Extended CI** (``.github/workflows/ci-extended.yml``): runs mutation
+  checks (``scripts/run_mutation_checks.py``) and stress/extreme-case test
+  suites (``tests/test_stress_and_extremes.py``).
+- **Acceptance Report** (``.github/workflows/acceptance-report.yml``):
+  generates scheduled scientific acceptance reports
+  (``scripts/scientific_acceptance_report.py``) alongside controlled-hardware
+  ``archive_parity`` benchmarks and optional reviewed real-data sanity suites.
+
+Automation may propose bounded fixes in draft pull requests, but it must never
+alter frozen references, relax statistical tolerances, suppress security
+findings, merge code, or publish artifacts.
+
+Workflow Hygiene and Maintainer Rules
+-------------------------------------
+
+Future maintainers must uphold four repository-wide hygiene rules:
+
+1. **SHA-pinned GitHub Actions**: every ``uses:`` reference in
+   ``.github/workflows/*.yml`` must pin a full 40-character commit SHA with an
+   inline version comment (for example,
+   ``uses: actions/checkout@<40-char-sha>  # v7.0.1``). Never reference mutable
+   tags or branches.
+2. **Minimal workflow permissions**: declare ``permissions: contents: read`` at the
+   top level of every workflow, pass ``persist-credentials: false`` to
+   ``actions/checkout``, and grant write permissions (``pages: write``,
+   ``id-token: write``, ``packages: write``, ``issues: write``,
+   ``security-events: write``) only on the specific job that requires them.
+3. **Synchronized version metadata**: ``rust/Cargo.toml`` is the single source
+   of truth. Run ``python3 scripts/release_version.py --check`` before every
+   PR and ``python3 scripts/release_version.py --check --release`` when cutting
+   a tagged release.
+4. **Safe reverse-order rollback policy**: never force-push or rewrite shared
+   history on ``dev`` or ``master``. If a merged change causes a regression,
+   revert commits in reverse chronological order with ``git revert``, verify
+   the revert branch passes all required PR checks, and merge normally.
 
 Performance Qualification
 -------------------------
 
-The ``archive_parity`` benchmark group explicitly compares native bulk file
-inference with the unchanged Python archive. It verifies counts and statistics
-before and after five measured repetitions and one warm-up. Run it with the
-historical numerical dependencies and an optimized native extension:
+The ``archive_parity`` benchmark group compares native bulk inference with the
+unchanged Python archive across one warm-up and five measured repetitions:
 
 .. code-block:: bash
 
@@ -85,113 +245,44 @@ historical numerical dependencies and an optimized native extension:
      python tests/benchmarks/run_benchmarks.py --groups archive_parity \
        --output-dir /path/to/validation/benchmarks --no-figures
 
-The benchmark includes TSV parsing and result construction; preparation and
-interpreter startup are excluded. JSON output records input hashes, dependency
-versions, the archive commit, native module location, and machine information.
-The loaded native binary hash and source commit/dirty state are also recorded.
-These measurements do not establish alignment, single-cell, pipeline, or memory
-speedups. Existing Python-only analysis benchmarks do not measure native bulk
-inference. Shared CI runner timings are advisory; compare performance and peak
-memory on the same controlled hardware before updating published claims.
+The JSON output records input hashes, dependency versions, archive commit,
+native module path/hash, source commit/dirty state, and machine metadata.
+Shared CI runner timings are advisory only; compare performance and peak memory
+on controlled hardware before updating published claims.
 
 Project Layout
-------------------
+--------------
 
-* ``src/counting`` — allele counting and the Rust bridge.
-* ``src/mapping`` — WASP remap-and-filter commands.
-* ``src/analysis`` — bulk Rust dispatch and Python/SciPy single-cell inference.
-* ``rust`` — native extension and numerical routines.
-* ``tests`` — unit, regression, and integration tests.
-* ``docs`` — Sphinx documentation.
-* ``pipelines`` — Nextflow workflows and their documentation.
+- ``src/mapping`` — WASP SNV remap-and-filter CLI and orchestration.
+- ``src/counting`` — bulk, cohort, direct indel/joint, and single-cell counting
+  CLIs and Rust bridges.
+- ``src/analysis`` — bulk Rust dispatch and Python/SciPy single-cell inference.
+- ``src/wasp2`` — indel/joint combinatorics engine, ``focal-patch-v2`` capture
+  supplement, GRCh38 ``.alt`` projection guard, and variant I/O adapters.
+- ``rust`` — compiled ``wasp2_rust`` extension (BAM filtering/counting, Pair-HMM
+  combinatorics, repeat completion, and beta-binomial statistical inference).
+- ``tests`` — unit, property, parity, scientific gate, and integration tests.
+- ``docs`` — Sphinx documentation source and build configuration.
+- ``pipelines`` — Nextflow workflows and documentation.
+- ``scripts`` — release metadata sync, SBOM auditing, CPU compatibility, and
+  maintenance helpers.
 
 Optional Real-Data Sanity Checks
 --------------------------------
 
-No public sanity-data archive is currently published. To use a reviewed local
-HG00731 chromosome 21 dataset, point the tests to its directory:
+No public sanity-data archive is currently published. To run against a reviewed
+local HG00731 chromosome 21 dataset, set ``WASP2_SANITY_DATA_DIR``:
 
 .. code-block:: bash
 
    WASP2_SANITY_DATA_DIR=/path/to/reviewed/data pytest tests/sanity -v
 
-The directory must contain the BAM/VCF and their indexes plus the reviewed
-expected count, FASTQ and analysis outputs listed in ``tests/sanity/conftest.py``.
-Do not generate expected outputs from the implementation being evaluated.
-
-For a reviewed archive, set ``WASP2_SANITY_DATA_URL`` and its independently
-verified ``WASP2_SANITY_DATA_SHA256``, then run ``make download-sanity-data``.
-``WASP2_SANITY_DATA_DIR`` can also select the extraction directory. Afterwards,
-run ``pytest tests/sanity -v`` with the same directory setting. The downloader
-checks the digest before extraction. Missing optional data causes skips;
-skipped tests do not establish real-data validation.
-
-Documentation
------------------
-
-.. code-block:: bash
-
-   make -C docs html
-
-The documentation workflow builds pushes and pull requests to ``dev`` and
-``master``. GitHub Pages deployment uses ``master``. Update examples alongside
-public interface changes and check generated pages and cross-references.
-
-Pull Requests and Releases
-------------------------------
-
-Branch from ``dev`` and target ``dev`` for feature and fix pull requests.
-Use descriptive titles and explain behavior changes and validation. Required
-checks include Python 3.10–3.13, Rust, lint, documentation, and security checks.
-
-Version metadata comes from ``rust/Cargo.toml`` via maturin. Before a release,
-run ``python scripts/release_version.py --check``, then finalize the dated
-changelog and citation with ``--check --release``. Development checks allow
-unreleased metadata; publication checks require a matching date and version.
-
-The release candidate workflow tests 16 wheels, an independently installed
-sdist, eight Conda platform/Python combinations, native containers, and SIF
-conversion. Its Conda recipe is pinned to a reviewed preparation commit; update
-that pin when preparing a new recipe. Candidate builds substitute only the
-tested source archive URL and checksum. Submit the published archive checksum
-to Bioconda after PyPI publication; do not submit an unavailable source URL as
-an installable release. Promotion to
-``master`` and publication are separate release operations; an updated source
-version does not establish that registry packages or images exist.
-
-Maintenance and Publication
-----------------------------
-
-Pull requests run validation before integration into ``dev``. After review,
-promote the qualified source to ``master`` and validate that exact commit again.
-The release workflow checks a signed, version-matched tag against ``master``.
-Publication is disabled unless ``WASP2_RELEASE_ENABLED`` is explicitly ``true``;
-publishing jobs additionally depend on the release approval gate. Configure
-required reviewers and branch/tag protections in GitHub, rather than assuming
-that workflow YAML alone supplies those controls.
-
-Scheduled maintenance checks explicit development and published stable commits.
-Historical releases without the current maintenance contract require separate
-qualification; missing capabilities must not be reported as successful tests.
-Increment the maintenance contract when reusable workflows require incompatible
-source layouts or interfaces.
-Upstream native dependency checks generate version and checksum proposals. They
-do not replace native libraries embedded in Python wheels or Rust dependencies,
-and do not merge changes or publish software. Re-run scientific and installation
-checks after numerical or native dependency updates.
-
-PyPI, GHCR and GitHub release publication share a gated workflow. Bioconda and
-Galaxy Tool Shed submissions need separate review. Nextflow configuration must
-pin approved package versions or image digests. Verify GitHub Pages and Read the
-Docs branches, versions and webhooks independently. After release, test clean
-public installations and confirm each downstream channel's actual version;
-partial availability is not a completed rollout.
-
-Automation may propose bounded fixes in draft pull requests. It must not alter
-frozen references, relax statistical tolerances, suppress security findings,
-merge code, or publish artifacts. Maintenance failures require review; additional
-agent tooling must use scoped credentials and cannot inherit publication access.
-The maintenance workflow does not configure an autonomous fixer.
+The directory must contain the BAM/VCF files, indexes, and independently
+reviewed expected outputs listed in ``tests/sanity/conftest.py``. Never
+generate expected outputs from the implementation under test. For a reviewed
+archive, set ``WASP2_SANITY_DATA_URL`` and ``WASP2_SANITY_DATA_SHA256``, then
+run ``make download-sanity-data``. Missing optional data causes skips; skipped
+tests do not establish real-data validation.
 
 Legacy CPU Compatibility and Native HTSlib Auditing
 ---------------------------------------------------
@@ -200,12 +291,12 @@ On older x86-64 HPC compute nodes lacking AVX2/BMI2/FMA instructions, install
 the optional ``legacy-cpu`` extra (``pip install "wasp2[legacy-cpu]"``) so
 ``polars-lts-cpu`` is used instead of the AVX2-requiring default Polars build.
 Run ``python scripts/check_cpu_and_polars_compat.py`` on target compute nodes
-to verify CPU ISA and Polars compatibility before batch execution.
+before batch execution.
 
 To audit the exact linked C HTSlib versions embedded across ``wasp2_rust``,
 ``pysam``, ``cyvcf2``, and CLI binaries (``samtools``, ``bcftools``), run
 ``python scripts/audit_linked_native_htslib.py``.
 
 See `CONTRIBUTING.md <https://github.com/mcvickerlab/WASP2/blob/dev/CONTRIBUTING.md>`_
-for contribution details. Report problems using the
+for contribution workflow details. Report bugs or feature requests using the
 `issue forms <https://github.com/mcvickerlab/WASP2/issues/new/choose>`_.
