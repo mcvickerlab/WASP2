@@ -1,195 +1,63 @@
 # Changelog
 
-All notable changes to WASP2 will be documented in this file.
+All notable changes to WASP2 will be documented in this file. Unreleased source
+changes may not yet be available from PyPI, Bioconda, or the container registry;
+for published versions and release assets, see
+[GitHub Releases](https://github.com/mcvickerlab/WASP2/releases).
 
 ## [Unreleased]
 
-### Fixed
-- Bulk SNV counting now reserves a fragment name only after observing a base
-  that passes the quality threshold. A skipped or deleted position can no
-  longer hide evidence from a mate or a later SNV on the same chromosome.
-- Verify the complete tested package bundle and signed source provenance before
-  upload; require release approval before publishing provenance attestations.
-- Validate historical maintenance capabilities explicitly, check fresh public
-  installations monthly, and support opt-in deduplicated maintenance failure reports.
-- Exercise native bulk inference against archived Python in explicit performance
-  benchmarks; reject benchmark runs without measurements and extend independent
-  likelihood, phase-orientation, pseudocount and thread-count regressions.
-- Stabilize single-cell historical numerical precision across NumPy/SciPy versions
-  using the existing Rust special-function compatibility kernel.
-- Correct documentation and Galaxy backend controls, and reject incomplete
-  sanity-comparison outputs before comparing values.
-- Require exact-commit validation and explicit release enablement before publishing;
-  add development/stable maintenance checks and native dependency monitoring.
-- Restore primary/proper-mate remap filtering, multi-sample site selection and
-  genotype columns, paired haplotype correspondence and reverse-read qualities.
-- Restore comma/file/repeated sample and group selection; return native
-  single-cell QC statistics and reject malformed barcode or empty count inputs.
-- Reproduce original valid-range bulk and single-cell numerical precision while
-  retaining wide storage and arithmetic safety; preserve fit/test numerical policy.
-- Forward insertion qualities and align CyVCF2 export options with the common adapter.
-- Build standalone HTS tools from verified patched sources and enforce security
-  baselines for independently inventoried embedded native libraries.
-- Prevent optional Parquet validation from hanging during Python 3.13 shutdown
-  by using Arrow's native local filesystem for the read-back check.
-- Reserve macOS extension header space for Conda library-path relocation.
-- Refresh maintained CI actions and remove unused Python build helpers from runtime images.
-- Refresh Rust HTSlib wrapper/binding patch releases and collect independent runtime
-  scans and SIF checks when a build-image security gate fails.
-- Resolve numeric mapping genotypes to allele sequences and label swapped FASTQs
-  with the number of pairs actually written, preserving valid remapped reads.
-- Preserve PGEN sample order and phase during BED export and accept the common
-  variant-selection options used by counting and mapping.
-- Correct supported Polars/SciPy dependency floors, position join types, Conda
-  environments, Pixi tasks and the current Pixi manifest format.
-- Fail installation smoke tests on missing inputs and incorrect counts, swapped
-  sequences, remap decisions or single-cell matrices; reuse them for release artifacts.
-- Require complete documentation imports and meaningful SBOM inventories; stage
-  tested images by digest and reconcile immutable PyPI artifacts before publication.
-- Provide optional Zarr/Parquet export dependencies and repair executable tutorial
-  examples, sample identifiers and Singularity validation.
-- Restore archived single-cell phasing fallback for mixed phased/unphased
-  genotypes and require the native counter for normal single-cell counting.
-- Reject overflowing bulk count, threshold, pseudocount and regional-total
-  arithmetic instead of wrapping UInt32 values.
-- Preserve feature membership and zero-valued analysis parameters in Nextflow
-  wrappers; restore RNA annotation input. Fragment-only scATAC outputs represent
-  coverage and no longer enter allelic inference without allele observations.
-- Run native Nextflow process regressions and restore actual single-cell
-  pipeline test discovery in CI.
-- Correct tutorials, output schemas and installation guidance; remove obsolete
-  planning/audit reports and empty test placeholders.
-- Align the declared Rust minimum and environment locks with supported builds,
-  validate the root Cargo lockfile version, declare CMake for source builds,
-  and update release SIF setup.
-- Compare validation count columns exactly before floating-point conversion,
-  including UInt64 values above 2**53. Distinguish archived narrow CSV input
-  from explicitly widened reference counts; require original valid-range compatibility.
-- Document Rust counting/bulk inference and Python/SciPy single-cell inference,
-  and correct the single-cell AnnData axes. Precision regressions cover balanced
-  likelihoods, overflow and conditional unphased symmetry.
-- Single-cell sparse counts and totals use UInt64 so H5AD output preserves values
-  above 65,535. Metadata conversion no longer requires an undeclared PyArrow install.
-- Automatic single-sample selection now applies the same heterozygote filtering
-  and feature reindexing as explicit selection, correcting inherited Python behavior.
-- Single-cell counting normalizes repeated, comma-separated and file-based sample options.
-- Shared-SNP differential analysis applies minimum depth per region, as archived
-  Python did. Unphased Python likelihoods preserve its sequential arithmetic while
-  retaining log-space fallback for underflow. Expanded comparisons explicitly widen
-  the archive's UInt16 accumulators; this also avoids incidental float32 dispatch.
-- Restore archived exon/transcript/gene annotation priority and parent-grouping
-  CLI aliases through the Rust bulk backend. Parse final GFF3 attributes without
-  requiring a trailing semicolon and reject missing feature or parent identifiers
-  before writing BED intervals.
-- Donor feature deduplication uses the parsed first GT allele, as Python does.
-  Original GT tokens remain available for the backend's pre-dedup phasing
-  decision; fitting weights, raw counts, QC and provenance reflect retained rows.
-- Cephes arithmetic follows the measured reference compiler policy: separate
-  multiplication/addition for Linux x86_64 and fused operations for the macOS
-  arm64 reference. Platform probes distinguish this from statistical-model changes.
-- Bulk phasing retains the original genotype tokens for archived table-wide
-  checks, parses numeric first alleles consistently, and rejects malformed mixed
-  phased input instead of silently changing a region's likelihood. Interior
-  dispersion values are no longer clipped to the endpoint regularization range.
-- Full 32-run public ATAC comparisons execute archived Python on wide-integer
-  DataFrames in pinned Linux CI; narrow CSV precision is checked separately, including CLI inference and donor routes. Heterogeneous donor checks cover
-  both dispersion models, phasing modes and pseudocounts with independent fits.
-- Container checks exercise reordered ATAC headers, region grouping, phased
-  likelihoods and raw counts. Images carry package-version and source-revision
-  labels; smoke tests require a matching Python/Rust distribution version.
-- CLI help now reports the actual donor-local pseudocount default of 1.
-- Bulk beta-binomial calculations use a SciPy 1.13.1-compatible Cephes kernel,
-  reference FMA arithmetic, and NumPy float64 reductions. Unphased inference
-  follows archived probability accumulation when safe and uses log-space fallback
-  when products lose range. Linear fits preserve adjusted-depth coefficients in
-  the existing four-field representation to avoid conversion-rounding changes.
-  Strict real ATAC comparisons include raw allelic proportions.
-- Bulk archive validation separately verifies symmetric unphased optima using
-  retained anchor counts and independent Python objective evaluations, while
-  preserving strict comparisons, raw proportions, and numerical tolerances.
-- Allelic-proportion optimization uses archived Python bounded Brent defaults
-  for single-SNP, phased, and unphased bulk tests, including empty-allele inputs
-  with pseudocount 0. Balanced first-SNP unphased objectives can still select
-  mirrored proportions across numerical libraries; no tie-breaking rule is added.
-- Linear dispersion follows archived Python single-start Nelder-Mead fitting
-  on pseudocounted depth, retains coefficients with a pseudocount depth-origin
-  shift for exact reusable prediction. Equal depths use a unit scale; testing no longer applies
-  the fitting-only predictor clip.
-- Retain distinct repeated SNP count observations in donor analysis and apply
-  Python phase-aware deduplication after depth filtering. SNV outputs aggregate
-  retained observations per position; fitting preserves their phase identities.
-- Donor feature analysis follows archived Python phasing fallback for missing,
-  identical, or nonnumeric GT after depth filtering, without converting allele
-  strings. Provenance records requested and effective phase per included donor.
-- Donor dispersion fits retain overlapping SNP-feature observations as archived
-  Python does, with separate donor-feature identities in global fits. Unique-SNP
-  QC and donor eligibility counts retain their existing meanings.
-- Bulk SNP counting preserves archived Python input-order priority across paired
-  mates, with read names consumed before checking aligned bases at each SNP.
-- Restore archived chi-square LRT p-values and first-SNP-anchored unphased
-  feature likelihoods in donor-local and legacy bulk analysis.
-- Default donor-local pseudocounts to 1, matching archived Python. Per-donor
-  nuisance fitting and independent donor tests/BH correction remain available.
-- Integrate the raw-count and single-cell layout compatibility fixes from #135.
-  Exact-SNV requests are rejected rather than switching the p-value method.
-
-### Additional changes planned for 1.5.0
+*Release notes prepared for upcoming release v1.5.0.*
 
 ### Added
-- `wasp2-count count-cohort` for one-final-BAM-per-donor bulk counting with explicit
-  `donor_id`/`vcf_sample` mapping, atomic locked outputs, and SHA-256 provenance manifests.
-- Linear-dispersion and donor-specific-dispersion beta-binomial implementations in the Rust
-  analysis API, including phased feature-level inference.
-- Donor-local bulk imbalance orchestration through `wasp2-analyze find-imbalance` with explicit
-  SNV or feature units, global or per-donor nuisance fitting, donor-local inference and BH
-  correction, manifest pinning, and non-overwriting result, dispersion, QC, and provenance files.
-- `--per-variant` / `--snv-solo` for independent SNV tests and explicit `--region_col` support
-  for feature- or peak-level aggregation.
-- A Rust single-cell ATAC allele counter with chromosome-parallel execution.
+- **Genotype-aware Rust allele counting engine** supporting SNV and insertion/deletion context boundaries, quality and record-order invariance, and barcode separation (#160).
+- **Direct indel and joint SNV+indel counting modes** in `wasp2-count` (`--variants indel` / `--variants joint`), accepting a reference FASTA and donor background VCF with certified input validation, target exclusions, withheld-evidence accounting, standalone-vs-joint SNV voting parity, and once-per-cell-per-feature fragment conservation across overlapping single-cell features (#162).
+- **Strict fail-closed GRCh38 `.alt`-contig projection guard** (`--alt-file` in `wasp2-map filter-remapped`, auto-discovering `<reference>.alt` when present) that exempts `*_alt` BAM decoy competitors during indel filtering only when every listed competitor has a single unambiguous primary ungapped `.alt` projection covering the focal reference allele plus ±25 bp flanks with exact canonical `A/C/G/T` sequence identity, while never exempting repeat-completion competitors (#168).
+- **Bounded reference linear dispersion fitting** in Rust (`research-linear` Cargo feature), with automatic `software.research_linear` recording in per-donor analysis provenance JSON (#161; enabled by default in Rust builds in #169).
+- **`wasp2-count count-cohort`** for one-final-BAM-per-donor bulk counting with explicit `donor_id`/`vcf_sample` mapping, atomic locked outputs, and SHA-256 provenance manifests.
+- **Donor-local bulk allelic imbalance orchestration** in `wasp2-analyze find-imbalance` with explicit SNV or feature units, global or per-donor nuisance fitting, donor-local inference and Benjamini–Hochberg FDR correction, manifest pinning, and non-overwriting result, dispersion, QC, and provenance outputs.
+- **Linear-dispersion and donor-specific-dispersion beta-binomial models** in the Rust analysis API, including phased feature-level inference, plus opt-in capture-offset and context-aware beta-binomial models with an anti-double-correction guard.
+- **`--per-variant` / `--snv-solo`** for independent SNV tests and explicit `--region_col` support for feature- or peak-level aggregation.
+- **Chromosome-parallel Rust single-cell ATAC allele counter**, optional `wasp2[export]` (Zarr/Parquet) dependency extra, and optional `wasp2[legacy-cpu]` (`polars-lts-cpu`) extra for older x86_64 CPUs lacking AVX2/BMI2.
 
 ### Changed
-- VCF conversion now selects biallelic SNVs by default; multi-allelic records require the
-  explicit `--include-multiallelic` option.
-- Phased inference follows archived numeric first-allele parsing after table-wide
-  genotype checks; allele-string genotypes do not imply cross-SNV phase.
-- `--phased` and `--region_col` are forwarded to the Rust backend; unsupported `--groupby`
-  requests fail closed and direct users to `--region_col <parent_column>`.
-- SNV analysis is unphased by contract, while feature analysis supports phased and unphased
-  likelihoods without pooling effect inference across donors.
-- Single-cell AnnData output now follows the scverse `obs=cells`, `var=variants` orientation.
-- Packaging derives the Python version from installed metadata and synchronizes Cargo, pixi,
-  containers, Galaxy, Nextflow, documentation, and citation metadata from one release command.
-- The release workflow now builds and tests 16 wheels, a source distribution, multi-architecture
-  containers, and a Singularity image before publishing, with checksums, SBOMs, and provenance.
-- Manual release runs execute the same non-publishing AMD64/ARM64 container and Singularity
-  preflights while registry, PyPI, and GitHub publication remain restricted to signed tags.
+- **Default bounded linear dispersion build and centered single-dispersion arithmetic**: enabled the `research-linear` Cargo feature by default in Rust builds (exposing `wasp2_rust.research_linear_enabled()`) while keeping `--model single` as the default CLI dispersion model; promoted centered arithmetic (`--numeric-policy centered`) as the default numeric policy for single-dispersion inference across CLI, Python, and PyO3 entry points, with automatic fallback to wide `f64` arithmetic when inapplicable (linear dispersion, adjusted depth > 65,535, non-positive adjusted counts, capture offsets, or experimental context calibration), fail-closed validation on explicit `--numeric-policy centered`, and `--numeric-policy original-csv` retained for legacy archive replay (#169).
+- **Default `focal-patch-v2` indel capture supplement**: promoted `--indel-capture-supplement` default from `none` to `focal-patch-v2` for paired-end FASTQ `--variants indel` and `--variants joint` runs in `wasp2-map make-reads` (moving the option into standard options while keeping `none` and `focal-patch` selectable); automatically disables capture supplement when omitted for single-end or `--bam-unclipped-fallback` runs while failing closed when explicitly requested with incompatible inputs (#167).
+- **Unified primary-only SNV fragment voting**: grouped SNV evidence by `(RG, query_name)` within each counting unit (resolving cell barcode `CB` first in single-cell data), restricted standalone and joint SNV counting to mapped primary alignments (`!unmapped && !secondary && !supplementary`) while preserving assay-specific duplicate policies (bulk SNVs admit duplicates; single-cell SNVs exclude them; direct indels exclude duplicates and QC-failed records in both modes), and applied order-independent fragment reduction where binary `REF`/`ALT` overrides `OTHER`, conflicting `REF`/`ALT` calls withhold the vote, and paired reads with invalid end flags withhold the fragment (#160, #162). *Compatibility note:* excluding secondary and supplementary alignments intentionally changes counts at multimapping loci (such as pseudogenes in RNA-seq); keep historical results versioned separately and recount matched comparison arms under one eligibility rule.
+- **Strict donor-scope CLI validation**: `wasp2-analyze find-imbalance` rejects explicit donor-only options (`--unit`, dispersion scope, donor observation threshold, or expected manifest digest, even when passed with default values) outside `--scope per-donor`, and requires `--unit` for per-donor runs (#156).
+- **Grouped single-cell phasing selection**: `find-imbalance-sc` and `compare-imbalance` determine phasing after retaining heterozygotes—using phased inference automatically whenever all retained calls are phased (even with a single orientation, `0|1` or `1|0`), falling back to unphased on mixed phased/unphased calls, and failing closed when `--phased` is explicitly requested on unavailable or incompatible genotypes. Pass `--unphased` explicitly to reproduce the prior single-orientation fallback (#154).
+- **Clarified CLI help and option panels**: refined help text and panel grouping across all eight CLI commands (`make-reads`, `filter-remapped`, `count-variants`, `count-variants-sc`, `count-cohort`, `find-imbalance`, `find-imbalance-sc`, `compare-imbalance`) while preserving all existing commands, option aliases, and runtime behavior (#163).
+- **Biallelic SNV default and backend forwarding**: VCF conversion selects biallelic SNVs by default (`--include-multiallelic` opts in to multi-allelic sites); bulk `find-imbalance` forwards `--phased`, `--region_col`, and `--groupby` (`region_col = groupby or region_col`) to the Rust backend, while `--scope per-donor` rejects `--groupby` and `--per-variant` in favor of explicit `--unit` and `--region_col`. SNV analysis is unphased by contract, whereas feature analysis supports phased and unphased likelihoods without pooling effect inference across donors.
+- **Single-cell AnnData orientation and wide integer storage**: single-cell AnnData output follows the scverse `obs=cells`, `var=variants` convention with `UInt64` sparse counts and totals (preserving values above 65,535), and bulk counts use `UInt32` with checked arithmetic against overflow.
+- **Unified release versioning and packaging**: Python package version is derived from installed metadata (`rust/Cargo.toml`) and synchronized across Cargo, Pixi, containers, Galaxy, Nextflow, docs, and `CITATION.cff` via `scripts/release_version.py`; release automation builds and validates 16 wheels, a source distribution, multi-architecture containers, and a Singularity image with checksums, SBOMs, and signed provenance attestations.
 
 ### Fixed
-- Unphased multi-SNV likelihoods now use log-space dynamic programming to prevent underflow.
-- Linear inference uses per-SNV dispersion throughout the alternative optimization, phased
-  donor-specific inference uses each observation's donor dispersion, and LRTs are non-negative.
-- Linear nuisance fits now standardize raw depth and persist the fitted center and scale with both
-  coefficients so fixed global fits are reused exactly in every donor-local run.
-- Ambiguous multi-allelic count rows are rejected instead of being silently coerced into
-  biallelic SNV identities.
-- Bulk counts use `UInt32`, and single-cell pseudobulk/observation sums widen safely instead of
-  overflowing at 65,535; single-cell counting also works without an optional feature file.
-- Count-analysis TSV parsing is header-driven, so `pos0`, `GT`, sample, and donor metadata cannot
-  be mistaken for feature grouping columns.
-- Galaxy wrappers now match current CLI inputs and outputs, use datasets instead of job-local JSON
-  paths between jobs, and run all four functional tests successfully.
-- BAM merging uses portable `samtools merge` positional output syntax supported by older samtools.
-- macOS Intel installs constrain Numba to the final release line with prebuilt Intel llvmlite
-  wheels, avoiding an unsupported LLVM source build during installation.
+- **Independent single-cell fragment names across cell barcodes**: scoped fragment deduplication to `(cell barcode, chromosome)` in both the native Rust single-cell counter and Python reference so an identical query name in two distinct cells no longer suppresses the second cell's allele vote (#153).
+- **Consistent phased genotype validation across bulk, donor, and calibration analyses**: accepted complete `0|1`/`1|0` phased sets (including single-orientation inputs) under explicit phasing, rejected incompatible retained genotypes across bulk, eligible donor features, and calibration, and ensured donors below the minimum observation threshold cannot invalidate eligible donors (#157).
+- **Donor phase blocks, multiallelic indices, and SNV projection in remapping**: preserved donor-specific phase blocks and selected allele indices across Rust and Python SNV remapping (`VCF`, `BCF`, and `PGEN` inputs), resolved selected alleles at live variant records, required an aligned query base at each SNV, rejected unsupported alleles at mixed sites, preserved consistent overlapping mate pairs, and handled undeclared valid contigs cleanly (#158).
+- **Deterministic resolution of conflicting SNV mate evidence**: resolved `REF`/`ALT` disagreements between eligible opposite primary mates deterministically at the first usable SNV in both Rust and Python counters—withholding the vote and consuming the fragment at the conflicting site—and prevented a mate with missing base quality from cancelling a qualified mate under a positive quality threshold (#159).
+- **Quality-gated bulk SNV fragment reservation**: bulk SNV counting reserves a fragment name only after observing a base that passes the quality threshold, so a skipped or deleted position can no longer hide evidence from a mate or a later SNV on the same chromosome (#145).
+- **Beta-binomial numerical stability and cross-platform precision**: stabilized high-concentration/depth beta-binomial calculations, log-space dynamic programming for unphased multi-SNV likelihoods, exact balanced optimum for a single shared marker, SciPy-compatible Cephes special functions across NumPy/SciPy versions and platforms, non-negative LRTs, and reusable linear-dispersion standardization.
+- **Counting, annotation, and input parsing correctness**: enforced header-driven TSV parsing in count analysis, rejected ambiguous multi-allelic count rows and malformed/empty single-cell inputs, restored exon/transcript/gene annotation priority and GFF3 final-attribute parsing, normalized repeated/comma/file sample selection, preserved PGEN sample order and phase during BED export, fixed donor-local pseudocount default (`1`), and ensured single-cell counting works without an optional feature file.
+- **Workflow, packaging, and platform compatibility**: aligned Galaxy wrappers and functional tests with current CLI contracts; preserved Nextflow feature membership, zero-valued parameters, and RNA annotation inputs while excluding fragment-only scATAC coverage from allelic inference; adopted portable `samtools merge` syntax; resolved Python 3.13 Parquet export teardown hangs; constrained macOS Intel Numba to prebuilt wheels; and fixed Conda/Pixi dependency floors and macOS relocation header space.
 
-### Security
-- GitHub Actions are commit-pinned with read-only default tokens, dependency review, CodeQL,
-  Gitleaks, Bandit, pip-audit, cargo-audit, and strict aggregate release gates.
-- Release tags must be signed, annotated, version-matched, and point to an ancestor of `master`.
+### Performance
+- **Faster indel VCF cluster windowing and bounded streaming for `focal-patch-v2`**: replaced quadratic linear scans in indel VCF cluster windowing with an `O(N log N)` prefix-max + `bisect` sweep-line and single-pass dropped-indel filtering while preserving bitwise-identical cluster windows and site membership; streamed uncaptured FASTQ read pairs into the Rust `focal-patch-v2` CSR syncmer index in bounded 262,144-pair chunks with GIL release and reduced peak memory retention, verified byte-identical across chunk sizes (#166).
+
+### Security & Containers
+- **Wolfi glibc multi-stage container migration**: migrated all `Dockerfile` stages (`chef`, `planner`, `rust-builder`, `hts-tools-builder`, and minimal runtime) to digest-pinned Chainguard Wolfi glibc (`cgr.dev/chainguard/wolfi-base`) with daily package cache refresh, resilient `LIBCLANG_PATH` discovery for Rust `bindgen`, single-layer wheel build cleanup, and SHA-256-verified source builds of `bedtools 2.31.1` and `bwa 0.7.18` recorded in the native SBOM inventory—preserving multi-architecture (`linux/amd64`, `linux/arm64`) non-root execution, exact scientific tool versions (Python 3.13, Rust 1.88, HTSlib/Samtools/BCFtools 1.25, pysam 0.24.1, Bowtie2 2.5.5, bedtools 2.31.1, bwa 0.7.18), and the strict `0 CRITICAL / 0 HIGH` Trivy vulnerability policy (#151).
+- **Supply-chain hardening and release provenance**: commit-pinned GitHub Actions with read-only default tokens, CodeQL, Gitleaks, Bandit, pip-audit, cargo-audit, CycloneDX SBOM + embedded HTSlib/Samtools security baseline verification, signed annotated release tag requirements, and exact-commit publication and provenance attestation gates before uploading artifacts.
+
+### CI & Testing
+- **Seeded scientific-invariant CI gate**: added `tests/scientific_gate.py` to CI and wheel build workflows, combining Rust `proptest` suites (donor-order invariance, phase-block independence, multiallelic indices, swap-cap determinism) with Python `Hypothesis` property tests (fragment voting and fixed-dispersion statistics) (#164).
+- **Combinatorial CLI and public compatibility testing**: extended the scientific CI gate with pairwise CLI option testing (`tests/test_cli_pairwise.py`, covering 162 modeled option pairs and invalid option rejection) and public compatibility tests (`tests/test_public_compatibility.py`) verifying API-vs-CLI parity, SNV reference baseline preservation, long-vs-alias CLI equivalence, fail-closed diagnostics on empty/missing/truncated inputs, and multi-thread execution determinism (#165).
+- **Scoped Release workflow matrix**: scoped the full 38-job `Release` workflow to `master` pull requests, `v*` tag pushes, and manual dry-runs rather than routine `dev` PRs—eliminating macOS runner contention while preserving all `dev` CI, build, container, security, docs, and release gates (#155).
+- **Strict CI test-selection enforcement**: added fail-closed pytest selection checks in CI to catch setup-only runs, deselected tests, missing files, or early exits (#161), and added phase-switch invariance regression tests for indel capture supplement (#167).
+- **HG00731 fixture verification and test hygiene**: added `scripts/verify_sanity_fixture.py`, `make test-sanity-verified`, and fail-closed `WASP2_SANITY_DATA_DIR` regular-file/checksum checks while keeping standard CI independent of external fixtures (#150), and removed source-tree `sys.path` shadowing in `tests/test_rust_bam_filter.py` so BAM tests consistently import the installed Rust extension (#152).
+- **Scheduled extended stress, mutation, and scientific acceptance workflows**: added scheduled extended stress, numerical-extremes, and mutation-testing checks (`.github/workflows/ci-extended.yml`, `scripts/run_mutation_checks.py`) alongside automated scientific acceptance and performance reporting (`.github/workflows/acceptance-report.yml`, `scripts/scientific_acceptance_report.py`).
 
 ### Removed
-- Stale duplicate in-repository Bioconda recipe files, internal automation templates, hardcoded lab
-  paths, and redundant documentation that conflicted with the maintained user guides.
+- Stale duplicate in-repository Bioconda recipe files, internal automation templates, hardcoded lab paths, and redundant documentation that conflicted with the maintained user guides.
 
 ## [1.4.1] - 2026-04-18
 
