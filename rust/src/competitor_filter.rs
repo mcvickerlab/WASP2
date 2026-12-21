@@ -233,22 +233,18 @@ impl SafeIndexedFasta {
         let mut raw_buf = vec![0_u8; raw_len];
         read_exact_at_portable(&self.file, &mut raw_buf, byte_start)?;
 
-        let mut out = Vec::with_capacity(expected_bases);
-        for &b in &raw_buf {
-            if b != b'\n' && b != b'\r' {
-                out.push(b.to_ascii_uppercase());
-            }
-        }
-        if out.len() != expected_bases {
+        raw_buf.retain(|&b| b != b'\n' && b != b'\r');
+        raw_buf.make_ascii_uppercase();
+        if raw_buf.len() != expected_bases {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
                     "FASTA newline misalignment on {chrom}:{lo}..{hi}: expected {expected_bases} bases, got {}",
-                    out.len()
+                    raw_buf.len()
                 ),
             ));
         }
-        Ok(out)
+        Ok(raw_buf)
     }
 }
 
@@ -513,11 +509,13 @@ pub fn merge_sorted_bams_and_index_py(
             if n_threads > 1 {
                 let _ = r_sfb.set_threads(n_threads);
             }
-            for res in r_sfb.records() {
-                let rec = res.map_err(|e| PyIOError::new_err(e.to_string()))?;
+            let mut rec = bam::Record::new();
+            while let Some(res) = r_sfb.read(&mut rec) {
+                res.map_err(|e| PyIOError::new_err(e.to_string()))?;
                 if !acc_set.contains(rec.qname()) {
                     let k = SamtoolsCoordKey::from_record(&rec);
-                    extra_recs.push((k, seq_ord, rec));
+                    let owned = std::mem::replace(&mut rec, bam::Record::new());
+                    extra_recs.push((k, seq_ord, owned));
                     seq_ord += 1;
                 }
             }
@@ -796,12 +794,9 @@ pub(crate) fn stream_patch_v2_and_write_candidates_chunked(
         if !rescued_batch.is_empty() {
             let rescued_qns_in_batch: FxHashSet<&str> =
                 rescued_batch.iter().map(|r| r.qname.as_str()).collect();
-            for ((qn_b, rs1, rs2, _), (rq1, rq2)) in bp.iter().zip(bq.iter()) {
+            for ((qn_b, rs1, rs2, _), (rq1, rq2)) in bp.drain(..).zip(bq.drain(..)) {
                 if rescued_qns_in_batch.contains(qn_b.as_str()) {
-                    ret_raw.insert(
-                        qn_b.clone(),
-                        (rs1.clone(), rq1.clone(), rs2.clone(), rq2.clone()),
-                    );
+                    ret_raw.insert(qn_b, (rs1, rq1, rs2, rq2));
                 }
             }
             for r in rescued_batch {
@@ -822,9 +817,10 @@ pub(crate) fn stream_patch_v2_and_write_candidates_chunked(
                     r.alt_len,
                 ));
             }
+        } else {
+            bp.clear();
+            bq.clear();
         }
-        bp.clear();
-        bq.clear();
         Ok(())
     };
 
@@ -874,30 +870,58 @@ pub(crate) fn stream_patch_v2_and_write_candidates_chunked(
         while q2.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
             q2.pop();
         }
+
+        let qn_cow = String::from_utf8_lossy(qn_bytes);
+        let qn_ref: &str = qn_cow.as_ref();
+        let need_retain = in_s0 || retained_raw.contains_key(qn_ref);
+        let s0_as = if !in_skip {
+            s0_proper_pair_as_map.get(qn_ref).copied()
+        } else {
+            None
+        };
+        let l1 = s1.len();
+        let l2 = s2.len();
+        let tot_len = l1 + l2;
+        // Exact O(1) pre-gate matching `match_uncaptured_pairs_csr`:
+        // lengths outside [25, 320] or perfect off-target s0_as >= l1 + l2 always return (None, false).
+        let fast_rejected_by_patch = !in_skip
+            && (l1 < 25
+                || l2 < 25
+                || l1 > 320
+                || l2 > 320
+                || s0_as.is_some_and(|a| a >= tot_len as i32));
+
+        if !need_retain && fast_rejected_by_patch {
+            queried_uncap_count += 1;
+            continue;
+        }
+
         s1.make_ascii_uppercase();
         s2.make_ascii_uppercase();
 
-        let qn_str = String::from_utf8_lossy(qn_bytes).into_owned();
-        if in_s0 || retained_raw.contains_key(&qn_str) {
+        if need_retain {
             retained_raw.insert(
-                qn_str.clone(),
+                qn_ref.to_owned(),
                 (s1.clone(), q1.clone(), s2.clone(), q2.clone()),
             );
         }
         if !in_skip {
-            let s0_as = s0_proper_pair_as_map.get(&qn_str).copied();
-            batch_pairs.push((qn_str, s1.clone(), s2.clone(), s0_as));
-            batch_quals.push((q1.clone(), q2.clone()));
-            if batch_pairs.len() >= eff_batch {
-                flush_batch(
-                    &mut batch_pairs,
-                    &mut batch_quals,
-                    &mut retained_raw,
-                    &mut final_wanted,
-                    &mut rescued_tuples,
-                    &mut queried_uncap_count,
-                    &mut match_wall_s,
-                )?;
+            if fast_rejected_by_patch {
+                queried_uncap_count += 1;
+            } else {
+                batch_pairs.push((qn_cow.into_owned(), s1.clone(), s2.clone(), s0_as));
+                batch_quals.push((q1.clone(), q2.clone()));
+                if batch_pairs.len() >= eff_batch {
+                    flush_batch(
+                        &mut batch_pairs,
+                        &mut batch_quals,
+                        &mut retained_raw,
+                        &mut final_wanted,
+                        &mut rescued_tuples,
+                        &mut queried_uncap_count,
+                        &mut match_wall_s,
+                    )?;
+                }
             }
         }
     }
@@ -1249,5 +1273,98 @@ mod tests {
                 "candidate_indel_fastq.tsv byte mismatch at batch_size={bsz}"
             );
         }
+    }
+
+    #[test]
+    fn stream_patch_v2_pregate_preserves_counts_retained_updates_and_multithread_bit_identity() {
+        use crate::patch_matcher::{CsrSyncmerPatchIndex, PatchContigEntry};
+
+        let seq = b"ACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGTACGT".to_vec();
+        let index = CsrSyncmerPatchIndex::build(vec![PatchContigEntry {
+            contig_id: 0,
+            cluster_index: 0,
+            is_alt: false,
+            chrom: "chr1".into(),
+            win_lo0: 1000,
+            focal_pos0: 1025,
+            ref_len: 1,
+            alt_len: 1,
+            cap_lo_rel: 10,
+            cap_hi_rel: 50,
+            coord_segments: Vec::new(),
+            seq: seq.clone(),
+        }]);
+
+        let td = tempfile::tempdir().unwrap();
+        let fq1 = td.path().join("r1.fq");
+        let fq2 = td.path().join("r2.fq");
+        let short_seq = b"ACGTACGTAC"; // < 25bp fast-rejected
+        let normal_seq = b"ACGTACGTACGTACGTACGTACGTACGTACGT"; // 32bp
+        let mut f1 = Vec::new();
+        let mut f2 = Vec::new();
+        for (qn, s, qch) in [
+            ("short_read", short_seq.as_slice(), b'I'),
+            ("perfect_s0_only", normal_seq.as_slice(), b'J'),
+            ("s0_wanted_and_high_as", normal_seq.as_slice(), b'K'),
+        ] {
+            let q = vec![qch; s.len()];
+            f1.extend_from_slice(format!("@{qn}/1\n").as_bytes());
+            f1.extend_from_slice(s);
+            f1.extend_from_slice(b"\n+\n");
+            f1.extend_from_slice(&q);
+            f1.extend_from_slice(b"\n");
+            f2.extend_from_slice(format!("@{qn}/2\n").as_bytes());
+            f2.extend_from_slice(s);
+            f2.extend_from_slice(b"\n+\n");
+            f2.extend_from_slice(&q);
+            f2.extend_from_slice(b"\n");
+        }
+        fs::write(&fq1, &f1).unwrap();
+        fs::write(&fq2, &f2).unwrap();
+
+        let s0_wanted = vec!["s0_wanted_and_high_as".to_owned()];
+        let mut s0_as_map = FxHashMap::default();
+        s0_as_map.insert("perfect_s0_only".to_owned(), 64_i32); // == tot_len
+        s0_as_map.insert("s0_wanted_and_high_as".to_owned(), 64_i32);
+
+        let out_1t = td.path().join("out_1t.tsv");
+        let out_4t = td.path().join("out_4t.tsv");
+        let (q1, _, r1, m1) = stream_patch_v2_and_write_candidates_chunked(
+            &fq1,
+            &fq2,
+            &s0_wanted,
+            Vec::new(),
+            &s0_as_map,
+            &index,
+            &out_1t,
+            Vec::new(),
+            1,
+            2,
+        )
+        .unwrap();
+        let (q4, _, r4, m4) = stream_patch_v2_and_write_candidates_chunked(
+            &fq1,
+            &fq2,
+            &s0_wanted,
+            Vec::new(),
+            &s0_as_map,
+            &index,
+            &out_4t,
+            Vec::new(),
+            4,
+            2,
+        )
+        .unwrap();
+
+        // All 3 unskipped pairs count toward queried_uncap_count; s0_wanted still retained in TSV!
+        assert_eq!(q1, 3);
+        assert_eq!((q1, &r1, &m1), (q4, &r4, &m4));
+        assert!(m1.is_empty());
+        let b1 = fs::read(&out_1t).unwrap();
+        let b4 = fs::read(&out_4t).unwrap();
+        assert_eq!(b1, b4);
+        assert!(std::str::from_utf8(&b1)
+            .unwrap()
+            .starts_with("s0_wanted_and_high_as\t"));
     }
 }
