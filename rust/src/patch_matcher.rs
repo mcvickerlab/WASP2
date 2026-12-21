@@ -18,9 +18,9 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 use rayon::prelude::*;
 use rustc_hash::FxHashMap;
+use std::sync::OnceLock;
 
 use crate::combinatorics_cli::shared_rayon_pool;
-use crate::fast_kernels::base_iupac_mask;
 
 const K_SYNCMER: usize = 16;
 const S_SUBMER: usize = 6;
@@ -30,6 +30,70 @@ const MAX_MYERS_M: usize = 320; // `[u64; 5]` stack words natively cover up to `
 const LN_100: f64 = 4.605_170_185_988_092;
 const LN_025: f64 = -1.386_294_361_119_890_6;
 const LN_6: f64 = 1.791_759_469_228_055;
+const PREFIX_BITS: usize = 16;
+const PREFIX_BUCKETS: usize = 1 << PREFIX_BITS;
+
+const BASE_TO_2BIT: [u8; 256] = {
+    let mut t = [0xFF_u8; 256];
+    t[b'A' as usize] = 0;
+    t[b'a' as usize] = 0;
+    t[b'C' as usize] = 1;
+    t[b'c' as usize] = 1;
+    t[b'G' as usize] = 2;
+    t[b'g' as usize] = 2;
+    t[b'T' as usize] = 3;
+    t[b't' as usize] = 3;
+    t
+};
+
+const COMPLEMENT_LUT: [u8; 256] = {
+    let mut t = [b'N'; 256];
+    t[b'A' as usize] = b'T';
+    t[b'a' as usize] = b'T';
+    t[b'C' as usize] = b'G';
+    t[b'c' as usize] = b'G';
+    t[b'G' as usize] = b'C';
+    t[b'g' as usize] = b'C';
+    t[b'T' as usize] = b'A';
+    t[b't' as usize] = b'A';
+    t
+};
+
+/// Exact lookup table matching `crate::fast_kernels::base_iupac_mask`.
+const IUPAC_MASK_LUT: [u8; 256] = {
+    let mut t = [0_u8; 256];
+    t[b'A' as usize] = 0b0001;
+    t[b'a' as usize] = 0b0001;
+    t[b'C' as usize] = 0b0010;
+    t[b'c' as usize] = 0b0010;
+    t[b'G' as usize] = 0b0100;
+    t[b'g' as usize] = 0b0100;
+    t[b'T' as usize] = 0b1000;
+    t[b't' as usize] = 0b1000;
+    t[b'R' as usize] = 0b0101;
+    t[b'r' as usize] = 0b0101;
+    t[b'Y' as usize] = 0b1010;
+    t[b'y' as usize] = 0b1010;
+    t[b'S' as usize] = 0b0110;
+    t[b's' as usize] = 0b0110;
+    t[b'W' as usize] = 0b1001;
+    t[b'w' as usize] = 0b1001;
+    t[b'K' as usize] = 0b1100;
+    t[b'k' as usize] = 0b1100;
+    t[b'M' as usize] = 0b0011;
+    t[b'm' as usize] = 0b0011;
+    t[b'B' as usize] = 0b1110;
+    t[b'b' as usize] = 0b1110;
+    t[b'D' as usize] = 0b1101;
+    t[b'd' as usize] = 0b1101;
+    t[b'H' as usize] = 0b1011;
+    t[b'h' as usize] = 0b1011;
+    t[b'V' as usize] = 0b0111;
+    t[b'v' as usize] = 0b0111;
+    t[b'N' as usize] = 0b1111;
+    t[b'n' as usize] = 0b1111;
+    t
+};
 
 #[derive(Clone, Debug)]
 pub struct PatchContigEntry {
@@ -58,45 +122,69 @@ struct SyncmerPosting {
 pub struct CsrSyncmerPatchIndex {
     pub contigs: Vec<PatchContigEntry>,
     pub contigs_by_cluster: FxHashMap<u32, Vec<u32>>,
+    /// Pre-encoded 4-bit IUPAC masks per contig (avoids per-base decoding inside Myers loops).
+    contig_iupac: Vec<Vec<u8>>,
+    /// Compact 1-word 2-bit blocked Bloom filter (~1 byte/key) rejecting >95% of non-matching
+    /// syncmers in a single L2 cache line before touching `prefix_offsets` / `keys`.
+    bloom: Vec<u64>,
+    bloom_word_mask: usize,
     keys: Vec<u32>,
+    /// 16-bit prefix directory into `keys` (`len == 65537`), reducing lookup to ~1 cache line.
+    prefix_offsets: Vec<u32>,
     offsets: Vec<u32>,
-    postings: Vec<SyncmerPosting>,
+    /// Deduplicated `cluster_index` values per syncmer key.
+    cluster_postings: Vec<u32>,
 }
 
 #[inline]
-fn splitmix64(mut x: u64) -> u64 {
+const fn splitmix64(mut x: u64) -> u64 {
     x = x.wrapping_add(0x9E37_79B9_7F4A_7C15);
     x = (x ^ (x >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
     x = (x ^ (x >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
     x ^ (x >> 31)
 }
 
+/// Order-preserving 16-bit rank of `splitmix64(sub as u64)` for all 4,096 12-bit 6-mers.
+/// Because `splitmix64` is a bijection on `u64`, `rank[a] < rank[b]` iff `splitmix64(a) < splitmix64(b)`
+/// and `rank[a] == rank[b]` iff `a == b`, while fitting in 8 KiB of L1d cache.
 #[inline]
-fn is_closed_syncmer_k16_s6(kmer32: u32) -> bool {
-    // 11 overlapping 6-mers (`12` bits each) inside 32-bit `k = 16` k-mer:
-    let mut min_h = u64::MAX;
-    let mut min_pos = 0_usize;
-    let mut tie_end = false;
-    for pos in 0..=(K_SYNCMER - S_SUBMER) {
-        let shift = 2 * (K_SYNCMER - S_SUBMER - pos);
-        let sub = (kmer32 >> shift) & 0xFFF;
-        let h = splitmix64(sub as u64);
-        if h < min_h {
-            min_h = h;
-            min_pos = pos;
-            tie_end = pos == 0 || pos == (K_SYNCMER - S_SUBMER);
-        } else if h == min_h && (pos == 0 || pos == (K_SYNCMER - S_SUBMER)) {
-            tie_end = true;
+fn submer_rank_lut() -> &'static [u16; 4096] {
+    static LUT: OnceLock<[u16; 4096]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut pairs: Vec<(u64, u16)> = (0..4096_u16)
+            .map(|sub| (splitmix64(sub as u64), sub))
+            .collect();
+        pairs.sort_unstable_by_key(|&(h, _)| h);
+        let mut ranks = [0_u16; 4096];
+        for (rank, &(_, sub)) in pairs.iter().enumerate() {
+            ranks[sub as usize] = rank as u16;
         }
-    }
-    min_pos == 0 || min_pos == (K_SYNCMER - S_SUBMER) || tie_end
+        ranks
+    })
+}
+
+#[inline]
+fn is_closed_syncmer_k16_s6_with_lut(kmer32: u32, rank_lut: &[u16; 4096]) -> bool {
+    let h0 = rank_lut[((kmer32 >> 20) & 0xFFF) as usize];
+    let h10 = rank_lut[(kmer32 & 0xFFF) as usize];
+    let end_min = h0.min(h10);
+    // Closed syncmer iff global min across all 11 6-mers is attained at pos 0 or pos 10.
+    rank_lut[((kmer32 >> 18) & 0xFFF) as usize] >= end_min
+        && rank_lut[((kmer32 >> 16) & 0xFFF) as usize] >= end_min
+        && rank_lut[((kmer32 >> 14) & 0xFFF) as usize] >= end_min
+        && rank_lut[((kmer32 >> 12) & 0xFFF) as usize] >= end_min
+        && rank_lut[((kmer32 >> 10) & 0xFFF) as usize] >= end_min
+        && rank_lut[((kmer32 >> 8) & 0xFFF) as usize] >= end_min
+        && rank_lut[((kmer32 >> 6) & 0xFFF) as usize] >= end_min
+        && rank_lut[((kmer32 >> 4) & 0xFFF) as usize] >= end_min
+        && rank_lut[((kmer32 >> 2) & 0xFFF) as usize] >= end_min
 }
 
 fn expand_iupac_k16(window16: &[u8], out: &mut Vec<u32>) {
     out.clear();
     out.push(0_u32);
     for &b in window16 {
-        let mask = base_iupac_mask(b);
+        let mask = IUPAC_MASK_LUT[b as usize];
         let n_bits = mask.count_ones() as usize;
         if n_bits == 0 || n_bits > 2 || out.len() * n_bits > MAX_IUPAC_EXPANSION {
             out.clear();
@@ -133,30 +221,84 @@ fn expand_iupac_k16(window16: &[u8], out: &mut Vec<u32>) {
 
 impl CsrSyncmerPatchIndex {
     pub fn build(contigs: Vec<PatchContigEntry>) -> Self {
-        let mut raw_entries: Vec<(u32, SyncmerPosting)> = Vec::new();
+        let rank_lut = submer_rank_lut();
+        let total_bases: usize = contigs.iter().map(|c| c.seq.len()).sum();
+        let mut raw_entries: Vec<(u32, SyncmerPosting)> = Vec::with_capacity(total_bases / 4);
         let mut exp_buf: Vec<u32> = Vec::with_capacity(MAX_IUPAC_EXPANSION);
         let mut contigs_by_cluster: FxHashMap<u32, Vec<u32>> = FxHashMap::default();
+        let mut contig_iupac: Vec<Vec<u8>> = Vec::with_capacity(contigs.len());
+        let mut ring = [0_u16; 16];
 
         for c in &contigs {
             contigs_by_cluster
                 .entry(c.cluster_index)
                 .or_default()
                 .push(c.contig_id);
+            contig_iupac.push(c.seq.iter().map(|&b| IUPAC_MASK_LUT[b as usize]).collect());
             if c.seq.len() < K_SYNCMER {
                 continue;
             }
             let max_pos = (c.seq.len() - K_SYNCMER).min(u16::MAX as usize);
-            for pos in 0..=max_pos {
-                expand_iupac_k16(&c.seq[pos..pos + K_SYNCMER], &mut exp_buf);
-                for &k32 in &exp_buf {
-                    if is_closed_syncmer_k16_s6(k32) {
-                        raw_entries.push((
-                            k32,
-                            SyncmerPosting {
-                                contig_id: c.contig_id,
-                                pos: pos as u16,
-                            },
-                        ));
+            let scan_end = max_pos + K_SYNCMER;
+
+            // Rolling pure-ACGT fast path; fall back to `expand_iupac_k16` only on windows
+            // touching a non-ACGT IUPAC base.
+            let mut rolling = 0_u32;
+            let mut valid_run = 0_usize;
+            let mut ring_idx = 0_usize;
+            for (end_i, &b) in c.seq[..scan_end].iter().enumerate() {
+                let code = BASE_TO_2BIT[b as usize];
+                if code < 4 {
+                    rolling = (rolling << 2) | (code as u32);
+                    valid_run += 1;
+                    if valid_run >= S_SUBMER {
+                        ring[ring_idx & 15] = rank_lut[(rolling & 0xFFF) as usize];
+                        if valid_run >= K_SYNCMER {
+                            let end_min =
+                                ring[ring_idx.wrapping_sub(10) & 15].min(ring[ring_idx & 15]);
+                            let m12 = ring[ring_idx.wrapping_sub(1) & 15]
+                                .min(ring[ring_idx.wrapping_sub(2) & 15]);
+                            let m34 = ring[ring_idx.wrapping_sub(3) & 15]
+                                .min(ring[ring_idx.wrapping_sub(4) & 15]);
+                            let m56 = ring[ring_idx.wrapping_sub(5) & 15]
+                                .min(ring[ring_idx.wrapping_sub(6) & 15]);
+                            let m78 = ring[ring_idx.wrapping_sub(7) & 15]
+                                .min(ring[ring_idx.wrapping_sub(8) & 15]);
+                            let i_min = m12
+                                .min(m34)
+                                .min(m56.min(m78))
+                                .min(ring[ring_idx.wrapping_sub(9) & 15]);
+                            if end_min <= i_min {
+                                let pos = end_i + 1 - K_SYNCMER;
+                                raw_entries.push((
+                                    rolling,
+                                    SyncmerPosting {
+                                        contig_id: c.contig_id,
+                                        pos: pos as u16,
+                                    },
+                                ));
+                            }
+                        }
+                        ring_idx += 1;
+                    }
+                } else {
+                    rolling = 0;
+                    valid_run = 0;
+                    ring_idx = 0;
+                }
+                if valid_run < K_SYNCMER && end_i + 1 >= K_SYNCMER {
+                    let pos = end_i + 1 - K_SYNCMER;
+                    expand_iupac_k16(&c.seq[pos..pos + K_SYNCMER], &mut exp_buf);
+                    for &k32 in &exp_buf {
+                        if is_closed_syncmer_k16_s6_with_lut(k32, rank_lut) {
+                            raw_entries.push((
+                                k32,
+                                SyncmerPosting {
+                                    contig_id: c.contig_id,
+                                    pos: pos as u16,
+                                },
+                            ));
+                        }
                     }
                 }
             }
@@ -164,9 +306,11 @@ impl CsrSyncmerPatchIndex {
 
         raw_entries.sort_unstable_by_key(|x| (x.0, x.1.contig_id, x.1.pos));
 
-        let mut keys: Vec<u32> = Vec::new();
-        let mut offsets: Vec<u32> = vec![0];
-        let mut postings: Vec<SyncmerPosting> = Vec::new();
+        let mut keys: Vec<u32> = Vec::with_capacity(raw_entries.len() / 2);
+        let mut offsets: Vec<u32> = Vec::with_capacity(raw_entries.len() / 2 + 1);
+        offsets.push(0);
+        let mut cluster_postings: Vec<u32> = Vec::with_capacity(raw_entries.len() / 2);
+        let mut cl_dedup: Vec<u32> = Vec::with_capacity(MAX_SYNCMER_FREQ);
 
         let mut i = 0;
         while i < raw_entries.len() {
@@ -187,150 +331,286 @@ impl CsrSyncmerPatchIndex {
             }
             if distinct_clusters <= MAX_SYNCMER_FREQ && (j - i) <= MAX_SYNCMER_FREQ * 8 {
                 keys.push(k);
+                cl_dedup.clear();
+                let mut prev_cl = u32::MAX;
                 for item in &raw_entries[i..j] {
-                    postings.push(item.1);
+                    let cl = contigs[item.1.contig_id as usize].cluster_index;
+                    if cl != prev_cl {
+                        if !cl_dedup.contains(&cl) {
+                            cl_dedup.push(cl);
+                        }
+                        prev_cl = cl;
+                    }
                 }
-                offsets.push(postings.len() as u32);
+                cluster_postings.extend_from_slice(&cl_dedup);
+                offsets.push(cluster_postings.len() as u32);
             }
             i = j;
+        }
+
+        // Build 16-bit prefix directory into sorted `keys` and 1-word 2-bit blocked Bloom filter:
+        let mut prefix_offsets = vec![0_u32; PREFIX_BUCKETS + 1];
+        let n_words = (keys.len().div_ceil(8))
+            .next_power_of_two()
+            .clamp(1024, 1 << 20);
+        let bloom_word_mask = n_words - 1;
+        let mut bloom = vec![0_u64; n_words];
+        for &k in &keys {
+            prefix_offsets[((k >> 16) as usize) + 1] += 1;
+            let h = k.wrapping_mul(0x9E37_79B1);
+            let w_idx = ((h >> 6) as usize) & bloom_word_mask;
+            let bits = (1_u64 << (h & 63)) | (1_u64 << ((h >> 26) & 63));
+            bloom[w_idx] |= bits;
+        }
+        for b in 1..=PREFIX_BUCKETS {
+            prefix_offsets[b] += prefix_offsets[b - 1];
         }
 
         Self {
             contigs,
             contigs_by_cluster,
+            contig_iupac,
+            bloom,
+            bloom_word_mask,
             keys,
+            prefix_offsets,
             offsets,
-            postings,
+            cluster_postings,
         }
     }
 
     pub fn memory_bytes(&self) -> usize {
-        self.keys.len() * 4
+        self.bloom.len() * 8
+            + self.keys.len() * 4
+            + self.prefix_offsets.len() * 4
             + self.offsets.len() * 4
-            + self.postings.len() * 8
-            + self.contigs.iter().map(|c| c.seq.len() + 64).sum::<usize>()
+            + self.cluster_postings.len() * 4
+            + self
+                .contigs
+                .iter()
+                .map(|c| c.seq.len() * 2 + 64)
+                .sum::<usize>()
     }
 
     #[inline]
-    fn lookup_postings(&self, k32: u32) -> &[SyncmerPosting] {
-        match self.keys.binary_search(&k32) {
-            Ok(idx) => {
+    fn lookup_clusters(&self, k32: u32) -> &[u32] {
+        let h = k32.wrapping_mul(0x9E37_79B1);
+        let w_idx = ((h >> 6) as usize) & self.bloom_word_mask;
+        let bits = (1_u64 << (h & 63)) | (1_u64 << ((h >> 26) & 63));
+        if (self.bloom[w_idx] & bits) != bits {
+            return &[];
+        }
+        let bucket = (k32 >> 16) as usize;
+        let lo = self.prefix_offsets[bucket] as usize;
+        let hi = self.prefix_offsets[bucket + 1] as usize;
+        if lo == hi {
+            return &[];
+        }
+        let slice = &self.keys[lo..hi];
+        let found = if slice.len() <= 8 {
+            slice.iter().position(|&x| x == k32)
+        } else {
+            slice.binary_search(&k32).ok()
+        };
+        match found {
+            Some(rel) => {
+                let idx = lo + rel;
                 let s = self.offsets[idx] as usize;
                 let e = self.offsets[idx + 1] as usize;
-                &self.postings[s..e]
+                &self.cluster_postings[s..e]
             }
-            Err(_) => &[],
+            None => &[],
         }
     }
 }
 
 #[inline]
-fn extract_acgt_syncmers(seq: &[u8], out: &mut Vec<u32>) {
-    out.clear();
+fn for_each_acgt_syncmer(seq: &[u8], rank_lut: &[u16; 4096], mut f: impl FnMut(u32)) {
     if seq.len() < K_SYNCMER {
         return;
     }
     let mut rolling = 0_u32;
     let mut valid_run = 0_usize;
+    let mut ring = [0_u16; 16];
+    let mut ring_idx = 0_usize;
     for &b in seq {
-        let code = match b.to_ascii_uppercase() {
-            b'A' => Some(0_u32),
-            b'C' => Some(1_u32),
-            b'G' => Some(2_u32),
-            b'T' => Some(3_u32),
-            _ => None,
-        };
-        if let Some(c) = code {
-            rolling = (rolling << 2) | c;
+        let code = BASE_TO_2BIT[b as usize];
+        if code < 4 {
+            rolling = (rolling << 2) | (code as u32);
             valid_run += 1;
-            if valid_run >= K_SYNCMER && is_closed_syncmer_k16_s6(rolling) {
-                out.push(rolling);
+            if valid_run >= S_SUBMER {
+                let r = rank_lut[(rolling & 0xFFF) as usize];
+                ring[ring_idx & 15] = r;
+                if valid_run >= K_SYNCMER {
+                    let end_min = ring[ring_idx.wrapping_sub(10) & 15].min(r);
+                    let m12 = ring[ring_idx.wrapping_sub(1) & 15]
+                        .min(ring[ring_idx.wrapping_sub(2) & 15]);
+                    let m34 = ring[ring_idx.wrapping_sub(3) & 15]
+                        .min(ring[ring_idx.wrapping_sub(4) & 15]);
+                    let m56 = ring[ring_idx.wrapping_sub(5) & 15]
+                        .min(ring[ring_idx.wrapping_sub(6) & 15]);
+                    let m78 = ring[ring_idx.wrapping_sub(7) & 15]
+                        .min(ring[ring_idx.wrapping_sub(8) & 15]);
+                    let i_min = m12
+                        .min(m34)
+                        .min(m56.min(m78))
+                        .min(ring[ring_idx.wrapping_sub(9) & 15]);
+                    if end_min <= i_min {
+                        f(rolling);
+                    }
+                }
+                ring_idx += 1;
             }
         } else {
             rolling = 0;
             valid_run = 0;
+            ring_idx = 0;
         }
     }
 }
 
-/// IUPAC-aware `[u64; 5]` bit-parallel Myers semiglobal alignment (`m <= 320`), returning up to `4`
-/// well-separated (`>= 16 bp`) best local-minimum `(edits, end_pos_exclusive)` placements (`<= max_edits`).
-fn myers_iupac_semiglobal_top4(
-    query: &[u8],
-    target: &[u8],
+/// Precomputed `[u64; 5]` pattern bitmasks for IUPAC-aware Myers alignment.
+struct MyersPattern {
+    peq: [[u64; 5]; 16],
+    len: usize,
+    n_words: usize,
+}
+
+impl MyersPattern {
+    fn from_query(query: &[u8]) -> Self {
+        let m = query.len();
+        let n_words = m.div_ceil(64);
+        let mut peq = [[0_u64; 5]; 16];
+        // Populate the 4 primary base bitmasks (A=1, C=2, G=4, T=8) in a single pass.
+        for (idx, &qb) in query.iter().enumerate() {
+            let qm = IUPAC_MASK_LUT[qb as usize];
+            let word = idx >> 6;
+            let bit = 1_u64 << (idx & 63);
+            if (qm & 0b0001) != 0 {
+                peq[1][word] |= bit;
+            }
+            if (qm & 0b0010) != 0 {
+                peq[2][word] |= bit;
+            }
+            if (qm & 0b0100) != 0 {
+                peq[4][word] |= bit;
+            }
+            if (qm & 0b1000) != 0 {
+                peq[8][word] |= bit;
+            }
+        }
+        // Derive the remaining 11 multi-bit IUPAC masks via bitwise OR.
+        #[allow(clippy::needless_range_loop)]
+        for w in 0..n_words {
+            let a = peq[1][w];
+            let c = peq[2][w];
+            let g = peq[4][w];
+            let t = peq[8][w];
+            let ac = a | c;
+            peq[3][w] = ac;
+            peq[5][w] = a | g;
+            peq[6][w] = c | g;
+            let acg = ac | g;
+            peq[7][w] = acg;
+            peq[9][w] = a | t;
+            peq[10][w] = c | t;
+            peq[11][w] = ac | t;
+            peq[12][w] = g | t;
+            peq[13][w] = peq[5][w] | t;
+            peq[14][w] = peq[6][w] | t;
+            peq[15][w] = acg | t;
+        }
+        Self {
+            peq,
+            len: m,
+            n_words,
+        }
+    }
+}
+
+#[inline]
+fn myers_top4_words<const W: usize>(
+    pat: &MyersPattern,
+    target_masks: &[u8],
     max_edits: u32,
     out: &mut [(u32, usize); 4],
 ) -> usize {
-    let m = query.len();
-    if m == 0 || m > MAX_MYERS_M || target.is_empty() {
-        return 0;
-    }
-    // Prebuild `[u64; 5]` pattern bitmasks for each of the 16 4-bit IUPAC masks (`0..16`):
-    let mut peq = [[0_u64; 5]; 16];
-    for (idx, &qb) in query.iter().enumerate() {
-        let qm = base_iupac_mask(qb) as usize;
-        let word = idx >> 6;
-        let bit = 1_u64 << (idx & 63);
-        for (t_mask, peq_slot) in peq.iter_mut().enumerate().skip(1) {
-            if (qm & t_mask) != 0 {
-                peq_slot[word] |= bit;
-            }
-        }
-    }
-
-    let n_words = m.div_ceil(64);
-    let last_w = n_words - 1;
+    let m = pat.len;
+    let last_w = W - 1;
     let last_bit = 1_u64 << ((m - 1) & 63);
-    let mut valid_mask = [u64::MAX; 5];
     let rem = m & 63;
-    if rem != 0 {
-        valid_mask[last_w] = (1_u64 << rem) - 1;
-    }
+    let last_valid_mask = if rem != 0 {
+        (1_u64 << rem) - 1
+    } else {
+        u64::MAX
+    };
 
-    let mut pv = valid_mask;
-    let mut mv = [0_u64; 5];
+    let mut pv = [u64::MAX; W];
+    pv[last_w] = last_valid_mask;
+    let mut mv = [0_u64; W];
     let mut score = m as u32;
     let mut n_cand = 0_usize;
 
-    for (j, &tb) in target.iter().enumerate() {
-        let tm = (base_iupac_mask(tb) & 0x0F) as usize;
-        let eq_arr = &peq[tm];
+    for (j, &tm) in target_masks.iter().enumerate() {
+        let eq_arr = &pat.peq[(tm & 0x0F) as usize];
         let mut ph_carry = 0_u64;
         let mut mh_carry = 0_u64;
         let mut add_carry = false;
 
-        for w in 0..n_words {
+        for w in 0..W {
             let eq = eq_arr[w];
             let p = pv[w];
             let m_v = mv[w];
 
             let xv = eq | m_v;
             let a = eq & p;
-            let (sum1, c1) = a.overflowing_add(p);
-            let (sum2, c2) = sum1.overflowing_add(u64::from(add_carry));
-            add_carry = c1 || c2;
+            let sum2 = if W == 1 {
+                a.wrapping_add(p)
+            } else if w == 0 {
+                let (s1, c1) = a.overflowing_add(p);
+                add_carry = c1;
+                s1
+            } else {
+                let (s1, c1) = a.overflowing_add(p);
+                let (s2, c2) = s1.overflowing_add(u64::from(add_carry));
+                add_carry = c1 || c2;
+                s2
+            };
 
             let xh = (sum2 ^ p) | eq;
-            let ph = (m_v | !(xh | p)) & valid_mask[w];
+            let mut ph = m_v | !(xh | p);
             let mh = p & xh;
 
             if w == last_w {
-                if (ph & last_bit) != 0 {
-                    score += 1;
-                } else if (mh & last_bit) != 0 {
-                    score -= 1;
-                }
+                ph &= last_valid_mask;
+                score = score
+                    .wrapping_add(u32::from((ph & last_bit) != 0))
+                    .wrapping_sub(u32::from((mh & last_bit) != 0));
             }
 
-            let next_ph_carry = ph >> 63;
-            let next_mh_carry = mh >> 63;
-            let ph_s = (ph << 1) | ph_carry;
-            let mh_s = (mh << 1) | mh_carry;
-            ph_carry = next_ph_carry;
-            mh_carry = next_mh_carry;
+            let (ph_s, mh_s) = if W == 1 || w == 0 {
+                if W > 1 {
+                    ph_carry = ph >> 63;
+                    mh_carry = mh >> 63;
+                }
+                (ph << 1, mh << 1)
+            } else {
+                let next_ph = ph >> 63;
+                let next_mh = mh >> 63;
+                let ps = (ph << 1) | ph_carry;
+                let ms = (mh << 1) | mh_carry;
+                ph_carry = next_ph;
+                mh_carry = next_mh;
+                (ps, ms)
+            };
 
-            mv[w] = (ph_s & xv) & valid_mask[w];
-            pv[w] = (mh_s | !(xv | ph_s)) & valid_mask[w];
+            if w == last_w {
+                mv[w] = (ph_s & xv) & last_valid_mask;
+                pv[w] = (mh_s | !(xv | ph_s)) & last_valid_mask;
+            } else {
+                mv[w] = ph_s & xv;
+                pv[w] = mh_s | !(xv | ph_s);
+            }
         }
 
         if score <= max_edits {
@@ -351,7 +631,6 @@ fn myers_iupac_semiglobal_top4(
                     out[n_cand] = (score, end_pos);
                     n_cand += 1;
                 } else {
-                    // Replace worst in `out`:
                     let mut worst_i = 0;
                     for k in 1..4 {
                         if out[k].0 > out[worst_i].0 {
@@ -370,32 +649,205 @@ fn myers_iupac_semiglobal_top4(
 }
 
 #[inline]
-fn myers_iupac_semiglobal_best(
-    query: &[u8],
-    target: &[u8],
+fn myers_best_words<const W: usize>(
+    pat: &MyersPattern,
+    target_masks: &[u8],
     max_edits: u32,
 ) -> Option<(u32, usize)> {
-    let mut buf = [(0_u32, 0_usize); 4];
-    let n = myers_iupac_semiglobal_top4(query, target, max_edits, &mut buf);
-    if n > 0 {
-        Some(buf[0])
+    let m = pat.len;
+    let last_w = W - 1;
+    let last_bit = 1_u64 << ((m - 1) & 63);
+    let rem = m & 63;
+    let last_valid_mask = if rem != 0 {
+        (1_u64 << rem) - 1
+    } else {
+        u64::MAX
+    };
+
+    let mut pv = [u64::MAX; W];
+    pv[last_w] = last_valid_mask;
+    let mut mv = [0_u64; W];
+    let mut score = m as u32;
+    let mut best_score = max_edits.saturating_add(1);
+    let mut best_end = 0_usize;
+
+    for (j, &tm) in target_masks.iter().enumerate() {
+        let eq_arr = &pat.peq[(tm & 0x0F) as usize];
+        let mut ph_carry = 0_u64;
+        let mut mh_carry = 0_u64;
+        let mut add_carry = false;
+
+        for w in 0..W {
+            let eq = eq_arr[w];
+            let p = pv[w];
+            let m_v = mv[w];
+
+            let xv = eq | m_v;
+            let a = eq & p;
+            let sum2 = if W == 1 {
+                a.wrapping_add(p)
+            } else if w == 0 {
+                let (s1, c1) = a.overflowing_add(p);
+                add_carry = c1;
+                s1
+            } else {
+                let (s1, c1) = a.overflowing_add(p);
+                let (s2, c2) = s1.overflowing_add(u64::from(add_carry));
+                add_carry = c1 || c2;
+                s2
+            };
+
+            let xh = (sum2 ^ p) | eq;
+            let mut ph = m_v | !(xh | p);
+            let mh = p & xh;
+
+            if w == last_w {
+                ph &= last_valid_mask;
+                score = score
+                    .wrapping_add(u32::from((ph & last_bit) != 0))
+                    .wrapping_sub(u32::from((mh & last_bit) != 0));
+            }
+
+            let (ph_s, mh_s) = if W == 1 || w == 0 {
+                if W > 1 {
+                    ph_carry = ph >> 63;
+                    mh_carry = mh >> 63;
+                }
+                (ph << 1, mh << 1)
+            } else {
+                let next_ph = ph >> 63;
+                let next_mh = mh >> 63;
+                let ps = (ph << 1) | ph_carry;
+                let ms = (mh << 1) | mh_carry;
+                ph_carry = next_ph;
+                mh_carry = next_mh;
+                (ps, ms)
+            };
+
+            if w == last_w {
+                mv[w] = (ph_s & xv) & last_valid_mask;
+                pv[w] = (mh_s | !(xv | ph_s)) & last_valid_mask;
+            } else {
+                mv[w] = ph_s & xv;
+                pv[w] = mh_s | !(xv | ph_s);
+            }
+        }
+
+        if score < best_score {
+            best_score = score;
+            best_end = j + 1;
+        }
+    }
+
+    if best_score <= max_edits {
+        Some((best_score, best_end))
     } else {
         None
     }
 }
 
 #[inline]
+fn myers_pattern_top4(
+    pat: &MyersPattern,
+    target_masks: &[u8],
+    max_edits: u32,
+    out: &mut [(u32, usize); 4],
+) -> usize {
+    if pat.len == 0 || pat.len > MAX_MYERS_M || target_masks.is_empty() {
+        return 0;
+    }
+    match pat.n_words {
+        1 => myers_top4_words::<1>(pat, target_masks, max_edits, out),
+        2 => myers_top4_words::<2>(pat, target_masks, max_edits, out),
+        3 => myers_top4_words::<3>(pat, target_masks, max_edits, out),
+        4 => myers_top4_words::<4>(pat, target_masks, max_edits, out),
+        _ => myers_top4_words::<5>(pat, target_masks, max_edits, out),
+    }
+}
+
+#[inline]
+fn myers_pattern_best(
+    pat: &MyersPattern,
+    target_masks: &[u8],
+    max_edits: u32,
+) -> Option<(u32, usize)> {
+    if pat.len == 0 || pat.len > MAX_MYERS_M || target_masks.is_empty() {
+        return None;
+    }
+    match pat.n_words {
+        1 => myers_best_words::<1>(pat, target_masks, max_edits),
+        2 => myers_best_words::<2>(pat, target_masks, max_edits),
+        3 => myers_best_words::<3>(pat, target_masks, max_edits),
+        4 => myers_best_words::<4>(pat, target_masks, max_edits),
+        _ => myers_best_words::<5>(pat, target_masks, max_edits),
+    }
+}
+
+/// IUPAC-aware `[u64; 5]` bit-parallel Myers semiglobal alignment (`m <= 320`), returning up to `4`
+/// well-separated (`>= 16 bp`) best local-minimum `(edits, end_pos_exclusive)` placements (`<= max_edits`).
+#[cfg(test)]
+fn myers_iupac_semiglobal_top4(
+    query: &[u8],
+    target: &[u8],
+    max_edits: u32,
+    out: &mut [(u32, usize); 4],
+) -> usize {
+    let m = query.len();
+    if m == 0 || m > MAX_MYERS_M || target.is_empty() {
+        return 0;
+    }
+    let pat = MyersPattern::from_query(query);
+    let target_masks: Vec<u8> = target.iter().map(|&b| IUPAC_MASK_LUT[b as usize]).collect();
+    myers_pattern_top4(&pat, &target_masks, max_edits, out)
+}
+
+#[cfg(test)]
+#[inline]
+fn myers_iupac_semiglobal_best(
+    query: &[u8],
+    target: &[u8],
+    max_edits: u32,
+) -> Option<(u32, usize)> {
+    let m = query.len();
+    if m == 0 || m > MAX_MYERS_M || target.is_empty() {
+        return None;
+    }
+    let pat = MyersPattern::from_query(query);
+    let target_masks: Vec<u8> = target.iter().map(|&b| IUPAC_MASK_LUT[b as usize]).collect();
+    myers_pattern_best(&pat, &target_masks, max_edits)
+}
+
+#[inline]
+fn revcomp_into(seq: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(seq.len());
+    out.extend(seq.iter().rev().map(|&b| COMPLEMENT_LUT[b as usize]));
+}
+
+#[cfg(test)]
+#[inline]
 fn revcomp_bytes(seq: &[u8]) -> Vec<u8> {
-    seq.iter()
-        .rev()
-        .map(|&b| match b.to_ascii_uppercase() {
-            b'A' => b'T',
-            b'C' => b'G',
-            b'G' => b'C',
-            b'T' => b'A',
-            _ => b'N',
-        })
-        .collect()
+    let mut out = Vec::with_capacity(seq.len());
+    revcomp_into(seq, &mut out);
+    out
+}
+
+struct MatchScratch {
+    r1_rc: Vec<u8>,
+    r2_rc: Vec<u8>,
+    cand_clusters: Vec<(u32, u8)>,
+    best_by_cl: Vec<(u32, u32, usize, RescuedPatchCandidate)>,
+}
+
+impl MatchScratch {
+    fn new() -> Self {
+        Self {
+            r1_rc: Vec::with_capacity(MAX_MYERS_M),
+            r2_rc: Vec::with_capacity(MAX_MYERS_M),
+            cand_clusters: Vec::with_capacity(16),
+            best_by_cl: Vec::with_capacity(8),
+        }
+    }
 }
 
 #[inline]
@@ -458,11 +910,12 @@ pub fn match_uncaptured_pairs_csr(
     pairs: &[(String, Vec<u8>, Vec<u8>, Option<i32>)], // `(qname, r1_seq, r2_seq, s0_best_pair_as_opt)`
     num_threads: usize,
 ) -> Result<(Vec<RescuedPatchCandidate>, usize), String> {
+    let rank_lut = submer_rank_lut();
     let pool = shared_rayon_pool(num_threads)?;
     let results: Vec<(Option<RescuedPatchCandidate>, bool)> = pool.install(|| {
         pairs
             .par_iter()
-            .map(|(qname, r1, r2, s0_as_opt)| {
+            .map_init(MatchScratch::new, |scratch, (qname, r1, r2, s0_as_opt)| {
                 let l1 = r1.len();
                 let l2 = r2.len();
                 let tot_len = l1 + l2;
@@ -499,37 +952,60 @@ pub fn match_uncaptured_pairs_csr(
                     (((-u_gate) / LN_6).floor().max(0.0) as u32).min(((tot_len / 6).max(8)) as u32);
                 let max_mate_edits = max_pair_edits.min(18);
 
-                let r1_rc = revcomp_bytes(r1);
-                let r2_rc = revcomp_bytes(r2);
+                revcomp_into(r1, &mut scratch.r1_rc);
+                revcomp_into(r2, &mut scratch.r2_rc);
 
-                let mut seeds = Vec::with_capacity(32);
                 // Track orientation bitmask per candidate cluster: `0b01` = `(r1 fwd, r2_rc fwd)`, `0b10` = `(r2 fwd, r1_rc fwd)`:
-                let mut cand_clusters: FxHashMap<u32, u8> = FxHashMap::default();
+                scratch.cand_clusters.clear();
                 for (orient_bit, s) in [
                     (0b01_u8, r1.as_slice()),
-                    (0b01_u8, r2_rc.as_slice()),
+                    (0b01_u8, scratch.r2_rc.as_slice()),
                     (0b10_u8, r2.as_slice()),
-                    (0b10_u8, r1_rc.as_slice()),
+                    (0b10_u8, scratch.r1_rc.as_slice()),
                 ] {
-                    extract_acgt_syncmers(s, &mut seeds);
-                    for &k32 in &seeds {
-                        for post in index.lookup_postings(k32) {
-                            let cl = index.contigs[post.contig_id as usize].cluster_index;
-                            *cand_clusters.entry(cl).or_insert(0) |= orient_bit;
+                    for_each_acgt_syncmer(s, rank_lut, |k32| {
+                        for &cl in index.lookup_clusters(k32) {
+                            let cands = &mut scratch.cand_clusters;
+                            if cands.len() <= 16 {
+                                if let Some(entry) = cands.iter_mut().find(|e| e.0 == cl) {
+                                    entry.1 |= orient_bit;
+                                } else {
+                                    cands.push((cl, orient_bit));
+                                }
+                            } else {
+                                cands.push((cl, orient_bit));
+                            }
                         }
-                    }
+                    });
                 }
-                if cand_clusters.is_empty() {
+                if scratch.cand_clusters.is_empty() {
                     return (None, false);
                 }
+                if scratch.cand_clusters.len() > 1 {
+                    scratch.cand_clusters.sort_unstable_by_key(|x| x.0);
+                    let mut write = 0_usize;
+                    for read in 1..scratch.cand_clusters.len() {
+                        if scratch.cand_clusters[read].0 == scratch.cand_clusters[write].0 {
+                            scratch.cand_clusters[write].1 |= scratch.cand_clusters[read].1;
+                        } else {
+                            write += 1;
+                            scratch.cand_clusters[write] = scratch.cand_clusters[read];
+                        }
+                    }
+                    scratch.cand_clusters.truncate(write + 1);
+                }
 
-                // Best `(edits, span, chrom, m1_p0, m1_d, m2_p0, m2_d, r1_rev)` per cluster:
-                let mut best_by_cl: Vec<(u32, u32, usize, RescuedPatchCandidate)> = Vec::new();
+                // Lazily build Myers pattern bitmasks at most once per read pair per needed orientation.
+                let mut pat_r1: Option<MyersPattern> = None;
+                let mut pat_r2_rc: Option<MyersPattern> = None;
+                let mut pat_r2: Option<MyersPattern> = None;
+                let mut pat_r1_rc: Option<MyersPattern> = None;
 
-                let mut sorted_cls: Vec<(u32, u8)> = cand_clusters.into_iter().collect();
-                sorted_cls.sort_unstable_by_key(|x| x.0);
+                // Best `(cl_idx, edits, span, candidate)` per cluster:
+                scratch.best_by_cl.clear();
 
-                for (cl_idx, orient_mask) in sorted_cls {
+                for idx_cl in 0..scratch.cand_clusters.len() {
+                    let (cl_idx, orient_mask) = scratch.cand_clusters[idx_cl];
                     let Some(c_ids) = index.contigs_by_cluster.get(&cl_idx) else {
                         continue;
                     };
@@ -544,22 +1020,34 @@ pub fn match_uncaptured_pairs_csr(
                         if sub_hi <= sub_lo {
                             continue;
                         }
-                        let sub_seq = &c.seq[sub_lo..sub_hi];
+                        let sub_masks = &index.contig_iupac[cid as usize][sub_lo..sub_hi];
                         let cur_best_e = best_cl.as_ref().map_or(max_pair_edits, |b| b.0);
 
                         // Test only orientations that had >=1 closed-syncmer hit in `cl_idx`:
-                        for (bit_req, r1_is_fwd, q_f, q_r) in [
-                            (0b01_u8, true, r1.as_slice(), r2_rc.as_slice()),
-                            (0b10_u8, false, r2.as_slice(), r1_rc.as_slice()),
-                        ] {
+                        for (bit_req, r1_is_fwd) in [(0b01_u8, true), (0b10_u8, false)] {
                             if (orient_mask & bit_req) == 0 {
                                 continue;
                             }
+                            let (pat_f, pat_r) = if r1_is_fwd {
+                                (
+                                    pat_r1.get_or_insert_with(|| MyersPattern::from_query(r1)),
+                                    pat_r2_rc.get_or_insert_with(|| {
+                                        MyersPattern::from_query(&scratch.r2_rc)
+                                    }),
+                                )
+                            } else {
+                                (
+                                    pat_r2.get_or_insert_with(|| MyersPattern::from_query(r2)),
+                                    pat_r1_rc.get_or_insert_with(|| {
+                                        MyersPattern::from_query(&scratch.r1_rc)
+                                    }),
+                                )
+                            };
                             let eff_pair_max = cur_best_e.min(max_pair_edits);
                             let mut fwd_cands = [(0_u32, 0_usize); 4];
-                            let n_fwd = myers_iupac_semiglobal_top4(
-                                q_f,
-                                sub_seq,
+                            let n_fwd = myers_pattern_top4(
+                                pat_f,
+                                sub_masks,
                                 eff_pair_max.min(max_mate_edits),
                                 &mut fwd_cands,
                             );
@@ -567,15 +1055,15 @@ pub fn match_uncaptured_pairs_csr(
                                 if e_f > eff_pair_max {
                                     continue;
                                 }
-                                let rel_start_f = rel_end_f.saturating_sub(q_f.len());
-                                let r_win_hi = (rel_start_f + 1080).min(sub_seq.len());
+                                let rel_start_f = rel_end_f.saturating_sub(pat_f.len);
+                                let r_win_hi = (rel_start_f + 1080).min(sub_masks.len());
                                 if r_win_hi <= rel_start_f + 25 {
                                     continue;
                                 }
                                 let rem_budget = eff_pair_max - e_f;
-                                let Some((e_r, r_win_end)) = myers_iupac_semiglobal_best(
-                                    q_r,
-                                    &sub_seq[rel_start_f..r_win_hi],
+                                let Some((e_r, r_win_end)) = myers_pattern_best(
+                                    pat_r,
+                                    &sub_masks[rel_start_f..r_win_hi],
                                     rem_budget.min(max_mate_edits),
                                 ) else {
                                     continue;
@@ -588,7 +1076,7 @@ pub fn match_uncaptured_pairs_csr(
                                 let start_f = sub_lo + rel_start_f;
                                 let end_f = sub_lo + rel_end_f;
                                 let end_r = start_f + r_win_end;
-                                let start_r = end_r.saturating_sub(q_r.len());
+                                let start_r = end_r.saturating_sub(pat_r.len);
                                 if start_f > end_r {
                                     continue;
                                 }
@@ -600,6 +1088,9 @@ pub fn match_uncaptured_pairs_csr(
                                     || (start_r < c.cap_hi_rel && end_r > c.cap_lo_rel)
                                     || (start_f < c.cap_hi_rel && end_r > c.cap_lo_rel);
                                 if !overlaps_cap {
+                                    continue;
+                                }
+                                if !best_cl.as_ref().is_none_or(|b| (tot_e, span) < (b.0, b.1)) {
                                     continue;
                                 }
 
@@ -624,26 +1115,24 @@ pub fn match_uncaptured_pairs_csr(
                                     ref_len: c.ref_len,
                                     alt_len: c.alt_len,
                                 };
-                                if best_cl.as_ref().is_none_or(|b| (tot_e, span) < (b.0, b.1)) {
-                                    best_cl = Some((tot_e, span, cand));
-                                }
+                                best_cl = Some((tot_e, span, cand));
                             }
                         }
                     }
                     if let Some((te, sp, rcand)) = best_cl {
-                        best_by_cl.push((cl_idx, te, sp, rcand));
+                        scratch.best_by_cl.push((cl_idx, te, sp, rcand));
                     }
                 }
 
-                if best_by_cl.is_empty() {
+                if scratch.best_by_cl.is_empty() {
                     return (None, false);
                 }
-                if best_by_cl.len() == 1 {
-                    return (Some(best_by_cl.into_iter().next().unwrap().3), false);
+                if scratch.best_by_cl.len() == 1 {
+                    return (Some(scratch.best_by_cl.pop().unwrap().3), false);
                 }
-                best_by_cl.sort_by_key(|x| (x.1, x.2, x.0));
-                if best_by_cl[0].1 < best_by_cl[1].1 {
-                    (Some(best_by_cl.into_iter().next().unwrap().3), false)
+                scratch.best_by_cl.sort_by_key(|x| (x.1, x.2, x.0));
+                if scratch.best_by_cl[0].1 < scratch.best_by_cl[1].1 {
+                    (Some(scratch.best_by_cl.swap_remove(0).3), false)
                 } else {
                     (None, true)
                 }
@@ -912,5 +1401,190 @@ mod tests {
         assert_eq!(project_patch_pos_bijective(&shifted_c, 185), (1190, 0));
         assert_eq!(project_patch_pos_bijective(&shifted_c, 188), (1190, 3));
         assert_eq!(project_patch_pos_bijective(&shifted_c, 210), (1200, 0));
+    }
+
+    #[test]
+    fn test_fast_syncmer_lut_and_rolling_match_reference_splitmix64() {
+        let ref_is_closed_syncmer = |kmer32: u32| -> bool {
+            let mut min_h = u64::MAX;
+            let mut min_pos = 0_usize;
+            let mut tie_end = false;
+            for pos in 0..=(K_SYNCMER - S_SUBMER) {
+                let shift = 2 * (K_SYNCMER - S_SUBMER - pos);
+                let sub = (kmer32 >> shift) & 0xFFF;
+                let h = splitmix64(sub as u64);
+                if h < min_h {
+                    min_h = h;
+                    min_pos = pos;
+                    tie_end = pos == 0 || pos == (K_SYNCMER - S_SUBMER);
+                } else if h == min_h && (pos == 0 || pos == (K_SYNCMER - S_SUBMER)) {
+                    tie_end = true;
+                }
+            }
+            min_pos == 0 || min_pos == (K_SYNCMER - S_SUBMER) || tie_end
+        };
+
+        let rank_lut = submer_rank_lut();
+        // Verify IUPAC_MASK_LUT matches fast_kernels::base_iupac_mask for every byte 0..=255.
+        for b in 0..=255_u8 {
+            assert_eq!(
+                IUPAC_MASK_LUT[b as usize],
+                crate::fast_kernels::base_iupac_mask(b),
+                "IUPAC LUT mismatch for byte {b}"
+            );
+        }
+
+        // Verify homopolymers, repeating submers (ties), and pseudo-random sequences with N breaks.
+        let mut seq = Vec::new();
+        seq.extend_from_slice(&[b'A'; 40]);
+        seq.extend_from_slice(b"ACGTACGTACGTACGTACGTACGT");
+        seq.push(b'N');
+        let bases = *b"AcGt";
+        let mut s = 0xCAFE_BABE_1234_5678_u64;
+        for _ in 0..4000 {
+            s = splitmix64(s);
+            seq.push(bases[(s & 3) as usize]);
+        }
+
+        let mut fast_syncs = Vec::new();
+        for_each_acgt_syncmer(&seq, rank_lut, |k| fast_syncs.push(k));
+
+        let mut ref_syncs = Vec::new();
+        let mut rolling = 0_u32;
+        let mut valid_run = 0_usize;
+        for &b in &seq {
+            let code = match b.to_ascii_uppercase() {
+                b'A' => Some(0_u32),
+                b'C' => Some(1_u32),
+                b'G' => Some(2_u32),
+                b'T' => Some(3_u32),
+                _ => None,
+            };
+            if let Some(c) = code {
+                rolling = (rolling << 2) | c;
+                valid_run += 1;
+                if valid_run >= K_SYNCMER && ref_is_closed_syncmer(rolling) {
+                    ref_syncs.push(rolling);
+                }
+            } else {
+                rolling = 0;
+                valid_run = 0;
+            }
+        }
+        assert_eq!(fast_syncs, ref_syncs);
+    }
+
+    #[test]
+    fn test_myers_unrolled_all_word_counts_match_dp_oracle_and_multithread_determinism() {
+        // Exact DP semiglobal Levenshtein oracle with IUPAC compatibility.
+        let dp_best = |query: &[u8], target: &[u8], max_edits: u32| -> Option<(u32, usize)> {
+            let m = query.len();
+            let mut prev: Vec<u32> = (0..=m as u32).collect();
+            let mut curr = vec![0_u32; m + 1];
+            let mut best = (max_edits + 1, 0_usize);
+            for (j, &tb) in target.iter().enumerate() {
+                let tm = crate::fast_kernels::base_iupac_mask(tb);
+                curr[0] = 0;
+                for i in 1..=m {
+                    let qm = crate::fast_kernels::base_iupac_mask(query[i - 1]);
+                    let sub_cost = u32::from((qm & tm) == 0);
+                    curr[i] = (prev[i - 1] + sub_cost)
+                        .min(prev[i] + 1)
+                        .min(curr[i - 1] + 1);
+                }
+                if curr[m] < best.0 {
+                    best = (curr[m], j + 1);
+                }
+                std::mem::swap(&mut prev, &mut curr);
+            }
+            if best.0 <= max_edits {
+                Some(best)
+            } else {
+                None
+            }
+        };
+
+        let bases = *b"ACGT";
+        let mut s = 0xDEAD_BEEF_0123_4567_u64;
+        let mut target = Vec::with_capacity(500);
+        for _ in 0..500 {
+            s = splitmix64(s);
+            target.push(bases[(s & 3) as usize]);
+        }
+        target[120] = b'R';
+        target[220] = b'Y';
+        target[350] = b'S';
+
+        // Cover every word-count boundary: W = 1, 2, 3, 4, 5
+        for m in [32_usize, 64, 65, 128, 129, 150, 192, 193, 256, 257, 320] {
+            let mut query = target[60..60 + m].to_vec();
+            // Resolve IUPAC bases to matching concrete bases + inject 1 substitution & 1 deletion
+            for b in &mut query {
+                if *b == b'R' {
+                    *b = b'G';
+                } else if *b == b'Y' {
+                    *b = b'T';
+                } else if *b == b'S' {
+                    *b = b'C';
+                }
+            }
+            query[5] = if query[5] == b'A' { b'C' } else { b'A' };
+            query.remove(15);
+            query.push(target[60 + m]);
+
+            let expected = dp_best(&query, &target, 12);
+            let best_fast = myers_iupac_semiglobal_best(&query, &target, 12);
+            let mut top4 = [(0_u32, 0_usize); 4];
+            let n4 = myers_iupac_semiglobal_top4(&query, &target, 12, &mut top4);
+            let top4_best = if n4 > 0 { Some(top4[0]) } else { None };
+            assert_eq!(best_fast, expected, "best mismatch at m={m}");
+            assert_eq!(top4_best, expected, "top4[0] mismatch at m={m}");
+        }
+
+        // Verify 1-thread vs 4-thread bit-identical determinism on multi-cluster index.
+        let mut contigs = Vec::new();
+        for cl in 0..8_u32 {
+            let mut seq = Vec::with_capacity(400);
+            for _ in 0..400 {
+                s = splitmix64(s);
+                seq.push(bases[(s & 3) as usize]);
+            }
+            seq[180] = b'R';
+            contigs.push(PatchContigEntry {
+                contig_id: cl,
+                cluster_index: cl,
+                is_alt: false,
+                chrom: "chr1".into(),
+                win_lo0: (cl as usize) * 5000,
+                focal_pos0: (cl as usize) * 5000 + 200,
+                ref_len: 1,
+                alt_len: 1,
+                cap_lo_rel: 150,
+                cap_hi_rel: 250,
+                coord_segments: Vec::new(),
+                seq,
+            });
+        }
+        let idx = CsrSyncmerPatchIndex::build(contigs);
+        let mut pairs = Vec::new();
+        for (cl, c) in idx.contigs.iter().enumerate().take(8) {
+            let mut r1 = c.seq[130..230].to_vec();
+            r1[50] = b'A';
+            let r2 = revcomp_bytes(&c.seq[185..285]);
+            pairs.push((format!("q_{cl}"), r1, r2, Some(150)));
+        }
+        let (r1t, a1t) = match_uncaptured_pairs_csr(&idx, &pairs, 1).unwrap();
+        let (r4t, a4t) = match_uncaptured_pairs_csr(&idx, &pairs, 4).unwrap();
+        assert_eq!(a1t, a4t);
+        assert_eq!(r1t.len(), 8);
+        assert_eq!(r1t.len(), r4t.len());
+        for (x, y) in r1t.iter().zip(r4t.iter()) {
+            assert_eq!(x.qname, y.qname);
+            assert_eq!(x.cluster_index, y.cluster_index);
+            assert_eq!(x.m1_pos0, y.m1_pos0);
+            assert_eq!(x.m2_pos0, y.m2_pos0);
+            assert_eq!(x.r1_rev, y.r1_rev);
+            assert_eq!(x.min_pair_edits, y.min_pair_edits);
+        }
     }
 }
