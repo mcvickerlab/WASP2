@@ -30,9 +30,12 @@ import pysam
 DEFAULT_ALT_PROJECTION_FLANK_BP = 25
 
 _ACGT_SET = frozenset("ACGT")
+_STRIP_ACGT_TABLE = str.maketrans("", "", "ACGT")
 _RC_TABLE = str.maketrans("ACGTNacgtn", "TGCANtgcan")
 _CIGAR_FULL_RE = re.compile(r"^(?:\d+[MIDSH=X])+$")
 _CIGAR_TOKEN_RE = re.compile(r"(\d+)([MIDSH=X])")
+_CIGAR_SPLIT_RE = re.compile(r"([MIDSH=X])")
+_bisect_right = bisect.bisect_right
 
 
 def _rc_seq(seq: str) -> str:
@@ -46,16 +49,16 @@ def is_alt_contig_name(chrom: str) -> bool:
 
 def parse_decoy_label(label: str) -> tuple[str, int, int] | None:
     """Parse a 1-based closed decoy label (`chrom:start1-end1`) into 0-based half-open `(chrom, start0, end0)`."""
-    if not label or ":" not in label:
+    if not label:
         return None
-    chrom, coords = label.rsplit(":", 1)
-    if not chrom or "-" not in coords:
+    chrom, sep, coords = label.rpartition(":")
+    if not sep or not chrom:
         return None
-    parts = coords.split("-")
-    if len(parts) != 2 or not parts[0].isdigit() or not parts[1].isdigit():
+    start_s, dash, end_s = coords.partition("-")
+    if not dash or not start_s.isdigit() or not end_s.isdigit():
         return None
-    start1 = int(parts[0])
-    end1 = int(parts[1])
+    start1 = int(start_s)
+    end1 = int(end_s)
     if start1 < 1 or end1 < start1:
         return None
     return (chrom, start1 - 1, end1)
@@ -87,7 +90,7 @@ def discover_alt_file(ref_fasta: str | Path, alt_file: str | Path | None = None)
     return None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class AltProjectionResult:
     """Unambiguous ungapped projection of an ALT-contig interval onto a primary chromosome."""
 
@@ -97,7 +100,7 @@ class AltProjectionResult:
     is_reverse: bool
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class AltWindowVerification:
     """Result of strictly verifying a single decoy window against a focal primary locus."""
 
@@ -106,13 +109,15 @@ class AltWindowVerification:
     projection: AltProjectionResult | None = None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _AltContigRecord:
     primary_chrom: str
     is_reverse: bool
     # Sorted by `q_lo`: tuples of `(ref_lo, ref_hi, q_lo)` for contiguous ungapped M/= blocks.
     blocks: tuple[tuple[int, int, int], ...]
     block_q_starts: tuple[int, ...]
+    alt_len: int = 0
+    primary_len: int = 0
 
 
 class AltProjectionIndex:
@@ -158,6 +163,8 @@ class AltProjectionIndex:
         ambiguous: set[str] = set()
         file_corrupt = False
 
+        cigar_split = _CIGAR_SPLIT_RE.split
+
         try:
             raw_text = resolved.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError):
@@ -171,13 +178,17 @@ class AltProjectionIndex:
 
         for raw_line in raw_text.splitlines():
             line = raw_line.strip()
-            if not line or line.startswith("@"):
+            if not line or line[0] == "@":
                 continue
-            fields = line.split()
+            fields = line.split(None, 6)
             if len(fields) < 6:
                 file_corrupt = True
                 break
-            qname, flag_s, rname, pos_s, _mapq_s, cigar = fields[:6]
+            qname = fields[0]
+            flag_s = fields[1]
+            rname = fields[2]
+            pos_s = fields[3]
+            cigar = fields[5]
             try:
                 flag = int(flag_s)
                 pos1 = int(pos_s)
@@ -188,9 +199,12 @@ class AltProjectionIndex:
                 file_corrupt = True
                 break
 
-            if not is_alt_contig_name(qname):
+            if not qname.endswith("_alt"):
                 continue
-            if qname not in contig_lengths:
+            q_expected_len = contig_lengths.get(qname)
+            if q_expected_len is None:
+                continue
+            if qname in ambiguous:
                 continue
 
             if flag & 4:
@@ -204,41 +218,67 @@ class AltProjectionIndex:
                 ambiguous.add(qname)
                 continue
 
-            if (
-                rname not in contig_lengths
-                or is_alt_contig_name(rname)
-                or rname == qname
-                or pos1 < 1
-                or not _CIGAR_FULL_RE.match(cigar)
-            ):
+            r_len = contig_lengths.get(rname)
+            if r_len is None or rname.endswith("_alt") or rname == qname or pos1 < 1 or not cigar:
+                ambiguous.add(qname)
+                continue
+
+            cigar_parts = cigar_split(cigar)
+            n_parts = len(cigar_parts)
+            if n_parts < 3 or cigar_parts[-1]:
                 ambiguous.add(qname)
                 continue
 
             ref_pos = pos1 - 1
             q_pos = 0
             blocks: list[tuple[int, int, int]] = []
+            q_starts: list[int] = []
+            has_blk = False
+            blk_ref_lo = 0
+            blk_ref_hi = 0
+            blk_q_lo = 0
             cigar_invalid = False
-            for n_str, op in _CIGAR_TOKEN_RE.findall(cigar):
+            for idx_p in range(0, n_parts - 1, 2):
+                n_str = cigar_parts[idx_p]
+                if not n_str.isdecimal():
+                    cigar_invalid = True
+                    break
                 n = int(n_str)
                 if n <= 0:
                     cigar_invalid = True
                     break
-                if op in ("M", "="):
+                op = cigar_parts[idx_p + 1]
+                if op == "M" or op == "=":
                     if (
-                        blocks
-                        and blocks[-1][1] == ref_pos
-                        and (blocks[-1][2] + (blocks[-1][1] - blocks[-1][0])) == q_pos
+                        has_blk
+                        and blk_ref_hi == ref_pos
+                        and (blk_q_lo + (blk_ref_hi - blk_ref_lo)) == q_pos
                     ):
-                        prev_lo, _prev_hi, prev_q = blocks[-1]
-                        blocks[-1] = (prev_lo, ref_pos + n, prev_q)
+                        blk_ref_hi = ref_pos + n
                     else:
-                        blocks.append((ref_pos, ref_pos + n, q_pos))
-                if op in ("M", "I", "S", "H", "=", "X"):
+                        if has_blk:
+                            blocks.append((blk_ref_lo, blk_ref_hi, blk_q_lo))
+                            q_starts.append(blk_q_lo)
+                        blk_ref_lo = ref_pos
+                        blk_ref_hi = ref_pos + n
+                        blk_q_lo = q_pos
+                        has_blk = True
                     q_pos += n
-                if op in ("M", "D", "=", "X"):
+                    ref_pos += n
+                elif op == "I" or op == "S" or op == "H":
+                    q_pos += n
+                elif op == "D":
+                    ref_pos += n
+                else:
+                    # op == "X"
+                    q_pos += n
                     ref_pos += n
 
-            if cigar_invalid or q_pos != contig_lengths[qname] or ref_pos > contig_lengths[rname]:
+            if has_blk:
+                blocks.append((blk_ref_lo, blk_ref_hi, blk_q_lo))
+                q_starts.append(blk_q_lo)
+
+            if cigar_invalid or q_pos != q_expected_len or ref_pos > r_len:
                 ambiguous.add(qname)
                 continue
 
@@ -247,12 +287,13 @@ class AltProjectionIndex:
                 ambiguous.add(qname)
                 continue
 
-            block_tuple = tuple(blocks)
             records[qname] = _AltContigRecord(
                 primary_chrom=rname,
                 is_reverse=(flag == 16),
-                blocks=block_tuple,
-                block_q_starts=tuple(b[2] for b in block_tuple),
+                blocks=tuple(blocks),
+                block_q_starts=tuple(q_starts),
+                alt_len=q_expected_len,
+                primary_len=r_len,
             )
 
         if file_corrupt:
@@ -282,29 +323,34 @@ class AltProjectionIndex:
         end0: int,
     ) -> tuple[AltProjectionResult | None, str]:
         """Project a 0-based half-open ALT-contig window onto its unique ungapped primary interval."""
-        if not is_alt_contig_name(chrom):
+        if not chrom or not chrom.endswith("_alt"):
             return (None, "non_alt_contig")
         if self._file_corrupt:
             return (None, "corrupt_alt_file")
-        if chrom in self._ambiguous_contigs:
+        if self._ambiguous_contigs and chrom in self._ambiguous_contigs:
             return (None, "ambiguous_or_multihit_alt")
         rec = self._records.get(chrom)
-        c_len = self._contig_lengths.get(chrom)
-        if rec is None or c_len is None:
+        if rec is None:
+            return (None, "unmapped_or_missing_alt")
+        c_len = rec.alt_len if rec.alt_len > 0 else self._contig_lengths.get(chrom)
+        if c_len is None:
             return (None, "unmapped_or_missing_alt")
         if start0 < 0 or end0 <= start0 or end0 > c_len:
             return (None, "invalid_interval")
 
         v, w = (c_len - end0, c_len - start0) if rec.is_reverse else (start0, end0)
-        idx = bisect.bisect_right(rec.block_q_starts, v) - 1
+        idx = _bisect_right(rec.block_q_starts, v) - 1
         if idx < 0:
             return (None, "gapped_or_unprojected")
         ref_lo, ref_hi, q_lo = rec.blocks[idx]
-        block_len = ref_hi - ref_lo
-        if q_lo <= v and w <= q_lo + block_len:
+        if q_lo <= v and w <= q_lo + (ref_hi - ref_lo):
             proj_lo = ref_lo + (v - q_lo)
             proj_hi = ref_lo + (w - q_lo)
-            prim_len = self._contig_lengths.get(rec.primary_chrom, 0)
+            prim_len = (
+                rec.primary_len
+                if rec.primary_len > 0
+                else self._contig_lengths.get(rec.primary_chrom, 0)
+            )
             if 0 <= proj_lo < proj_hi <= prim_len and (proj_hi - proj_lo) == (end0 - start0):
                 return (
                     AltProjectionResult(
@@ -353,7 +399,7 @@ class AltProjectionIndex:
             cached_prim = self._prim_seq_cache.get(prim_key)
             if cached_prim is None:
                 v = fasta.fetch(proj.primary_chrom, proj.primary_start0, proj.primary_end0).upper()
-                is_acgt = not (set(v) - _ACGT_SET)
+                is_acgt = not v.translate(_STRIP_ACGT_TABLE)
                 self._prim_seq_cache[prim_key] = (v, is_acgt)
             else:
                 v, is_acgt = cached_prim

@@ -18,6 +18,7 @@ from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any, Literal, cast
 
+import numpy as np
 import pandas as pd
 
 try:
@@ -263,9 +264,18 @@ def _read_header(path: Path) -> list[str]:
 
 def _coerce_nonnegative_integer(frame: pd.DataFrame, column: str, maximum: int) -> None:
     values = frame[column].astype(str)
-    valid = values.str.fullmatch(r"[0-9]+")
-    if not valid.all():
+    raw = values.to_numpy()
+    if len(raw) == 0:
+        frame[column] = np.empty(0, dtype="uint64")
+        return
+    if not all(x.isascii() and x.isdigit() for x in raw):
         raise ValueError(f"Column {column!r} contains invalid integer values")
+    if all(len(x) <= 18 for x in raw):
+        arr = np.fromiter((int(x) for x in raw), dtype="uint64", count=len(raw))
+        if bool((arr > maximum).any()):
+            raise ValueError(f"Column {column!r} contains values larger than {maximum}")
+        frame[column] = arr
+        return
     integers = values.map(int)
     if integers.gt(maximum).any():
         raise ValueError(f"Column {column!r} contains values larger than {maximum}")
@@ -1156,10 +1166,13 @@ def run_per_donor_analysis(
         dispersion_rows: list[dict[str, Any]] = []
         provenance_fits: dict[str, dict[str, Any]] = {}
         donor_phasing: list[dict[str, Any]] = []
+        donor_groups: dict[str, pd.DataFrame] = {
+            str(d_key): grp for d_key, grp in eligible_rows.groupby("donor_id", sort=False)
+        }
         for donor_id in included_donors:
             donor_id = str(donor_id)
-            donor_rows = eligible_rows.loc[eligible_rows["donor_id"] == donor_id].copy()
-            donor_fit_rows = fit_rows.loc[fit_rows["donor_id"] == donor_id].copy()
+            donor_rows = donor_groups[donor_id].copy()
+            donor_fit_rows = donor_rows
             donor_policy = (
                 numeric_policy
                 if numeric_policy is not None

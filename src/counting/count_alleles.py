@@ -90,16 +90,9 @@ def make_count_df(bam_file: str, df: pl.DataFrame, use_rust: bool = True) -> pl.
     """
     count_list = []
 
-    chrom_list = df.get_column("chrom").unique(maintain_order=True)
+    unique_snps = df.select(["chrom", "pos", "ref", "alt"]).unique(maintain_order=True)
 
-    multi_allelic = (
-        df.select(["chrom", "pos", "ref", "alt"])
-        .unique()
-        .group_by(["chrom", "pos"])
-        .len()
-        .filter(pl.col("len") > 1)
-    )
-    if multi_allelic.height:
+    if unique_snps.select(["chrom", "pos"]).is_duplicated().any():
         raise ValueError(
             "Bulk allele counting supports biallelic positions only; "
             "remove multi-allelic sites before counting"
@@ -121,17 +114,15 @@ def make_count_df(bam_file: str, df: pl.DataFrame, use_rust: bool = True) -> pl.
     rust_status(f"Using Rust acceleration for BAM counting (threads={rust_threads})")
 
     total_start = timeit.default_timer()
-    total_chroms = len(chrom_list)
+    chrom_partitions = unique_snps.partition_by("chrom", maintain_order=True, as_dict=True)
+    chrom_row_counts = dict(df.group_by("chrom").len().iter_rows())
+    total_chroms = len(chrom_partitions)
 
     with create_progress() as progress:
         task = progress.add_task("Counting alleles", total=total_chroms)
 
-        for chrom in chrom_list:
-            chrom_df = df.filter(pl.col("chrom") == chrom)
-
-            snp_list = (
-                chrom_df.select(["pos", "ref", "alt"]).unique(maintain_order=True).iter_rows()
-            )
+        for (chrom,), chrom_snps in chrom_partitions.items():
+            snp_list = chrom_snps.select(["pos", "ref", "alt"]).iter_rows()
 
             start = timeit.default_timer()
 
@@ -139,7 +130,7 @@ def make_count_df(bam_file: str, df: pl.DataFrame, use_rust: bool = True) -> pl.
                 count_snp_alleles_rust(bam_file, chrom, snp_list, threads=rust_threads)
             )
             elapsed = timeit.default_timer() - start
-            detail(f"{chrom}: Counted {chrom_df.height} SNPs in {elapsed:.2f}s")
+            detail(f"{chrom}: Counted {chrom_row_counts.get(chrom, 0)} SNPs in {elapsed:.2f}s")
 
             progress.update(task, advance=1)
 
@@ -149,17 +140,27 @@ def make_count_df(bam_file: str, df: pl.DataFrame, use_rust: bool = True) -> pl.
     # Previously used str as chrom instead of cat
     chrom_enum = pl.Enum(df.get_column("chrom").cat.get_categories())
 
-    count_df = pl.DataFrame(
-        count_list,
-        schema={
-            "chrom": chrom_enum,
-            "pos": pl.UInt32,
-            "ref_count": pl.UInt32,
-            "alt_count": pl.UInt32,
-            "other_count": pl.UInt32,
-        },
-        orient="row",
-    )
+    if count_list:
+        c_chrom, c_pos, c_ref, c_alt, c_other = zip(*count_list)
+        count_df = pl.DataFrame(
+            {
+                "chrom": pl.Series("chrom", c_chrom, dtype=chrom_enum),
+                "pos": pl.Series("pos", c_pos, dtype=pl.UInt32),
+                "ref_count": pl.Series("ref_count", c_ref, dtype=pl.UInt32),
+                "alt_count": pl.Series("alt_count", c_alt, dtype=pl.UInt32),
+                "other_count": pl.Series("other_count", c_other, dtype=pl.UInt32),
+            }
+        )
+    else:
+        count_df = pl.DataFrame(
+            schema={
+                "chrom": chrom_enum,
+                "pos": pl.UInt32,
+                "ref_count": pl.UInt32,
+                "alt_count": pl.UInt32,
+                "other_count": pl.UInt32,
+            }
+        )
 
     # Older supported Polars releases require identical join-key dtypes.
     # Preserve the caller's position dtype rather than relying on coercion.

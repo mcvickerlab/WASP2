@@ -269,26 +269,45 @@ def get_imbalance_per_group(
     else:
         phased = True
 
-    group_results: list[tuple[int, int, float, float, float, float]] = []  # Store imbalance results
+    n_regions = len(region_snp_dict)
+    regions_out: list[int] = []
+    num_snps_out = np.empty(n_regions, dtype=np.int64)
+    mu_out = np.empty(n_regions, dtype=np.float64)
+    null_ll_out = np.empty(n_regions, dtype=np.float64)
+    alt_ll_out = np.empty(n_regions, dtype=np.float64)
+    lrt_out = np.empty(n_regions, dtype=np.float64)
 
-    # Would the old method of grouped dataframe work better?
-    for region, snp_list in region_snp_dict.items():
-        region_ref: NDArray[np.integer[Any]] = ref_counts[snp_list,]
-        region_n: NDArray[np.integer[Any]] = n_counts[snp_list,]
+    # Precompute per-SNP null log-PMF once for all SNPs (elementwise identical to per-region calls).
+    alpha_null = 0.5 * (1.0 - disp) / disp
+    null_ll_all = np.asarray(
+        beta_binomial_logpmf(ref_counts, n_counts, alpha_null, alpha_null),
+        dtype=np.float64,
+    )
 
-        # Null test
-        null_ll: float = float(
-            np.sum(
-                beta_binomial_logpmf(
-                    region_ref, region_n, (0.5 * (1 - disp) / disp), (0.5 * (1 - disp) / disp)
+    for reg_i, (region, snp_list) in enumerate(region_snp_dict.items()):
+        snp_count = len(snp_list)
+        if snp_count == 1:
+            idx0 = snp_list[0]
+            r0 = ref_counts[idx0]
+            n0 = n_counts[idx0]
+            null_ll = float(null_ll_all[idx0])
+            if 0 < r0 < n0:
+                mu = float(r0) / float(n0)
+                opt_ll = float(opt_prob(mu, disp, r0, n0))
+            else:
+                res: OptimizeResult = minimize_scalar(
+                    opt_prob,
+                    args=(disp, r0, n0),
+                    method="bounded",
+                    bounds=(0, 1),
                 )
-            )
-        )
+                mu = float(res["x"])
+                opt_ll = float(res["fun"])
+        else:
+            region_ref: NDArray[np.integer[Any]] = ref_counts[snp_list,]
+            region_n: NDArray[np.integer[Any]] = n_counts[snp_list,]
+            null_ll = float(np.sum(null_ll_all[snp_list,]))
 
-        # Handle phasing stuff
-        snp_count: int = region_ref.shape[0]
-
-        if snp_count > 1:
             if phased:
                 assert gt_array is not None  # Type guard for mypy
                 region_gt: NDArray[np.uint8] = gt_array[snp_list,]
@@ -297,63 +316,44 @@ def get_imbalance_per_group(
                 if region_gt[0] > 0:
                     region_gt = 1 - region_gt
 
-                res: OptimizeResult = minimize_scalar(
+                res = minimize_scalar(
                     opt_phased_new,
                     args=(disp, region_ref, region_n, region_gt),
                     method="bounded",
                     bounds=(0, 1),
                 )
-                mu: float = float(res["x"])
-                opt_ll: float = float(res["fun"])
-
+                mu = float(res["x"])
+                opt_ll = float(res["fun"])
             else:
-                first_ref = region_ref[:1]
-                first_n = region_n[:1]
-
-                phase_ref = region_ref[1:]
-                phase_n = region_n[1:]
-
-                # Using some minimize scalar
                 res = minimize_scalar(
                     opt_unphased_dp,
-                    args=(disp, first_ref, first_n, phase_ref, phase_n),
+                    args=(disp, region_ref[:1], region_n[:1], region_ref[1:], region_n[1:]),
                     method="bounded",
                     bounds=(0, 1),
                 )
-
                 mu = float(res["x"])
                 opt_ll = float(res["fun"])
 
-        else:
-            # If only one snp
-            if 0 < region_ref[0] < region_n[0]:
-                mu = float(region_ref[0]) / float(region_n[0])
-                opt_ll_result = opt_prob(mu, disp, region_ref[0], region_n[0])
-                opt_ll = float(opt_ll_result)
-            else:
-                res = minimize_scalar(
-                    opt_prob,
-                    args=(disp, region_ref[0], region_n[0]),
-                    method="bounded",
-                    bounds=(0, 1),
-                )
-                # Get res data
-                mu = float(res["x"])
-                opt_ll = float(res["fun"])
+        alt_ll: float = -1.0 * opt_ll
+        regions_out.append(region)
+        num_snps_out[reg_i] = snp_count
+        mu_out[reg_i] = mu
+        null_ll_out[reg_i] = null_ll
+        alt_ll_out[reg_i] = alt_ll
+        lrt_out[reg_i] = -2.0 * (null_ll - alt_ll)
 
-        # Process LRT
-        alt_ll: float = -1 * opt_ll
-
-        # OUTSIDE OF FUNCTION
-        lrt: float = -2 * (null_ll - alt_ll)
-        pval: float = float(chi2.sf(lrt, 1))
-
-        # Add data to output list
-        group_results.append((region, snp_count, mu, null_ll, alt_ll, pval))
+    pval_out = chi2.sf(lrt_out, 1) if n_regions > 0 else np.empty(0, dtype=np.float64)
 
     # Create allelic imbalance df
     df: pd.DataFrame = pd.DataFrame(
-        group_results, columns=["region", "num_snps", "mu", "null_ll", "alt_ll", "pval"]
+        {
+            "region": regions_out,
+            "num_snps": num_snps_out,
+            "mu": mu_out,
+            "null_ll": null_ll_out,
+            "alt_ll": alt_ll_out,
+            "pval": pval_out,
+        }
     )
 
     # fdr correction
