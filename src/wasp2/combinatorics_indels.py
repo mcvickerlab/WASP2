@@ -67,6 +67,35 @@ MAX_DECOY_WINDOWS_PER_FRAGMENT = 64
 MAX_DECOY_WINDOWS_UNCAPPED_9C1B = 4096
 DEFAULT_V7A_REPEAT_COMPLETION = True
 _LN_100 = math.log(100.0)
+_PHRED_ADD33_TABLE = bytes(min(126, q + 33) for q in range(256))
+_PHRED_SUB33_TABLE = bytes(max(0, b - 33) for b in range(256))
+_bisect_left = bisect.bisect_left
+
+
+def _encode_phred_quals(quals: list[int] | tuple[int, ...], *, clamp_93: bool = False) -> str:
+    """Fast C-level Phred+33 ASCII encoding, 100% identical to chr(q + 33) loops."""
+    if not quals:
+        return ""
+    try:
+        if clamp_93:
+            return bytes(quals).translate(_PHRED_ADD33_TABLE).decode("ascii")
+        raw = bytes(quals)
+        if max(raw) <= 93:
+            return raw.translate(_PHRED_ADD33_TABLE).decode("ascii")
+    except (TypeError, ValueError):
+        pass
+    if clamp_93:
+        return "".join(chr(min(93, int(q)) + 33) for q in quals)
+    return "".join(chr(int(q) + 33) for q in quals)
+
+
+def _decode_phred_bytes(qual_b: bytes) -> list[int]:
+    """Fast C-level Phred+33 ASCII decoding, 100% identical to [b - 33 for b in qual_b]."""
+    if not qual_b:
+        return []
+    if min(qual_b) >= 33:
+        return list(qual_b.translate(_PHRED_SUB33_TABLE))
+    return [b - 33 for b in qual_b]
 
 
 def _stage9_flags() -> dict[str, Any]:
@@ -948,129 +977,341 @@ def _interval_overlaps_sorted(
 ) -> list[int]:
     if not intervals or q_hi0 <= q_lo0:
         return []
-    pos = bisect.bisect_left(intervals, (q_lo0, -1, -1))
+    pos = _bisect_left(intervals, (q_lo0, -1, -1))
     hits: list[int] = []
-    i = max(0, pos - 4)
+    i = pos - 4 if pos > 4 else 0
     while i > 0 and intervals[i - 1][1] > q_lo0:
         i -= 1
-    while i < len(intervals) and intervals[i][0] < q_hi0:
-        if intervals[i][1] > q_lo0:
-            hits.append(intervals[i][2])
+    n_ivs = len(intervals)
+    while i < n_ivs:
+        iv = intervals[i]
+        if iv[0] >= q_hi0:
+            break
+        if iv[1] > q_lo0:
+            hits.append(iv[2])
         i += 1
     return hits
 
 
+def _has_interval_overlap_sorted(
+    intervals: list[tuple[int, int, int]] | None,
+    q_lo0: int,
+    q_hi0: int,
+) -> bool:
+    """Boolean-only equivalent of `bool(_interval_overlaps_sorted(intervals, q_lo0, q_hi0))`."""
+    if not intervals or q_hi0 <= q_lo0:
+        return False
+    pos = _bisect_left(intervals, (q_lo0, -1, -1))
+    i = pos - 4 if pos > 4 else 0
+    while i > 0 and intervals[i - 1][1] > q_lo0:
+        i -= 1
+    n_ivs = len(intervals)
+    while i < n_ivs:
+        iv = intervals[i]
+        if iv[0] >= q_hi0:
+            return False
+        if iv[1] > q_lo0:
+            return True
+        i += 1
+    return False
+
+
+def _emit_decoy_if_offtarget(
+    out: list[tuple[str, int, int]],
+    ch: str,
+    raw_lo: int,
+    raw_hi: int,
+    span_lo: int,
+    span_hi: int,
+    has_cl: bool,
+    cl_ch: str,
+    win_lo0: int,
+    win_hi0: int,
+    guard_lo0: int,
+    guard_hi0: int,
+    en_9c1b: bool,
+    is_paired_span: bool = False,
+) -> None:
+    if has_cl and ch == cl_ch:
+        if en_9c1b:
+            if raw_lo >= win_lo0 and raw_hi <= win_hi0:
+                return
+            if raw_hi <= guard_lo0:
+                limit_hi = guard_lo0 - DECOY_PAD_BP
+                if limit_hi < 0:
+                    limit_hi = 0
+                if limit_hi < span_hi:
+                    span_hi = limit_hi
+            elif raw_lo >= guard_hi0:
+                limit_lo = guard_hi0 + DECOY_PAD_BP
+                if limit_lo > span_lo:
+                    span_lo = limit_lo
+            else:
+                return
+        else:
+            if not is_paired_span and raw_lo >= win_lo0 and raw_hi <= win_hi0:
+                return
+            if raw_hi <= guard_lo0:
+                limit_hi = guard_lo0 - DECOY_PAD_BP
+                if limit_hi < 0:
+                    limit_hi = 0
+                cap_hi = limit_hi if span_lo < limit_hi else raw_hi
+                if cap_hi < span_hi:
+                    span_hi = cap_hi
+            elif raw_lo >= guard_hi0:
+                limit_lo = guard_hi0 + DECOY_PAD_BP
+                cap_lo = limit_lo if span_hi > limit_lo else raw_lo
+                if cap_lo > span_lo:
+                    span_lo = cap_lo
+            else:
+                return
+    if span_hi > span_lo:
+        lo_clamped = span_lo if span_lo > 0 else 0
+        hi_clamped = span_hi if span_hi > span_lo + 1 else span_lo + 1
+        out.append((ch, lo_clamped, hi_clamped))
+
+
 def _extract_bam_decoy_intervals(
-    rec: pysam.AlignedSegment, cl: dict[str, Any] | None = None
+    rec: pysam.AlignedSegment,
+    cl: dict[str, Any] | None = None,
+    *,
+    en_9c1b: bool | None = None,
 ) -> list[tuple[str, int, int]]:
     """Extract off-target pair-spanning genomic decoy intervals from `rec` (including `XA`/`SA`),
     ensuring long-insert pairs (`<= 1,050 bp` outer span) stay on a single merged decoy window
     while never overlapping the target focal indel locus `[capture_lo0 - 60, capture_hi0 + 60]`."""
     out: list[tuple[str, int, int]] = []
-    cl_ch = str(cl["chrom"]) if cl is not None else ""
-    win_lo0 = int(cl["window_start0"]) if cl is not None else -1
-    win_hi0 = int(cl["window_end0"]) if cl is not None else -1
-    guard_lo0 = (
-        max(0, int(cl["capture_lo0"]) - TARGET_SELF_DECOY_GUARD_BP) if cl is not None else -1
-    )
-    guard_hi0 = int(cl["capture_hi0"]) + TARGET_SELF_DECOY_GUARD_BP if cl is not None else -1
+    has_cl = cl is not None
+    if has_cl:
+        cl_ch = str(cl["chrom"])
+        win_lo0 = int(cl["window_start0"])
+        win_hi0 = int(cl["window_end0"])
+        guard_lo0 = max(0, int(cl["capture_lo0"]) - TARGET_SELF_DECOY_GUARD_BP)
+        guard_hi0 = int(cl["capture_hi0"]) + TARGET_SELF_DECOY_GUARD_BP
+    else:
+        cl_ch = ""
+        win_lo0 = -1
+        win_hi0 = -1
+        guard_lo0 = -1
+        guard_hi0 = -1
 
-    en_9c1b = bool(_stage9_flags()["en_9c1b"])
+    eff_9c1b = bool(_stage9_flags()["en_9c1b"]) if en_9c1b is None else en_9c1b
 
-    def _emit_if_offtarget(
-        ch: str,
-        raw_lo: int,
-        raw_hi: int,
-        span_lo: int,
-        span_hi: int,
-        *,
-        is_paired_span: bool = False,
-    ) -> None:
-        if cl is not None and ch == cl_ch:
-            if en_9c1b:
-                if raw_lo >= win_lo0 and raw_hi <= win_hi0:
-                    return
-                if raw_hi <= guard_lo0:
-                    limit_hi = max(0, guard_lo0 - DECOY_PAD_BP)
-                    span_hi = min(span_hi, limit_hi)
-                elif raw_lo >= guard_hi0:
-                    limit_lo = guard_hi0 + DECOY_PAD_BP
-                    span_lo = max(span_lo, limit_lo)
+    qlen_raw = rec.infer_query_length() or rec.query_length or 100
+    qlen = int(qlen_raw) if qlen_raw > 100 else 100
+    if not rec.is_unmapped:
+        ref_name = rec.reference_name
+        if ref_name is not None:
+            ch_r = str(ref_name)
+            r0 = int(rec.reference_start)
+            ref_end = rec.reference_end
+            r1 = int(ref_end) if ref_end is not None else (r0 + qlen)
+            if r1 <= r0:
+                r1 = r0 + 1
+            if (
+                not rec.is_secondary
+                and not rec.is_supplementary
+                and rec.is_paired
+                and not rec.mate_is_unmapped
+                and rec.next_reference_name == ref_name
+            ):
+                m0_raw = rec.next_reference_start
+                if (
+                    m0_raw is not None
+                    and m0_raw >= 0
+                    and abs(m0_raw - r0) <= MAX_DECOY_PAIR_SPAN_BP
+                ):
+                    p_lo = r0 if r0 < m0_raw else m0_raw
+                    m_end = m0_raw + qlen
+                    p_hi = r1 if r1 > m_end else m_end
+                    _emit_decoy_if_offtarget(
+                        out,
+                        ch_r,
+                        p_lo,
+                        p_hi,
+                        p_lo,
+                        p_hi,
+                        has_cl,
+                        cl_ch,
+                        win_lo0,
+                        win_hi0,
+                        guard_lo0,
+                        guard_hi0,
+                        eff_9c1b,
+                        True,
+                    )
                 else:
-                    return
+                    if rec.is_reverse:
+                        s_lo = r1 - MAX_DECOY_PAIR_SPAN_BP
+                        _emit_decoy_if_offtarget(
+                            out,
+                            ch_r,
+                            r0,
+                            r1,
+                            s_lo if s_lo > 0 else 0,
+                            r1,
+                            has_cl,
+                            cl_ch,
+                            win_lo0,
+                            win_hi0,
+                            guard_lo0,
+                            guard_hi0,
+                            eff_9c1b,
+                        )
+                    else:
+                        s_hi = r0 + MAX_DECOY_PAIR_SPAN_BP
+                        _emit_decoy_if_offtarget(
+                            out,
+                            ch_r,
+                            r0,
+                            r1,
+                            r0,
+                            r1 if r1 > s_hi else s_hi,
+                            has_cl,
+                            cl_ch,
+                            win_lo0,
+                            win_hi0,
+                            guard_lo0,
+                            guard_hi0,
+                            eff_9c1b,
+                        )
             else:
-                if not is_paired_span and raw_lo >= win_lo0 and raw_hi <= win_hi0:
-                    return
-                # Clamp same-chromosome decoy span (outside `[guard_lo0, guard_hi0]`) so `±DECOY_PAD_BP`
-                # padding never crosses the focal indel envelope `[capture_lo0, capture_hi0)`:
-                if raw_hi <= guard_lo0:
-                    limit_hi = max(0, guard_lo0 - DECOY_PAD_BP)
-                    span_hi = min(span_hi, limit_hi if span_lo < limit_hi else raw_hi)
-                elif raw_lo >= guard_hi0:
-                    limit_lo = guard_hi0 + DECOY_PAD_BP
-                    span_lo = max(span_lo, limit_lo if span_hi > limit_lo else raw_lo)
+                if rec.is_reverse:
+                    s_lo = r1 - MAX_DECOY_PAIR_SPAN_BP
+                    _emit_decoy_if_offtarget(
+                        out,
+                        ch_r,
+                        r0,
+                        r1,
+                        s_lo if s_lo > 0 else 0,
+                        r1,
+                        has_cl,
+                        cl_ch,
+                        win_lo0,
+                        win_hi0,
+                        guard_lo0,
+                        guard_hi0,
+                        eff_9c1b,
+                    )
                 else:
-                    return
-        if span_hi > span_lo:
-            out.append((ch, max(0, span_lo), max(span_lo + 1, span_hi)))
+                    s_hi = r0 + MAX_DECOY_PAIR_SPAN_BP
+                    _emit_decoy_if_offtarget(
+                        out,
+                        ch_r,
+                        r0,
+                        r1,
+                        r0,
+                        r1 if r1 > s_hi else s_hi,
+                        has_cl,
+                        cl_ch,
+                        win_lo0,
+                        win_hi0,
+                        guard_lo0,
+                        guard_hi0,
+                        eff_9c1b,
+                    )
 
-    qlen = max(100, int(rec.infer_query_length() or rec.query_length or 100))
-    if not rec.is_unmapped and rec.reference_name is not None:
-        ch_r = str(rec.reference_name)
-        r0 = int(rec.reference_start)
-        r1 = max(r0 + 1, int(rec.reference_end) if rec.reference_end is not None else (r0 + qlen))
-        if (
-            not rec.is_secondary
-            and not rec.is_supplementary
-            and rec.is_paired
-            and not rec.mate_is_unmapped
-            and rec.next_reference_name == rec.reference_name
-            and rec.next_reference_start is not None
-            and int(rec.next_reference_start) >= 0
-            and abs(int(rec.next_reference_start) - r0) <= MAX_DECOY_PAIR_SPAN_BP
-        ):
-            m0 = int(rec.next_reference_start)
-            p_lo = min(r0, m0)
-            p_hi = max(r1, m0 + qlen)
-            _emit_if_offtarget(ch_r, p_lo, p_hi, p_lo, p_hi, is_paired_span=True)
-        else:
-            if rec.is_reverse:
-                _emit_if_offtarget(ch_r, r0, r1, max(0, r1 - MAX_DECOY_PAIR_SPAN_BP), r1)
-            else:
-                _emit_if_offtarget(ch_r, r0, r1, r0, max(r1, r0 + MAX_DECOY_PAIR_SPAN_BP))
-
-    if rec.has_tag("XA"):
-        xa_str = str(rec.get_tag("XA"))
-        for token in xa_str.split(";"):
+    try:
+        xa_tag = rec.get_tag("XA")
+    except KeyError:
+        xa_tag = None
+    if xa_tag is not None:
+        for token in str(xa_tag).split(";"):
             if not token:
                 continue
             parts = token.split(",")
             if len(parts) >= 2:
                 ch = parts[0]
-                is_xa_rev = parts[1].startswith("-")
-                pos_raw = parts[1].lstrip("+-")
+                p_field = parts[1]
+                is_xa_rev = p_field.startswith("-")
+                pos_raw = p_field.lstrip("+-")
                 if pos_raw.isdigit():
-                    p0 = max(0, int(pos_raw) - 1)
+                    p0 = int(pos_raw) - 1
+                    if p0 < 0:
+                        p0 = 0
                     p1 = p0 + qlen
                     if is_xa_rev:
-                        _emit_if_offtarget(ch, p0, p1, max(0, p1 - MAX_DECOY_PAIR_SPAN_BP), p1)
+                        s_lo = p1 - MAX_DECOY_PAIR_SPAN_BP
+                        _emit_decoy_if_offtarget(
+                            out,
+                            ch,
+                            p0,
+                            p1,
+                            s_lo if s_lo > 0 else 0,
+                            p1,
+                            has_cl,
+                            cl_ch,
+                            win_lo0,
+                            win_hi0,
+                            guard_lo0,
+                            guard_hi0,
+                            eff_9c1b,
+                        )
                     else:
-                        _emit_if_offtarget(ch, p0, p1, p0, p0 + MAX_DECOY_PAIR_SPAN_BP)
-    if rec.has_tag("SA"):
-        sa_str = str(rec.get_tag("SA"))
-        for token in sa_str.split(";"):
+                        _emit_decoy_if_offtarget(
+                            out,
+                            ch,
+                            p0,
+                            p1,
+                            p0,
+                            p0 + MAX_DECOY_PAIR_SPAN_BP,
+                            has_cl,
+                            cl_ch,
+                            win_lo0,
+                            win_hi0,
+                            guard_lo0,
+                            guard_hi0,
+                            eff_9c1b,
+                        )
+    try:
+        sa_tag = rec.get_tag("SA")
+    except KeyError:
+        sa_tag = None
+    if sa_tag is not None:
+        for token in str(sa_tag).split(";"):
             if not token:
                 continue
             parts = token.split(",")
             if len(parts) >= 2 and parts[1].isdigit():
                 ch = parts[0]
                 is_sa_rev = len(parts) >= 3 and parts[2] == "-"
-                p0 = max(0, int(parts[1]) - 1)
+                p0 = int(parts[1]) - 1
+                if p0 < 0:
+                    p0 = 0
                 p1 = p0 + qlen
                 if is_sa_rev:
-                    _emit_if_offtarget(ch, p0, p1, max(0, p1 - MAX_DECOY_PAIR_SPAN_BP), p1)
+                    s_lo = p1 - MAX_DECOY_PAIR_SPAN_BP
+                    _emit_decoy_if_offtarget(
+                        out,
+                        ch,
+                        p0,
+                        p1,
+                        s_lo if s_lo > 0 else 0,
+                        p1,
+                        has_cl,
+                        cl_ch,
+                        win_lo0,
+                        win_hi0,
+                        guard_lo0,
+                        guard_hi0,
+                        eff_9c1b,
+                    )
                 else:
-                    _emit_if_offtarget(ch, p0, p1, p0, p0 + MAX_DECOY_PAIR_SPAN_BP)
+                    _emit_decoy_if_offtarget(
+                        out,
+                        ch,
+                        p0,
+                        p1,
+                        p0,
+                        p0 + MAX_DECOY_PAIR_SPAN_BP,
+                        has_cl,
+                        cl_ch,
+                        win_lo0,
+                        win_hi0,
+                        guard_lo0,
+                        guard_hi0,
+                        eff_9c1b,
+                    )
     return out
 
 
@@ -1094,47 +1335,48 @@ def _record_has_unenumerated_multimapping(rec: pysam.AlignedSegment) -> bool:
 
 def _aligned_exon_blocks_with_clips(
     rec: pysam.AlignedSegment,
+    cigar: list[tuple[int, int]] | None = None,
 ) -> tuple[list[tuple[int, int]], bool]:
     """Return aligned reference exon blocks (excluding CIGAR N introns) and whether CIGAR N is present."""
-    cigar = rec.cigartuples or []
+    if cigar is None:
+        cigar = rec.cigartuples or []
     r0 = int(rec.reference_start)
-    has_cigar_n = any(op == 3 for op, _ in cigar)
     if not cigar:
-        r1 = (
-            int(rec.reference_end)
-            if rec.reference_end is not None
-            else (r0 + max(1, rec.query_length))
-        )
+        ref_end = rec.reference_end
+        r1 = int(ref_end) if ref_end is not None else (r0 + max(1, rec.query_length))
         return ([(r0, r1)], False)
+    if len(cigar) == 1:
+        op0, len0 = cigar[0]
+        if op0 == 0 or op0 == 7 or op0 == 8 or op0 == 2:
+            return ([(r0, r0 + int(len0))], False)
 
     blocks: list[tuple[int, int]] = []
     cur_pos = r0
     blk_start: int | None = None
+    has_cigar_n = False
     for op, length in cigar:
-        if op in (0, 2, 7, 8):
+        if op == 0 or op == 2 or op == 7 or op == 8:
             if blk_start is None:
                 blk_start = cur_pos
-            cur_pos += int(length)
+            cur_pos += length
         elif op == 3:
+            has_cigar_n = True
             if blk_start is not None and cur_pos > blk_start:
                 blocks.append((blk_start, cur_pos))
             blk_start = None
-            cur_pos += int(length)
+            cur_pos += length
     if blk_start is not None and cur_pos > blk_start:
         blocks.append((blk_start, cur_pos))
     if not blocks:
-        r1 = (
-            int(rec.reference_end)
-            if rec.reference_end is not None
-            else (r0 + max(1, rec.query_length))
-        )
+        ref_end = rec.reference_end
+        r1 = int(ref_end) if ref_end is not None else (r0 + max(1, rec.query_length))
         blocks = [(r0, r1)]
 
-    left_clip = int(cigar[0][1]) if cigar[0][0] == 4 else 0
-    right_clip = int(cigar[-1][1]) if cigar[-1][0] == 4 else 0
+    left_clip = cigar[0][1] if cigar[0][0] == 4 else 0
+    right_clip = cigar[-1][1] if cigar[-1][0] == 4 else 0
     if left_clip > 0:
         b0, b1 = blocks[0]
-        blocks[0] = (max(0, b0 - left_clip), b1)
+        blocks[0] = (b0 - left_clip if b0 > left_clip else 0, b1)
     if right_clip > 0:
         b0, b1 = blocks[-1]
         blocks[-1] = (b0, b1 + right_clip)
@@ -1175,7 +1417,7 @@ def _extract_single_end_fastq_subset(
             if qn.endswith(("/1", "/2")):
                 qn = qn[:-2]
             if qn in wanted_set and qn not in extracted:
-                extracted[qn] = (seq, [ord(c) - 33 for c in qual], "", [])
+                extracted[qn] = (seq, _decode_phred_bytes(qual.encode("ascii")), "", [])
                 w_tsv.write(f"{qn}\t{seq}\t{qual}\t\t\n")
     missing = sorted(wanted_set - set(extracted.keys()))
     if missing:
@@ -1347,6 +1589,7 @@ def run_combinatorics_make_reads(
 
     s9_flags = _stage9_flags()
     en_9c1a = bool(s9_flags["en_9c1a"])
+    en_9c1b = bool(s9_flags["en_9c1b"])
     en_9c1c = bool(s9_flags["en_9c1c"])
     en_9c2 = bool(s9_flags["en_9c2"])
     en_9c3 = bool(s9_flags["en_9c3"])
@@ -1441,55 +1684,52 @@ def run_combinatorics_make_reads(
                 int(rec.reference_end) if rec.reference_end is not None else (r0 + rec.query_length)
             )
             cigar = rec.cigartuples or []
-            exon_blocks, has_cigar_n = _aligned_exon_blocks_with_clips(rec)
+            exon_blocks, has_cigar_n = _aligned_exon_blocks_with_clips(rec, cigar)
             if has_cigar_n:
                 qname_has_cigar_n.add(qn)
-            for blk_lo, blk_hi in exon_blocks:
-                if _interval_overlaps_sorted(focal_indel_ivs_by_chrom.get(ch, []), blk_lo, blk_hi):
-                    qname_exon_hits_focal_indel.add(qn)
+            focal_ch_ivs = focal_indel_ivs_by_chrom.get(ch)
+            if focal_ch_ivs:
+                for blk_lo, blk_hi in exon_blocks:
+                    if _has_interval_overlap_sorted(focal_ch_ivs, blk_lo, blk_hi):
+                        qname_exon_hits_focal_indel.add(qn)
+                        break
 
             if has_cigar_n:
                 # Spliced RNA read (CIGAR N): check aligned exon blocks ONLY (never intron skips).
                 # Intron-only skips stay untouched in keep.bam; aligned exon blocks overlapping a
                 # focal indel trigger the fail-closed CIGAR N guard (`B3`), never linear flank swaps.
                 c_hits: list[int] = []
+                gt_ch_ivs = gt_max_ivs_by_chrom.get(ch)
+                cl_ch_ivs = cluster_ivs_by_chrom.get(ch)
                 for blk_lo, blk_hi in exon_blocks:
-                    if _interval_overlaps_sorted(gt_max_ivs_by_chrom.get(ch, []), blk_lo, blk_hi):
+                    if gt_ch_ivs and _has_interval_overlap_sorted(gt_ch_ivs, blk_lo, blk_hi):
                         qname_gt_max.add(qn)
-                    if _interval_overlaps_sorted(
-                        focal_indel_ivs_by_chrom.get(ch, []), blk_lo, blk_hi
-                    ):
-                        c_hits.extend(
-                            _interval_overlaps_sorted(
-                                cluster_ivs_by_chrom.get(ch, []), blk_lo, blk_hi
-                            )
-                        )
+                    if focal_ch_ivs and _has_interval_overlap_sorted(focal_ch_ivs, blk_lo, blk_hi):
+                        if cl_ch_ivs:
+                            c_hits.extend(_interval_overlaps_sorted(cl_ch_ivs, blk_lo, blk_hi))
                 for c_idx in set(c_hits):
                     qname_clusters[qn].add(c_idx)
                 if v_mode == "joint":
+                    snv_ch_ivs = snv_ivs_by_chrom.get(ch)
+                    nc_snv_ch_ivs = non_cluster_snv_ivs_by_chrom.get(ch) if en_9c3 else None
+                    cl_snv_ch_ivs = cluster_snv_ivs_by_chrom.get(ch) if en_9c3 else None
                     for blk_lo, blk_hi in exon_blocks:
-                        if not c_hits and _interval_overlaps_sorted(
-                            snv_ivs_by_chrom.get(ch, []), blk_lo, blk_hi
-                        ):
+                        if not c_hits and _has_interval_overlap_sorted(snv_ch_ivs, blk_lo, blk_hi):
                             qname_snv_hit.add(qn)
                         if en_9c3:
-                            if _interval_overlaps_sorted(
-                                non_cluster_snv_ivs_by_chrom.get(ch, []), blk_lo, blk_hi
-                            ):
+                            if _has_interval_overlap_sorted(nc_snv_ch_ivs, blk_lo, blk_hi):
                                 qname_non_cluster_snv_hit.add(qn)
-                            if _interval_overlaps_sorted(
-                                cluster_snv_ivs_by_chrom.get(ch, []), blk_lo, blk_hi
-                            ):
+                            if _has_interval_overlap_sorted(cl_snv_ch_ivs, blk_lo, blk_hi):
                                 qname_cluster_snv_hit.add(qn)
                 continue
 
             left_clip = cigar[0][1] if cigar and cigar[0][0] == 4 else 0
             right_clip = cigar[-1][1] if cigar and cigar[-1][0] == 4 else 0
-            reach_lo = max(0, r0 - left_clip)
+            reach_lo = r0 - left_clip if r0 > left_clip else 0
             reach_hi = r1 + right_clip
             if rec.is_paired and rec.mate_is_unmapped:
                 if rec.is_reverse:
-                    reach_lo = max(0, reach_lo - 500)
+                    reach_lo = reach_lo - 500 if reach_lo > 500 else 0
                 else:
                     reach_hi = reach_hi + 500
             elif (
@@ -1500,21 +1740,26 @@ def run_combinatorics_make_reads(
                 and abs(int(rec.next_reference_start) - r0) <= 1050
             ):
                 m0 = int(rec.next_reference_start)
-                reach_lo = min(reach_lo, m0)
-                reach_hi = max(reach_hi, m0 + max(1, rec.query_length))
+                if m0 < reach_lo:
+                    reach_lo = m0
+                m_end = m0 + max(1, rec.query_length)
+                if m_end > reach_hi:
+                    reach_hi = m_end
 
-            if _interval_overlaps_sorted(gt_max_ivs_by_chrom.get(ch, []), reach_lo, reach_hi):
+            gt_ch_ivs = gt_max_ivs_by_chrom.get(ch)
+            if gt_ch_ivs and _has_interval_overlap_sorted(gt_ch_ivs, reach_lo, reach_hi):
                 qname_gt_max.add(qn)
-            c_hits = _interval_overlaps_sorted(cluster_ivs_by_chrom.get(ch, []), reach_lo, reach_hi)
+            cl_ch_ivs = cluster_ivs_by_chrom.get(ch)
+            c_hits = _interval_overlaps_sorted(cl_ch_ivs, reach_lo, reach_hi) if cl_ch_ivs else []
             for c_idx in c_hits:
                 qname_clusters[qn].add(c_idx)
             if v_mode == "joint":
-                if not c_hits and _interval_overlaps_sorted(snv_ivs_by_chrom.get(ch, []), r0, r1):
+                if not c_hits and _has_interval_overlap_sorted(snv_ivs_by_chrom.get(ch), r0, r1):
                     qname_snv_hit.add(qn)
                 if en_9c3:
-                    if _interval_overlaps_sorted(non_cluster_snv_ivs_by_chrom.get(ch, []), r0, r1):
+                    if _has_interval_overlap_sorted(non_cluster_snv_ivs_by_chrom.get(ch), r0, r1):
                         qname_non_cluster_snv_hit.add(qn)
-                    if _interval_overlaps_sorted(cluster_snv_ivs_by_chrom.get(ch, []), r0, r1):
+                    if _has_interval_overlap_sorted(cluster_snv_ivs_by_chrom.get(ch), r0, r1):
                         qname_cluster_snv_hit.add(qn)
 
     # Spliced RNA fragment reconciliation: if either mate has CIGAR N and NEITHER mate has an
@@ -1839,8 +2084,9 @@ def run_combinatorics_make_reads(
                     orig_split_or_disc.add(qn)
                 for c_idx_o in indel_qname_to_clusters[qn]:
                     cl = clusters[c_idx_o]
-                    for h_ch, h_lo, h_hi in _extract_bam_decoy_intervals(rec, cl):
-                        orig_offtarget_hits_by_qn_cl[(qn, c_idx_o)].append((h_ch, h_lo, h_hi))
+                    orig_offtarget_hits_by_qn_cl[(qn, c_idx_o)].extend(
+                        _extract_bam_decoy_intervals(rec, cl, en_9c1b=en_9c1b)
+                    )
                 if qn in snv_remap_qnames:
                     w_snv.write(rec)
                 elif not rec.is_secondary and not rec.is_supplementary and not rec.is_unmapped:
@@ -1868,8 +2114,9 @@ def run_combinatorics_make_reads(
                     orig_split_or_disc.add(qn)
                 for c_idx_o in indel_qname_to_clusters[qn]:
                     cl = clusters[c_idx_o]
-                    for h_ch, h_lo, h_hi in _extract_bam_decoy_intervals(rec, cl):
-                        orig_offtarget_hits_by_qn_cl[(qn, c_idx_o)].append((h_ch, h_lo, h_hi))
+                    orig_offtarget_hits_by_qn_cl[(qn, c_idx_o)].extend(
+                        _extract_bam_decoy_intervals(rec, cl, en_9c1b=en_9c1b)
+                    )
                 if fastq_r1 is None and not rec.is_secondary and not rec.is_supplementary:
                     if (
                         any(op == 5 for op, _ in cigar)
@@ -1940,7 +2187,7 @@ def run_combinatorics_make_reads(
                         continue
                     s1, q1 = mp[1]
                     raw_pairs_by_qname[qn] = (s1, q1, "", [])
-                    q1_s = "".join(chr(int(q) + 33) for q in q1)
+                    q1_s = _encode_phred_quals(q1)
                     w_tsv.write(f"{qn}\t{s1}\t{q1_s}\t\t\n")
     elif fastq_r1 is not None and fastq_r2 is not None:
         fq1_path = Path(fastq_r1).resolve()
@@ -1961,9 +2208,9 @@ def run_combinatorics_make_reads(
                         kept_tsv_lines.append(raw_line)
                     raw_pairs_by_qname[qn_s] = (
                         s1_b.decode("ascii").upper(),
-                        [b - 33 for b in q1_b],
+                        _decode_phred_bytes(q1_b),
                         s2_b.decode("ascii").upper(),
-                        [b - 33 for b in q2_b],
+                        _decode_phred_bytes(q2_b),
                     )
             if bam_spliced_qnames:
                 with candidate_fq_tsv.open("wb") as wf_s:
@@ -1992,9 +2239,9 @@ def run_combinatorics_make_reads(
                     qn_b, s1_b, q1_b, s2_b, q2_b = line.split(b"\t")
                     raw_pairs_by_qname[qn_b.decode("ascii")] = (
                         s1_b.decode("ascii").upper(),
-                        [b - 33 for b in q1_b],
+                        _decode_phred_bytes(q1_b),
                         s2_b.decode("ascii").upper(),
-                        [b - 33 for b in q2_b],
+                        _decode_phred_bytes(q2_b),
                     )
         else:
             candidate_fq_tsv.write_text("", encoding="ascii")
@@ -2011,8 +2258,8 @@ def run_combinatorics_make_reads(
                 s1, q1 = mp[1]
                 s2, q2 = mp[2]
                 raw_pairs_by_qname[qn] = (s1, q1, s2, q2)
-                q1_s = "".join(chr(int(q) + 33) for q in q1)
-                q2_s = "".join(chr(int(q) + 33) for q in q2)
+                q1_s = _encode_phred_quals(q1)
+                q2_s = _encode_phred_quals(q2)
                 w_tsv.write(f"{qn}\t{s1}\t{q1_s}\t{s2}\t{q2_s}\n")
 
     prep_inputs = [
@@ -2136,20 +2383,20 @@ def run_combinatorics_make_reads(
                 rn = f"wasp2i|{frag_idx}|{q_i}"
                 q_rnames.append(rn)
                 q_payloads.append((str(r1_s), str(r2_s)))
-                q1_str = "".join(chr(int(q) + 33) for q in r1_q)
+                q1_str = _encode_phred_quals(r1_q)
                 w1.write(f"@{rn}\n{r1_s}\n+\n{q1_str}\n")
                 if w2 is not None:
-                    q2_str = "".join(chr(int(q) + 33) for q in r2_q)
+                    q2_str = _encode_phred_quals(r2_q)
                     w2.write(f"@{rn}\n{r2_s}\n+\n{q2_str}\n")
                 indel_queries_written += 1
             obs_query_rname: str | None = None
             if qn in supplement_rescued_qnames or qn in orig_unenumerated_multimapper:
                 obs_s1, obs_q1, obs_s2, obs_q2 = raw_pairs_by_qname[qn]
                 obs_query_rname = f"wasp2o|{frag_idx}|0"
-                oq1_str = "".join(chr(int(q) + 33) for q in obs_q1)
+                oq1_str = _encode_phred_quals(obs_q1)
                 w1.write(f"@{obs_query_rname}\n{obs_s1}\n+\n{oq1_str}\n")
                 if w2 is not None:
-                    oq2_str = "".join(chr(int(q) + 33) for q in obs_q2)
+                    oq2_str = _encode_phred_quals(obs_q2)
                     w2.write(f"@{obs_query_rname}\n{obs_s2}\n+\n{oq2_str}\n")
                 indel_queries_written += 1
             dispositions["prepared_indel_fragments"] += 1
@@ -2429,9 +2676,9 @@ def run_combinatorics_filter_remapped(
                 qn_b, s1_b, q1_b, s2_b, q2_b = line.split(b"\t")
                 raw_pairs[qn_b.decode("ascii")] = (
                     s1_b.decode("ascii").upper(),
-                    [b - 33 for b in q1_b],
+                    _decode_phred_bytes(q1_b),
                     s2_b.decode("ascii").upper(),
-                    [b - 33 for b in q2_b],
+                    _decode_phred_bytes(q2_b),
                 )
 
     with tempfile.TemporaryDirectory(prefix="wasp2_comb_filt_") as td:
@@ -2515,8 +2762,9 @@ def run_combinatorics_filter_remapped(
                                         "XA": str(rec.get_tag("XA")) if rec.has_tag("XA") else None,
                                     }
                                 )
-                            for h_ch, h_lo, h_hi in _extract_bam_decoy_intervals(rec, cl):
-                                offtarget_by_frag_idx[f_idx].append((h_ch, h_lo, h_hi))
+                            offtarget_by_frag_idx[f_idx].extend(
+                                _extract_bam_decoy_intervals(rec, cl, en_9c1b=en_9c1b)
+                            )
                 elif has_pure_snv:
                     w_snv_rem.write(rec)
 
@@ -2562,6 +2810,9 @@ def run_combinatorics_filter_remapped(
         decoy_coords_by_frag_idx: dict[int, list[str]] = {}
         incomplete_reason_by_frag_idx: dict[int, str] = {}
 
+        expected_mates_set = {1, 2} if bundle_is_paired else {1}
+        focal_specs_by_cidx: dict[int, list[tuple[str, str, int, str]]] = {}
+
         try:
             for entry in bound_frags:
                 f_idx = int(entry["frag_idx"])
@@ -2573,9 +2824,8 @@ def run_combinatorics_filter_remapped(
                 obs_rn = entry.get("obs_query_rname")
                 if obs_rn:
                     q_rnames.append(str(obs_rn))
-                expected_mates_set = {1, 2} if bundle_is_paired else {1}
                 missing_query = any(
-                    seen_query_mates.get(rn, set()) != expected_mates_set for rn in q_rnames
+                    seen_query_mates.get(rn) != expected_mates_set for rn in q_rnames
                 )
                 raw_orig_unenum = bool(entry.get("orig_unenumerated_multimapper", False))
                 rem_unenum = f_idx in remap_unenumerated_by_frag_idx
@@ -2659,7 +2909,10 @@ def run_combinatorics_filter_remapped(
                     and not missing_query
                 ):
                     alt_fragments_checked += 1
-                    focal_specs = _extract_cluster_focal_specs(clusters[c_idx])
+                    focal_specs = focal_specs_by_cidx.get(c_idx)
+                    if focal_specs is None:
+                        focal_specs = _extract_cluster_focal_specs(clusters[c_idx])
+                        focal_specs_by_cidx[c_idx] = focal_specs
                     verified_lids: list[str] = []
                     for f_lid, f_ch, f_pos0, f_ref in focal_specs:
                         ok_alt, alt_rsn = alt_index.verify_competitor_set(
@@ -2809,8 +3062,8 @@ def run_combinatorics_filter_remapped(
                         ent_b = bound_frags[idx_e]
                         ev_b = eval_inputs[idx_e]
                         s1_o, q1_o, s2_o, q2_o = raw_pairs[str(ev_b["qname"])]
-                        oq1 = "".join(chr(min(93, int(q)) + 33) for q in q1_o)
-                        oq2 = "".join(chr(min(93, int(q)) + 33) for q in q2_o)
+                        oq1 = _encode_phred_quals(q1_o, clamp_93=True)
+                        oq2 = _encode_phred_quals(q2_o, clamp_93=True)
                         w1_b.write(f"@v7bo|{idx_e}|0\n{s1_o}\n+\n{oq1}\n")
                         w2_b.write(f"@v7bo|{idx_e}|0\n{s2_o}\n+\n{oq2}\n")
                         for q_i, (cf_s1, cf_s2) in enumerate(ent_b.get("query_sequences", [])):
@@ -2857,8 +3110,9 @@ def run_combinatorics_filter_remapped(
                         if not rec_b.is_unmapped:
                             v7b_counts[(rn_b, m_b)] += 1
                             cl_b = clusters[int(eval_inputs[idx_loc]["cluster_index"])]
-                            for h_ch, h_lo, h_hi in _extract_bam_decoy_intervals(rec_b, cl_b):
-                                v7b_hits_by_loc[idx_loc].append((h_ch, h_lo, h_hi))
+                            v7b_hits_by_loc[idx_loc].extend(
+                                _extract_bam_decoy_intervals(rec_b, cl_b, en_9c1b=en_9c1b)
+                            )
                 for idx_e in res_locs:
                     ent_b = bound_frags[idx_e]
                     f_idx_b = int(ent_b["frag_idx"])
@@ -3303,7 +3557,7 @@ def run_combinatorics_filter_remapped(
                         seg.mapping_quality = 60
                         seg.cigarstring = cigar_s
                         seg.query_qualities = pysam.qualitystring_to_array(
-                            "".join(chr(min(93, int(q)) + 33) for q in m_qual)
+                            _encode_phred_quals(m_qual, clamp_93=True)
                         )
                         seg.next_reference_id = tid_a
                         seg.next_reference_start = o_pos_clamped
@@ -3999,6 +4253,11 @@ def run_combinatorics_count_variants(
     combined_df.write_csv(str(resolved_out), include_header=True, separator="\t")
 
     # Build companion `.indel_combinatorics_counts.tsv` sidecar:
+    inferred_by_lid: dict[str, list[tuple[str, str]]] = collections.defaultdict(list)
+    if emit_haplotype_inferred and inferred_frag_calls:
+        for (l_h, q_h), c_h in inferred_frag_calls.items():
+            inferred_by_lid[l_h].append((q_h, c_h))
+
     sidecar_rows: list[dict[str, Any]] = []
     for t in focal_indels:
         lid = t["locus_id"]
@@ -4039,16 +4298,14 @@ def run_combinatorics_count_variants(
             s_row["theta_sens_10pct_hi"] = th_hi
         if emit_haplotype_inferred:
             direct_qn_set = {qn_d for qn_d, _c_d, _ok_d in all_obs_by_lid.get(lid, [])}
-            hi_only_ref = sum(
-                1
-                for (l_h, q_h), c_h in inferred_frag_calls.items()
-                if l_h == lid and q_h not in direct_qn_set and c_h == "REF"
-            )
-            hi_only_alt = sum(
-                1
-                for (l_h, q_h), c_h in inferred_frag_calls.items()
-                if l_h == lid and q_h not in direct_qn_set and c_h == "ALT"
-            )
+            hi_only_ref = 0
+            hi_only_alt = 0
+            for q_h, c_h in inferred_by_lid.get(lid, ()):
+                if q_h not in direct_qn_set:
+                    if c_h == "REF":
+                        hi_only_ref += 1
+                    elif c_h == "ALT":
+                        hi_only_alt += 1
             comb_ref = int(r1b) + int(hi_only_ref)
             comb_alt = int(a1b) + int(hi_only_alt)
             s_row["haplotype_inferred_only_ref_count"] = int(hi_only_ref)

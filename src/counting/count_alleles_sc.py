@@ -36,11 +36,12 @@ def _sparse_from_counts(
 ) -> csr_matrix:
     if not counts:
         return csr_matrix(shape, dtype=np.uint64)
-    return csr_matrix(
-        (list(counts.values()), list(zip(*counts.keys()))),
-        shape=shape,
-        dtype=np.uint64,
-    )
+    n = len(counts)
+    keys = counts.keys()
+    rows = np.fromiter((k[0] for k in keys), dtype=np.int32, count=n)
+    cols = np.fromiter((k[1] for k in keys), dtype=np.int32, count=n)
+    data = np.fromiter(counts.values(), dtype=np.uint64, count=n)
+    return csr_matrix((data, (rows, cols)), shape=shape, dtype=np.uint64)
 
 
 class CountStatsSC:
