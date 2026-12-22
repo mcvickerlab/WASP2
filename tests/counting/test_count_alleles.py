@@ -124,11 +124,10 @@ def test_combinatorics_count_variants_api_rejects_multiallelic_before_io():
         ("joint", True),
     ],
 )
-def test_bulk_count_variants_rejects_include_multiallelic_all_modes(
-    tmp_path, mode, certified
-):
+def test_bulk_count_variants_rejects_include_multiallelic_all_modes(tmp_path, mode, certified):
     """DEF-05a: bulk count-variants rejects --include-multiallelic with rc=2 across all modes."""
     import json
+
     import pysam
     from typer.testing import CliRunner
 

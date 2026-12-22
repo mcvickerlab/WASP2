@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import csv
 import json
+import re
 from pathlib import Path
 
 import pysam
@@ -1304,9 +1305,10 @@ def test_cli_alt_file_rejected_on_snv_bundle_and_positional_bams(
         args.extend([str(bam), str(bam)])
     args.extend(["--alt-file", str(alt_path), "-o", str(out_bam)])
 
-    res = runner.invoke(map_app, args)
+    res = runner.invoke(map_app, args, env={"NO_COLOR": "1", "TERM": "dumb"})
     assert res.exit_code == 2, (res.output, res.exception)
-    assert "--alt-file" in res.output
+    clean_output = re.sub(r"\x1b\[[0-9;]*m", "", res.output)
+    assert "--alt-file" in clean_output
     assert not out_bam.exists()
 
 

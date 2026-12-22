@@ -321,7 +321,9 @@ def test_joint_preserves_snv_votes_for_equally_eligible_fragments(inputs, tmp_pa
             assert (row["ref_count"], row["alt_count"]) == ("1", "1")
 
 
-def _write_certified_bam(path: Path, ref: Path, variants: Path, mode: str, sample: str = "D") -> None:
+def _write_certified_bam(
+    path: Path, ref: Path, variants: Path, mode: str, sample: str = "D"
+) -> None:
     import json
 
     from wasp2.combinatorics_indels import (
@@ -422,7 +424,9 @@ def test_sc_count_variants_certified_indel_joint_rejects_include_multiallelic_rc
     out = tmp_path / f"cert_sc_{mode}.h5ad"
 
     def fail_if_called(*args, **kwargs):
-        raise AssertionError("validate_sc_certificate should not run when --include-multiallelic is passed")
+        raise AssertionError(
+            "validate_sc_certificate should not run when --include-multiallelic is passed"
+        )
 
     monkeypatch.setattr(direct_counting, "validate_sc_certificate", fail_if_called)
 

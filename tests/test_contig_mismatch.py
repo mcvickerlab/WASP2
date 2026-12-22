@@ -211,9 +211,9 @@ def test_api_make_count_df_contig_mismatch(tmp_path: Path) -> None:
         [("chr1", 1000)],
         [("r1", 0, 80, "A" * 60, None)],
     )
-    df = pl.DataFrame(
-        {"chrom": ["1"], "pos": [100], "ref": ["A"], "alt": ["G"]}
-    ).with_columns(pl.col("chrom").cast(pl.Categorical))
+    df = pl.DataFrame({"chrom": ["1"], "pos": [100], "ref": ["A"], "alt": ["G"]}).with_columns(
+        pl.col("chrom").cast(pl.Categorical)
+    )
 
     with pytest.raises(ContigMismatchError):
         count_alleles.make_count_df(str(bam), df)
