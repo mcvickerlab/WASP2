@@ -19,7 +19,7 @@ compilers stripped from the final layer.
 | Component | Pinned Version | Notes |
 | --- | --- | --- |
 | Base OS | Wolfi glibc (`cgr.dev/chainguard/wolfi-base`) | Digest-pinned multi-stage build, `linux/amd64` + `linux/arm64` |
-| Python | `3.13` | Includes `wasp2[export]` (`zarr`, `pyarrow`, `anndata`, `scanpy`) |
+| Python | `3.13` | Includes `wasp2[export]` (`zarr`, `pyarrow`, `anndata`) |
 | WASP2 Rust extension | `1.5.0` (built with Rust `1.88`) | Default features include `research-linear` bounded linear dispersion |
 | `pysam` | `0.24.1` | Built with SHA-256-verified HTSlib `1.24.1` and Samtools `1.24.1` |
 | HTSlib (`tabix`, `bgzip`) | `1.25` | Built from SHA-256-verified source (`/opt/wasp2/hts-tools`) |

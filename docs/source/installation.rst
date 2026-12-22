@@ -46,8 +46,8 @@ Via PyPI
    pip install wasp2
 
 The PyPI wheel bundles the WASP2 Python package and compiled Rust extension
-(``wasp2_rust``), including single-cell support (``anndata`` and ``scanpy``)
-and H5AD export. It does **not** install external command-line tools such as
+(``wasp2_rust``), including single-cell support (``anndata``) and H5AD export.
+It does **not** install external command-line tools such as
 ``samtools``, ``bcftools``, ``bedtools``, or read aligners (``bwa``, ``STAR``,
 ``bowtie2``); install those separately via conda/mamba or your system package
 manager.
@@ -63,6 +63,7 @@ WASP2 defines the following optional dependency extras in ``pyproject.toml``:
 * ``wasp2[cyvcf2]``: Optional ``cyvcf2`` VCF/BCF reader backend.
 * ``wasp2[legacy-cpu]``: Installs ``polars-lts-cpu`` for older x86-64 CPUs
   without AVX2/BMI2 support.
+* ``wasp2[tutorials]``: Optional single-cell tutorial dependencies (``scanpy``).
 * ``wasp2[dev]``, ``wasp2[benchmark]``, ``wasp2[docs]``, ``wasp2[rust]``:
   Contributor testing, benchmarking, documentation, and local build extras.
 
