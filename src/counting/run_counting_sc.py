@@ -5,6 +5,8 @@ from __future__ import annotations
 import re
 from pathlib import Path
 
+from wasp2.contigs import validate_bam_contigs_against_bed
+
 from .count_alleles_sc import make_count_matrix
 
 # local imports
@@ -178,6 +180,13 @@ def run_count_variants_sc(
         max_indel_len=max_indel_len,
         biallelic_only=biallelic_only,
     )
+
+    if Path(count_files.bam_file).is_file() and Path(count_files.vcf_bed).is_file():
+        validate_bam_contigs_against_bed(
+            count_files.bam_file,
+            count_files.vcf_bed,
+            right_label=f"variants ({Path(count_files.variant_file).name})",
+        )
 
     # Optional feature/region file. When provided, intersect variants with the
     # feature regions (bedtools intersect -a vcf_bed -b feature_file -wb), which

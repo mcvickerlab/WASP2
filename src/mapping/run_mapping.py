@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from wasp2.cli import warning
+from wasp2.contigs import validate_bam_contigs_against_bed
 
 from .filter_remap_reads import filt_remapped_reads, merge_filt_bam
 from .intersect_variant_data import (
@@ -157,6 +158,13 @@ def run_make_remap_reads_unified(
     fq_ext = ".fq.gz" if compress_output else ".fq"
     remap_fq1 = f"{out_dir}/{bam_prefix}_remap_r1{fq_ext}"
     remap_fq2 = f"{out_dir}/{bam_prefix}_remap_r2{fq_ext}"
+
+    # Fail closed if BAM and variant BED share zero contigs
+    validate_bam_contigs_against_bed(
+        bam_file,
+        bed_file,
+        right_label=f"variants ({Path(variant_file or bed_file).name})",
+    )
 
     # Run unified single-pass BAM processing
     compress_str = "compressed" if compress_output else "uncompressed"
@@ -381,6 +389,12 @@ def run_make_remap_reads(
             max_indel_len=max_indel_len,
             biallelic_only=biallelic_only,
         )
+
+    validate_bam_contigs_against_bed(
+        str(wasp_files.bam_file),
+        wasp_files.vcf_bed,
+        right_label=f"variants ({Path(wasp_files.variant_file).name})",
+    )
 
     process_bam(
         bam_file=str(wasp_files.bam_file),

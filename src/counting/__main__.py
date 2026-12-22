@@ -5,6 +5,7 @@ import typer
 
 from wasp2.cli import GroupedHelpCommand, create_version_callback, verbosity_callback
 from wasp2.combinatorics_indels import DEFAULT_MAX_INDEL_LEN, run_combinatorics_count_variants
+from wasp2.contigs import ContigMismatchError
 from wasp2.samples import normalize_names
 
 from .run_counting import run_count_variants
@@ -308,6 +309,12 @@ def count_variants(
     ] = True,
 ) -> None:
     """Count REF and ALT evidence in a bulk alignment."""
+    if not biallelic_only:
+        raise typer.BadParameter(
+            "Bulk allele counting requires biallelic variants; "
+            "--include-multiallelic is not supported. Normalize and filter the input first.",
+            param_hint="--include-multiallelic",
+        )
     effective_mode = variant_mode.value
     if include_indels and effective_mode == "snv":
         if reference is not None:
@@ -373,6 +380,7 @@ def count_variants(
                 max_indel_len=max_indel_len,
                 dedup_scope=dedup_scope.value,
                 mask_snvs_bed=mask_snvs_bed,
+                biallelic_only=biallelic_only,
             )
         except (ValueError, OSError) as exc:
             raise typer.BadParameter(str(exc)) from exc
@@ -380,23 +388,26 @@ def count_variants(
 
     if background_vcf is not None:
         raise typer.BadParameter("--background-vcf requires --variants indel or joint")
-    run_count_variants(
-        bam_file=bam,
-        variant_file=variants,
-        region_file=region_file,
-        samples=normalize_names(samples),
-        use_region_names=use_region_names,
-        out_file=out_file,
-        temp_loc=temp_loc,
-        gene_feature=gene_feature,
-        gene_attribute=gene_attribute,
-        gene_parent=gene_parent,
-        use_rust=use_rust,
-        precomputed_vcf_bed=vcf_bed,
-        precomputed_intersect=intersect_bed,
-        include_indels=False,
-        biallelic_only=biallelic_only,
-    )
+    try:
+        run_count_variants(
+            bam_file=bam,
+            variant_file=variants,
+            region_file=region_file,
+            samples=normalize_names(samples),
+            use_region_names=use_region_names,
+            out_file=out_file,
+            temp_loc=temp_loc,
+            gene_feature=gene_feature,
+            gene_attribute=gene_attribute,
+            gene_parent=gene_parent,
+            use_rust=use_rust,
+            precomputed_vcf_bed=vcf_bed,
+            precomputed_intersect=intersect_bed,
+            include_indels=False,
+            biallelic_only=biallelic_only,
+        )
+    except ContigMismatchError as exc:
+        raise typer.BadParameter(str(exc)) from exc
 
 
 @app.command(cls=GroupedHelpCommand)
@@ -429,14 +440,17 @@ def count_cohort(
     ] = True,
 ) -> None:
     """Count SNV evidence across donors using a sample manifest."""
-    result = run_count_cohort(
-        donor_manifest=donor_manifest,
-        variant_file=variants,
-        output_dir=output_dir,
-        unit=unit.value,
-        region_file=region_file,
-        use_region_names=use_region_names,
-    )
+    try:
+        result = run_count_cohort(
+            donor_manifest=donor_manifest,
+            variant_file=variants,
+            output_dir=output_dir,
+            unit=unit.value,
+            region_file=region_file,
+            use_region_names=use_region_names,
+        )
+    except ContigMismatchError as exc:
+        raise typer.BadParameter(str(exc)) from exc
     typer.echo(
         f"Locked {result['donors']} donors and {result['rows']} count rows in "
         f"{result['output_dir']}"
@@ -567,10 +581,13 @@ def count_variants_sc(
         )
 
         try:
+            if not biallelic_only:
+                raise ValueError(
+                    "Single-cell counting requires biallelic variants; "
+                    "--include-multiallelic is not supported."
+                )
             certificate = certified_header(bam, background_vcf)
             if not certificate:
-                if not biallelic_only:
-                    raise ValueError("Direct indel counting requires biallelic targets")
                 count_direct_variants(
                     bam,
                     variants,
@@ -592,16 +609,19 @@ def count_variants_sc(
         except (ValueError, OSError) as exc:
             raise typer.BadParameter(str(exc)) from exc
 
-    run_count_variants_sc(
-        bam_file=bam,
-        variant_file=variants,
-        barcode_file=barcodes,
-        feature_file=feature_file,
-        samples=normalize_names(samples),
-        out_file=out_file,
-        temp_loc=temp_loc,
-        biallelic_only=biallelic_only,
-        variants_mode=effective_mode,
-        include_indels=(effective_mode != "snv"),
-        max_indel_len=max_indel_len,
-    )
+    try:
+        run_count_variants_sc(
+            bam_file=bam,
+            variant_file=variants,
+            barcode_file=barcodes,
+            feature_file=feature_file,
+            samples=normalize_names(samples),
+            out_file=out_file,
+            temp_loc=temp_loc,
+            biallelic_only=biallelic_only,
+            variants_mode=effective_mode,
+            include_indels=(effective_mode != "snv"),
+            max_indel_len=max_indel_len,
+        )
+    except ContigMismatchError as exc:
+        raise typer.BadParameter(str(exc)) from exc

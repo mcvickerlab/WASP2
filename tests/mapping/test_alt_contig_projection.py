@@ -1118,3 +1118,238 @@ def test_e2e_multi_locus_joint_cluster_partial_exemption_protects_uncovered_locu
     # Distant focal SNV was NOT covered by the ALT projection, so its decoy_loci were preserved:
     assert rows[("frag_joint", snv_lid)]["accepted_1b"] == "false"
     assert f"{alt_name}:" in rows[("frag_joint", snv_lid)]["decoy_loci"]
+
+
+# ---------------------------------------------------------------------------
+# DEF-03b: Symlinked --reference .alt auto-discovery & DEF-04: explicit --alt-file on SNV
+# ---------------------------------------------------------------------------
+
+
+def test_discover_alt_file_symlink_layouts(tmp_path: Path) -> None:
+    import os
+
+    target_dir = tmp_path / "target"
+    link_dir = tmp_path / "link_dir"
+    target_dir.mkdir()
+    link_dir.mkdir()
+
+    real_fa = target_dir / "genome.fa"
+    real_fa.write_text(">chr1\nACGT\n", encoding="ascii")
+    link_fa = link_dir / "genome.fa"
+    link_fa.symlink_to(real_fa)
+
+    # Neither sibling exists -> None
+    assert discover_alt_file(link_fa, None) is None
+
+    # Target-sibling exists -> returns resolved path (even when target_dir is accessed via symlink)
+    target_alt = target_dir / "genome.fa.alt"
+    target_alt.write_text("@SQ\tSN:chr1\tLN:4\n", encoding="ascii")
+    target_dir_alias = tmp_path / "target_alias"
+    target_dir_alias.symlink_to(target_dir)
+    assert discover_alt_file(target_dir_alias / "genome.fa", None) == target_alt.resolve()
+    assert discover_alt_file(link_fa, None) == target_alt.resolve()
+
+    # Symlink-sibling takes precedence over target-sibling
+    link_alt = link_dir / "genome.fa.alt"
+    link_alt.write_text("@SQ\tSN:chr1\tLN:4\n", encoding="ascii")
+    assert discover_alt_file(link_fa, None) == link_alt.resolve()
+
+    # Unreadable explicit --alt-file raises PermissionError / OSError (when not running as root)
+    if os.geteuid() != 0:
+        unreadable = tmp_path / "unreadable.alt"
+        unreadable.write_text("@SQ\tSN:chr1\tLN:4\n", encoding="ascii")
+        unreadable.chmod(0o000)
+        try:
+            with pytest.raises(OSError):
+                discover_alt_file(real_fa, unreadable)
+        finally:
+            unreadable.chmod(0o644)
+
+
+def test_e2e_symlinked_reference_autodiscovers_sibling_alt_file(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """DEF-03b: symlinked --reference with sibling .alt (and NO sibling .fai) auto-discovers across CWDs."""
+    sc = _build_alt_indel_scenario(tmp_path / "base")
+    real_fa = Path(sc["ref_fa"])
+    assert Path(f"{real_fa}.fai").is_file()
+    assert not Path(f"{real_fa}.alt").exists()
+
+    # Create symlinked reference directory containing ONLY genome.fa symlink + genome.fa.alt (no .fai!)
+    link_dir = tmp_path / "hpc_ref"
+    link_dir.mkdir()
+    link_fa = link_dir / "genome.fa"
+    link_fa.symlink_to(real_fa)
+    link_alt = link_dir / "genome.fa.alt"
+    link_alt.write_text(
+        f"@HD\tVN:1.6\n{sc['alt_name']}\t0\tchr21\t501\t255\t{sc['alt_len']}M\t*\t0\t0\t*\t*\n",
+        encoding="ascii",
+    )
+    assert not Path(f"{link_fa}.fai").exists()
+
+    # Run Step 1 using a relative path to the symlink from tmp_path
+    monkeypatch.chdir(tmp_path)
+    out_dir = tmp_path / "symlink_step1"
+    bundle = run_combinatorics_make_reads(
+        bam_file=str(tmp_path / "base" / "orig.bam"),
+        variant_file=str(tmp_path / "base" / "donor.vcf"),
+        reference="hpc_ref/genome.fa",
+        variants_mode="indel",
+        samples=["DONOR1"],
+        out_dir=str(out_dir),
+        fastq_r1=str(tmp_path / "base" / "orig_r1.fq"),
+        fastq_r2=str(tmp_path / "base" / "orig_r2.fq"),
+        indel_constructor="twin5p",
+        indel_background_policy="marginalized",
+    )
+    # reference_file stays resolved (for .fai / Rust), while reference_input_file preserves absolute symlink
+    assert Path(bundle["reference_file"]) == real_fa.resolve()
+    assert Path(bundle["reference_input_file"]) == link_fa.absolute()
+
+    # Run Step 2 from a completely different CWD without passing --alt-file
+    other_cwd = tmp_path / "step2_cwd"
+    other_cwd.mkdir()
+    monkeypatch.chdir(other_cwd)
+    out_bam = other_cwd / "filt.bam"
+    audit = run_combinatorics_filter_remapped(
+        remapped_bam=str(sc["remapped_bam"]),
+        wasp_data_json=str(out_dir / "orig_wasp_data_files.json"),
+        wasp_out_bam=str(out_bam),
+    )
+    assert "alt_contig_projection" in audit
+    assert Path(audit["alt_contig_projection"]["alt_file"]) == link_alt.resolve()
+    assert audit["alt_contig_projection"]["fragments_all_loci_exempted"] == 2
+    rows = _read_indel_tsv(out_bam)
+    assert rows[("frag_ref", sc["locus_id"])]["accepted_1b"] == "true"
+    assert rows[("frag_alt", sc["locus_id"])]["accepted_1b"] == "true"
+
+
+def test_e2e_legacy_bundle_without_reference_input_file_and_repointed_symlink(
+    tmp_path: Path,
+) -> None:
+    """DEF-03b: legacy bundles without reference_input_file and re-pointed symlinks fail safely."""
+    sc = _build_alt_indel_scenario(tmp_path / "base")
+    orig_json = Path(sc["wasp_json"])
+    bundle_data = json.loads(orig_json.read_text(encoding="utf-8"))
+
+    # 1. Legacy bundle (no reference_input_file) falls back cleanly to reference_file
+    legacy_bundle = dict(bundle_data)
+    legacy_bundle.pop("reference_input_file", None)
+    legacy_json = tmp_path / "legacy_wasp_data_files.json"
+    legacy_json.write_text(json.dumps(legacy_bundle), encoding="utf-8")
+    out_legacy = tmp_path / "out_legacy" / "filt.bam"
+    audit_legacy = run_combinatorics_filter_remapped(
+        remapped_bam=str(sc["remapped_bam"]),
+        wasp_data_json=str(legacy_json),
+        wasp_out_bam=str(out_legacy),
+    )
+    assert "alt_contig_projection" not in audit_legacy
+
+    # 2. Re-pointed symlink: reference_input_file now points to a DIFFERENT FASTA -> ignore its sibling .alt!
+    other_fa = tmp_path / "other_genome.fa"
+    other_fa.write_text(">chr1\nACGT\n", encoding="ascii")
+    repoint_dir = tmp_path / "repointed"
+    repoint_dir.mkdir()
+    repoint_link = repoint_dir / "genome.fa"
+    repoint_link.symlink_to(other_fa)
+    bogus_alt = repoint_dir / "genome.fa.alt"
+    bogus_alt.write_text(
+        f"@HD\tVN:1.6\n{sc['alt_name']}\t0\tchr21\t501\t255\t{sc['alt_len']}M\t*\t0\t0\t*\t*\n",
+        encoding="ascii",
+    )
+    repoint_bundle = dict(bundle_data)
+    repoint_bundle["reference_input_file"] = str(repoint_link)
+    repoint_json = tmp_path / "repoint_wasp_data_files.json"
+    repoint_json.write_text(json.dumps(repoint_bundle), encoding="utf-8")
+    out_repoint = tmp_path / "out_repoint" / "filt.bam"
+    audit_repoint = run_combinatorics_filter_remapped(
+        remapped_bam=str(sc["remapped_bam"]),
+        wasp_data_json=str(repoint_json),
+        wasp_out_bam=str(out_repoint),
+    )
+    assert "alt_contig_projection" not in audit_repoint
+
+
+@pytest.mark.parametrize("input_mode", ["snv_json", "snv_positional"])
+@pytest.mark.parametrize("alt_exists", [False, True])
+def test_cli_alt_file_rejected_on_snv_bundle_and_positional_bams(
+    tmp_path: Path, input_mode: str, alt_exists: bool
+) -> None:
+    """DEF-04: explicit --alt-file on SNV JSON bundles or positional SNV BAMs must fail closed (rc=2)."""
+    contigs = {"chr1": "A" * 200}
+    bam = tmp_path / "sample.bam"
+    _write_paired_bam(bam, contigs, [])
+    alt_path = tmp_path / "test.alt"
+    if alt_exists:
+        alt_path.write_text("@HD\tVN:1.6\n", encoding="ascii")
+    out_bam = tmp_path / "out_filt.bam"
+
+    args = ["filter-remapped", str(bam)]
+    if input_mode == "snv_json":
+        snv_json = tmp_path / "snv_wasp_data_files.json"
+        snv_json.write_text(
+            json.dumps(
+                {
+                    "to_remap_bam": str(bam),
+                    "keep_bam": str(bam),
+                    "out_dir": str(tmp_path),
+                    "bam_prefix": "sample",
+                    "is_paired": False,
+                }
+            ),
+            encoding="utf-8",
+        )
+        args.extend(["--wasp-data-json", str(snv_json)])
+    else:
+        args.extend([str(bam), str(bam)])
+    args.extend(["--alt-file", str(alt_path), "-o", str(out_bam)])
+
+    res = runner.invoke(map_app, args)
+    assert res.exit_code == 2, (res.output, res.exception)
+    assert "--alt-file" in res.output
+    assert not out_bam.exists()
+
+
+def test_cli_missing_wasp_data_json_and_unreadable_alt_file_fail_closed(tmp_path: Path) -> None:
+    """DEF-04 & DEF-03b: missing --wasp-data-json and unreadable explicit --alt-file exit rc=2."""
+    import os
+
+    sc = _build_alt_indel_scenario(tmp_path / "cli_guards")
+    out_missing_json = tmp_path / "missing_json.bam"
+    res_json = runner.invoke(
+        map_app,
+        [
+            "filter-remapped",
+            str(sc["remapped_bam"]),
+            "--wasp-data-json",
+            str(tmp_path / "nonexistent.json"),
+            "-o",
+            str(out_missing_json),
+        ],
+    )
+    assert res_json.exit_code == 2, (res_json.output, res_json.exception)
+    assert not out_missing_json.exists()
+
+    if os.geteuid() != 0:
+        unreadable = tmp_path / "unreadable.alt"
+        unreadable.write_text("@HD\tVN:1.6\n", encoding="ascii")
+        unreadable.chmod(0o000)
+        out_unreadable = tmp_path / "unreadable.bam"
+        try:
+            res_unreadable = runner.invoke(
+                map_app,
+                [
+                    "filter-remapped",
+                    str(sc["remapped_bam"]),
+                    "--wasp-data-json",
+                    str(sc["wasp_json"]),
+                    "--alt-file",
+                    str(unreadable),
+                    "-o",
+                    str(out_unreadable),
+                ],
+            )
+            assert res_unreadable.exit_code == 2, (res_unreadable.output, res_unreadable.exception)
+            assert not out_unreadable.exists()
+        finally:
+            unreadable.chmod(0o644)

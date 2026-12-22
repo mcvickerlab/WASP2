@@ -7,6 +7,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import ParamSpec, TypeVar
 
+from wasp2.contigs import validate_bam_contigs_against_bed
 from wasp2.samples import normalize_names
 
 from .count_alleles import make_count_df
@@ -261,6 +262,13 @@ def run_count_variants(
             include_gt=with_gt,
             include_indels=include_indels,
             biallelic_only=biallelic_only,
+        )
+
+    if Path(count_files.bam_file).is_file() and Path(count_files.vcf_bed).is_file():
+        validate_bam_contigs_against_bed(
+            count_files.bam_file,
+            count_files.vcf_bed,
+            right_label=f"variants ({Path(count_files.variant_file).name})",
         )
 
     region_col_name = None  # Defaults to 'region' as region name

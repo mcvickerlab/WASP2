@@ -20,6 +20,8 @@ from typing import Any, Literal
 import polars as pl
 import pysam
 
+from wasp2.contigs import validate_contig_overlap
+
 from .run_counting import run_count_variants
 
 AnalysisUnit = Literal["snv", "feature"]
@@ -87,11 +89,12 @@ def _bam_index(bam: Path) -> Path:
     raise ValueError(f"Missing BAM index for {bam}; expected a BAI or CSI sidecar")
 
 
-def _validate_bam_index(bam: Path, index: Path) -> None:
+def _validate_bam_index(bam: Path, index: Path) -> tuple[str, ...]:
     try:
         with pysam.AlignmentFile(str(bam), "rb", index_filename=str(index)) as alignment:
             if not alignment.has_index() or not alignment.check_index():
                 raise ValueError(f"BAM index is not usable for {bam}")
+            return tuple(alignment.references)
     except (OSError, ValueError) as error:
         raise ValueError(f"Cannot open indexed BAM: {bam}") from error
 
@@ -107,16 +110,31 @@ def _variant_index(variants: Path) -> Path:
     raise ValueError(f"Missing variant index for {variants}; expected .csi or .tbi sidecar")
 
 
-def _vcf_samples(variants: Path) -> set[str]:
+def _vcf_samples_and_contigs(variants: Path) -> tuple[set[str], tuple[str, ...]]:
     try:
         with pysam.VariantFile(str(variants)) as variant_file:
             next(variant_file.fetch(), None)
-            return set(variant_file.header.samples)
+            samples = set(variant_file.header.samples)
+            contigs: tuple[str, ...] = ()
+            if variant_file.index is not None:
+                contigs = tuple(variant_file.index.keys())
+            if not contigs:
+                contigs = tuple(variant_file.header.contigs)
+            return samples, contigs
     except (OSError, ValueError) as error:
         raise ValueError(f"Cannot read cohort variant file: {variants}") from error
 
 
-def _read_donor_manifest(path: Path, valid_vcf_samples: set[str]) -> list[DonorInput]:
+def _vcf_samples(variants: Path) -> set[str]:
+    return _vcf_samples_and_contigs(variants)[0]
+
+
+def _read_donor_manifest(
+    path: Path,
+    valid_vcf_samples: set[str],
+    vcf_contigs: tuple[str, ...] | None = None,
+    variant_label: str = "cohort variant file",
+) -> list[DonorInput]:
     with path.open(newline="") as handle:
         reader = csv.DictReader(handle, delimiter="\t")
         if reader.fieldnames != ["donor_id", "vcf_sample", "bam"]:
@@ -158,7 +176,14 @@ def _read_donor_manifest(path: Path, valid_vcf_samples: set[str]) -> list[DonorI
             raise ValueError(f"Each donor must have a distinct BAM: {bam}")
 
         bam_index = _bam_index(bam)
-        _validate_bam_index(bam, bam_index)
+        bam_contigs = _validate_bam_index(bam, bam_index)
+        if vcf_contigs is not None:
+            validate_contig_overlap(
+                f"BAM ({bam.name}, donor {donor_id})",
+                bam_contigs,
+                variant_label,
+                vcf_contigs,
+            )
         donors.append(DonorInput(donor_id, vcf_sample, bam, bam_index))
         seen_donors.add(donor_id)
         seen_samples.add(vcf_sample)
@@ -435,7 +460,13 @@ def run_count_cohort(
     if not destination.parent.is_dir():
         raise ValueError(f"Output parent directory does not exist: {destination.parent}")
 
-    donors = _read_donor_manifest(manifest_path, _vcf_samples(variants))
+    valid_vcf_samples, vcf_contigs = _vcf_samples_and_contigs(variants)
+    donors = _read_donor_manifest(
+        manifest_path,
+        valid_vcf_samples,
+        vcf_contigs=vcf_contigs,
+        variant_label=f"variant file ({variants.name})",
+    )
     source_paths = [manifest_path, variants, variants_index]
     if regions is not None:
         source_paths.append(regions)

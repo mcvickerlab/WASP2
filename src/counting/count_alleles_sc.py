@@ -8,6 +8,7 @@ import timeit
 from collections import defaultdict
 from collections.abc import Iterator
 from dataclasses import dataclass
+from pathlib import Path
 
 import anndata as ad
 import numpy as np
@@ -15,6 +16,8 @@ import pandas as pd
 import polars as pl
 from pysam.libcalignmentfile import AlignmentFile
 from scipy.sparse import csr_matrix
+
+from wasp2.contigs import validate_bam_contigs_against_names
 
 # Local imports
 from .count_alleles import find_read_aln_pos
@@ -144,6 +147,13 @@ def make_count_matrix(
         snp_df_cols.extend(sample_cols)
 
     snp_df = df.select(snp_df_cols).unique(maintain_order=True).with_row_index()
+
+    if not snp_df.is_empty() and Path(bam_file).is_file():
+        validate_bam_contigs_against_names(
+            bam_file,
+            chrom_list.to_list(),
+            right_label="variants",
+        )
 
     sc_counts = CountStatsSC()  # Class that holds total count data
 
