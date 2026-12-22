@@ -90,6 +90,14 @@ Requirements and typical invocation:
 * When original FASTQs are unavailable, pass ``--bam-unclipped-fallback`` to
   reconstruct unclipped templates directly from the BAM (hard-clipped or
   missing-mate indel templates fail closed).
+* **Phased heterozygous SNVs required for ``--variants joint``**: in
+  ``wasp2-map make-reads --variants joint`` (and downstream certified joint
+  counting), every unmasked biallelic heterozygous SNV for the selected donor
+  must be phased (``0|1`` or ``1|0``); unphased heterozygous SNVs (``0/1`` or
+  ``1/0``) fail closed with exit code **2**. If your VCF is unphased, phase it
+  first or run ``--variants snv`` and ``--variants indel`` separately. (Direct
+  counting on ordinary uncertified BAMs with ``wasp2-count --variants joint``
+  accepts unphased VCFs.)
 
 .. code-block:: bash
 
@@ -161,8 +169,9 @@ Use ``--indel-background-policy`` (default ``marginalized``; alternatives
 ``robust-agreement`` and ``maximized``) to control how counterfactual evidence
 is combined across uncertain neighboring heterozygous backgrounds. Both
 ``--indel-constructor`` and ``--indel-background-policy`` are recorded in the
-Step 1 metadata JSON and can be checked or overridden during
-``filter-remapped``.
+Step 1 metadata JSON: during ``filter-remapped``, ``--indel-constructor``
+verifies that the constructor matches Step 1 (failing closed on mismatch),
+whereas ``--indel-background-policy`` can override the background policy.
 
 Bounded Streaming Performance
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -202,9 +211,11 @@ Key guarantees:
   symlink target's ``.alt`` sibling). When no ``.alt`` file is present,
   filtering executes as a byte-identical no-op with no
   ``alt_contig_projection`` block added to the audit JSON.
-* **Fail-closed CLI validation (exit code 2)**: if an explicit ``--alt-file``
-  path is missing or unreadable, ``filter-remapped`` exits immediately with
-  exit code **2** without writing output BAMs.
+* **Fail-closed CLI validation (exit code 2)**: ``--alt-file`` applies
+  strictly to ``--variants indel`` and ``--variants joint`` bundles. Passing
+  ``--alt-file`` with an SNV bundle, positional SNV BAMs, or a missing or
+  unreadable path exits immediately with exit code **2** without writing output
+  BAMs.
 * **Strict per-competitor exemption criteria**: a BAM competitor set for a
   focal locus is exempted **only** when every listed BAM competitor is a
   GRCh38 ``*_alt`` contig that has:
@@ -374,13 +385,15 @@ Command Reference
 
 **Advanced mapping options:**
 
-* ``--indel-constructor <twin5p|shared-footprint>``: check or override the
-  indel constructor saved by ``make-reads``
+* ``--indel-constructor <twin5p|shared-footprint>``: verify that the indel
+  reconstruction method matches the one saved by ``make-reads`` (fails closed
+  on mismatch)
 * ``--indel-background-policy <marginalized|robust-agreement|maximized>``:
   choose how to combine evidence across possible neighboring genotypes
 * ``--alt-file <ALT_SAM>``: explicit GRCh38 ``.alt`` SAM file for the strict
-  ALT-contig projection guard (auto-discovers ``<reference>.alt`` when
-  omitted; exits with code 2 if an explicit path is missing or unreadable)
+  ALT-contig projection guard in ``--variants indel`` or ``--variants joint``
+  bundles (auto-discovers ``<reference>.alt`` when omitted; exits with code 2
+  on SNV bundles, positional BAM inputs, or missing/unreadable paths)
 * ``--same-locus-slop <INT>``: allowed positional displacement in bases when
   checking SNV remapping (default: **0**, ``>= 0``)
 

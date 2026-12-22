@@ -3874,6 +3874,11 @@ def _map_variants_to_bed_regions(
                 p0 = int(v["pos1"]) - 1
                 p1 = p0 + len(str(v["ref"]))
                 wa.write(f"{v['chrom']}\t{p0}\t{p1}\t{v['pos1']}\t{v['ref']}\t{v['alt']}\n")
+        if shutil.which("bedtools") is None:
+            raise FileNotFoundError(
+                "bedtools is required for --region / --feature intersection but was not found on PATH. "
+                "Install bedtools (e.g., `mamba install -c bioconda bedtools`)."
+            )
         with ab_bed.open("w", encoding="utf-8") as wab:
             subprocess.run(
                 ["bedtools", "intersect", "-a", str(a_bed), "-b", str(reg_path), "-wa", "-wb"],

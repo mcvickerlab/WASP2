@@ -113,8 +113,8 @@ Barcode Format Validation
 
 .. code-block:: bash
 
-   # Verify TAB separator (^I = TAB) and absence of a header row
-   head -5 barcode_groups.tsv | cat -A
+   # Verify TAB separator (^I = TAB) and absence of a header row (portable across macOS and GNU Linux)
+   head -5 barcode_groups.tsv | cat -et
 
    # Check that BAM CB tags match the whitelist suffix convention
    samtools view sample.bam | head -1000 | grep -o 'CB:Z:[^\t]*' | cut -d: -f3 | head

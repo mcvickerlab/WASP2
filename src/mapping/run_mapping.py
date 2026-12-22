@@ -508,6 +508,10 @@ def check_filt_input(func: Callable[..., Any]) -> Callable[..., Any]:
 
     @functools.wraps(func)
     def filt_wrapper(*args: Any, **kwargs: Any) -> Any:
+        if not kwargs.get("use_rust", True):
+            raise ValueError(
+                "use_rust=False (--no-rust) is no longer supported; remapping filtering always requires Rust."
+            )
         # Check if to_remap and keep bam given
         bam_input = all((kwargs.get("to_remap_bam"), kwargs.get("keep_bam")))
 
@@ -596,6 +600,10 @@ def run_wasp_filt(
     :param same_locus_slop: Tolerance (bp) for same locus test, defaults to 0
     :type same_locus_slop: int, optional
     """
+    if not use_rust:
+        raise ValueError(
+            "use_rust=False (--no-rust) is no longer supported; remapping filtering always requires Rust."
+        )
     # Handle temp
     if remap_keep_bam is None:
         with tempfile.TemporaryDirectory() as tmpdir:

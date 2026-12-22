@@ -78,16 +78,19 @@ Legacy Non-AVX2 HPC CPUs
 
 Standard ``polars`` wheels assume AVX2/BMI2 on Linux x86-64 and can crash with
 ``Illegal instruction (SIGILL)`` on older HPC compute nodes (such as Intel Ivy
-Bridge SGE nodes). On those clusters, install the ``legacy-cpu`` extra in a
-clean environment (and ensure standard ``polars`` does not shadow
-``polars-lts-cpu``):
+Bridge SGE nodes). Because ``wasp2`` depends on ``polars`` in its base
+requirements, installing ``wasp2[legacy-cpu]`` alone leaves the AVX2 ``polars``
+wheel installed alongside ``polars-lts-cpu``; replace it with the three-step
+command below so ``import polars`` loads the non-AVX2 runtime cleanly:
 
 .. code-block:: bash
 
-   pip install "wasp2[legacy-cpu]"
+   pip install "wasp2[legacy-cpu]" && \
+     pip uninstall -y polars && \
+     pip install --force-reinstall --no-deps "polars-lts-cpu>=1.0.0,<2.0"
 
 If compiling WASP2 from source for a heterogeneous HPC cluster, do **not** set
-``RUSTFLAGS="-C target-cpu=native"``. You can run
+``RUSTFLAGS="-C target-cpu=native"``. From a WASP2 source checkout, you can run
 ``python3 scripts/check_cpu_and_polars_compat.py`` inside a compute-node job
 to verify CPU flags, ``RUSTFLAGS`` portability, and Polars execution before
 launching production jobs.

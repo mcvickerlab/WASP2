@@ -65,8 +65,13 @@ Decision Flowchart
   ``--variants joint`` with an indexed reference FASTA (``--reference``).
   For bias-corrected mapping, supply original paired FASTQs
   (``--fastq-r1`` / ``--fastq-r2``) so ``wasp2-map make-reads`` uses the
-  default ``focal-patch-v2`` capture supplement. See :doc:`user_guide/mapping`
-  and :doc:`user_guide/counting`.
+  default ``focal-patch-v2`` capture supplement. Note that
+  ``wasp2-map --variants joint`` (and certified joint counting) requires phased
+  heterozygous SNVs (``0|1`` / ``1|0``) for the selected donor; for unphased
+  VCFs, phase first or run ``--variants snv`` and ``--variants indel``
+  separately (direct ordinary-BAM ``wasp2-count --variants joint`` accepts
+  unphased VCFs). See :doc:`user_guide/mapping` and
+  :doc:`user_guide/counting`.
 
 **Step 4: Single-cell ATAC-seq analysis**
 
@@ -104,8 +109,11 @@ Choosing a Dispersion Model (``--model single`` vs. ``--model linear``)
        :math:`N` using the bounded endpoint-logit optimizer (enabled by default
        in v1.5.0 Rust builds). Automatically uses wide ``f64`` arithmetic
        (cannot be combined with explicit ``--numeric-policy centered``).
-     - Use on bulk datasets with a wide dynamic range of read depths where
-       overdispersion varies systematically between low- and high-depth loci.
+     - Appropriate for genome-wide variable-depth libraries (such as ATAC-seq
+       or ChIP-seq with a wide sequencing-depth dynamic range) where
+       overdispersion varies systematically with depth. Avoid on small target
+       panels or narrow/constant-depth datasets where the extra depth-slope
+       parameter :math:`d_2` can overfit — prefer ``--model single`` there.
 
 For multi-donor cohorts with ``--scope per-donor``, you can pair either model
 with:
@@ -153,8 +161,15 @@ formats are:
   direct indel/joint counting)
 * PLINK2 PGEN files (with ``.pvar`` + ``.psam``) for SNV mapping and counting
 
-Phasing is optional in default mode:
+Phasing is optional in default SNV and indel modes, with one important
+exception for joint remapping:
 
+* **Joint remapping (``wasp2-map --variants joint`` and certified joint
+  counting)** requires phased heterozygous SNVs (``0|1`` or ``1|0``) for the
+  selected donor (failing closed with exit code 2 on unphased ``0/1``/``1/0``
+  SNVs). If your VCF is unphased, phase it first or run ``--variants snv`` and
+  ``--variants indel`` separately. Direct ordinary-BAM
+  ``wasp2-count --variants joint`` accepts unphased VCFs.
 * Bulk ``find-imbalance`` ignores phase by default; passing ``--phased``
   strictly validates that every retained observation carries ``0|1`` or
   ``1|0`` (failing closed otherwise).
