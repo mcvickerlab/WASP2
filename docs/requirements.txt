@@ -3,6 +3,7 @@
 
 # Core Sphinx
 sphinx>=7.0
+docutils>=0.23.1; python_version >= "3.13"
 pydata-sphinx-theme>=0.15
 
 # Docstring and type hint support
