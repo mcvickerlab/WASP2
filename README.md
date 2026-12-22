@@ -29,7 +29,7 @@ Published packages and container tags may lag behind `dev`. This branch targets
 WASP2 `1.5.0`. `dev` contains integrated development work; unmerged
 release-candidate fixes require their exact reviewed checkout. Local candidate
 changes may not yet be available on GitHub. Follow the
-[source installation instructions](https://github.com/mcvickerlab/WASP2/blob/dev/docs/source/installation.rst#development-installation)
+[source installation instructions](https://mcvickerlab.github.io/WASP2/installation.html#development-installation)
 and record the source commit when validating a candidate.
 
 ### Bioconda
@@ -65,7 +65,7 @@ docker run --rm ghcr.io/mcvickerlab/wasp2:PUBLISHED_TAG wasp2-count --help
 
 The hardened Wolfi glibc image runs as non-root user `wasp2` and bundles Python 3.13,
 HTSlib/Samtools/BCFtools 1.25, `pysam` 0.24.1, BWA 0.7.18, bedtools 2.31.1, and
-Bowtie2 2.5.5. See the [container usage guide](docs/CONTAINER_USAGE.md) for bind
+Bowtie2 2.5.5. See the [container usage guide](https://github.com/mcvickerlab/WASP2/blob/master/docs/CONTAINER_USAGE.md) for bind
 mounts, Apptainer/Singularity builds, and CycloneDX SBOM / Trivy verification details.
 
 ### Apptainer / Singularity
@@ -250,4 +250,16 @@ wasp2-analyze find-imbalance-sc \
 ```
 
 See the [documentation](https://mcvickerlab.github.io/WASP2/) for complete
-usage, tutorials, and API details.
+usage, tutorials, and API details, and the
+[changelog and v1.4.x → v1.5.0 migration guide](https://mcvickerlab.github.io/WASP2/changelog.html)
+for release and upgrade notes.
+
+## Citation
+
+If you use WASP2 in your research, please cite the software metadata in
+[CITATION.cff](https://github.com/mcvickerlab/WASP2/blob/master/CITATION.cff)
+alongside the original WASP method publication:
+
+> van de Geijn, B., McVicker, G., Gilad, Y., & Pritchard, J. K. (2015).
+> WASP: allele-specific software for robust molecular quantitative trait locus discovery.
+> *Nature Methods*, 12(11), 1061–1063. https://doi.org/10.1038/nmeth.3582

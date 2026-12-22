@@ -5,10 +5,18 @@ on:
     inputs:
       source_ref:
         description: Immutable source commit for non-publishing maintenance
-        required: true
+        required: false
+        default: ""
         type: string
+      deploy:
+        description: Deploy built documentation to GitHub Pages after publication gate
+        required: false
+        default: false
+        type: boolean
   push:
     branches: [master, dev]
+  release:
+    types: [published]
   pull_request:
     branches: [master, dev]
   workflow_dispatch:
@@ -29,6 +37,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
+          fetch-tags: true
           ref: ${{ inputs.source_ref || github.sha }}
 
       - name: Set up Python
@@ -72,14 +81,24 @@ jobs:
           PYDOCS
 
       - name: Upload artifact
-        if: github.ref == 'refs/heads/master' && !inputs.source_ref && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+        if: >-
+          !inputs.source_ref && (
+            inputs.deploy ||
+            (github.event_name == 'release' && !github.event.release.draft && !github.event.release.prerelease) ||
+            (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master')
+          )
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9  # v5.0.0
         with:
           path: docs/build/html
 
   deploy:
     name: Deploy documentation
-    if: github.ref == 'refs/heads/master' && !inputs.source_ref && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    if: >-
+      !inputs.source_ref && (
+        inputs.deploy ||
+        (github.event_name == 'release' && !github.event.release.draft && !github.event.release.prerelease) ||
+        (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master')
+      )
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10

@@ -55,13 +55,19 @@ def merge_filt_bam(keep_bam: str, remapped_filt_bam: str, out_bam: str, threads:
     start_time = timeit.default_timer()
 
     # Merge using samtools (faster than pysam, inputs are already sorted)
-    subprocess.run(
-        ["samtools", "merge", "-@", str(threads), "-f", out_bam, keep_bam, remapped_filt_bam],
-        check=True,
-    )
-    logger.info("Merged BAM in %.2f seconds", timeit.default_timer() - start_time)
+    try:
+        subprocess.run(
+            ["samtools", "merge", "-@", str(threads), "-f", out_bam, keep_bam, remapped_filt_bam],
+            check=True,
+        )
+        logger.info("Merged BAM in %.2f seconds", timeit.default_timer() - start_time)
 
-    # Index the merged BAM (no sort needed - inputs were already sorted)
-    start_index = timeit.default_timer()
-    subprocess.run(["samtools", "index", "-@", str(threads), out_bam], check=True)
-    logger.info("Indexed BAM in %.2f seconds", timeit.default_timer() - start_index)
+        # Index the merged BAM (no sort needed - inputs were already sorted)
+        start_index = timeit.default_timer()
+        subprocess.run(["samtools", "index", "-@", str(threads), out_bam], check=True)
+        logger.info("Indexed BAM in %.2f seconds", timeit.default_timer() - start_index)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(
+            "samtools is required for BAM sorting/indexing/merging but was not found on PATH. "
+            "Install samtools (e.g., `mamba install -c bioconda samtools`)."
+        ) from exc

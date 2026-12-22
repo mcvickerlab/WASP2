@@ -84,7 +84,11 @@ def test_public_installation_requires_functional_analysis_after_versions(monkeyp
     monkeypatch.setattr(
         checker.importlib,
         "import_module",
-        lambda name: SimpleNamespace(__file__="native.so", __version__="1.5.0"),
+        lambda name: SimpleNamespace(
+            __file__="native.so",
+            __version__="1.5.0",
+            research_linear_enabled=lambda: True,
+        ),
     )
     monkeypatch.setattr(checker.subprocess, "check_output", lambda *a, **k: output)
     monkeypatch.setattr(checker.subprocess, "run", lambda *a, **k: None)
@@ -323,8 +327,12 @@ def test_every_external_release_job_requires_publication_gate():
         "singularity",
         "promote-container",
         "github-release",
+        "publish-docs",
+        "verify-public-release",
     ]:
         assert re.search(r"needs: \[publication-gate,", jobs[job])
+    assert "publish-docs" in jobs["verify-public-release"]
+    assert "upgrade-test" in gate
     assert "attestations: write" not in jobs["package"]
     assert "actions/attest@" not in jobs["package"]
     assert "attest-packages" in jobs["publish-pypi"]
@@ -450,8 +458,9 @@ def test_package_verification_precedes_pypi_staging():
 
 def test_maintenance_docs_cannot_deploy_and_targets_are_explicit():
     docs = (ROOT / ".github/workflows/docs.yml").read_text()
-    deploy = docs.split("  deploy:\n", 1)[1]
-    assert "github.event_name == 'push'" in deploy
+    deploy = docs.split("\n  deploy:\n", 1)[1]
+    assert "inputs.deploy" in deploy
+    assert "github.event_name == 'push'" not in deploy
     assert "!inputs.source_ref" in deploy
     maintenance = (ROOT / ".github/workflows/maintenance.yml").read_text()
     resolver = (ROOT / "scripts/maintenance_targets.py").read_text()
@@ -810,3 +819,472 @@ def test_native_security_requires_both_native_projects(tmp_path, missing):
     )
     with pytest.raises(ValueError, match="missing required HTSlib or Samtools"):
         native.check(inventory)
+
+
+@pytest.mark.parametrize("capability", ["missing", "disabled"])
+def test_public_installation_rejects_missing_or_disabled_research_linear(monkeypatch, capability):
+    checker = load_script("public_install_check")
+    monkeypatch.setenv("EXPECTED_WASP2_VERSION", "1.5.0")
+    monkeypatch.setattr(checker.importlib.metadata, "version", lambda name: "1.5.0")
+    if capability == "missing":
+        ext = SimpleNamespace(__file__="native.so", __version__="1.5.0")
+    else:
+        ext = SimpleNamespace(
+            __file__="native.so",
+            __version__="1.5.0",
+            research_linear_enabled=lambda: False,
+        )
+    monkeypatch.setattr(checker.importlib, "import_module", lambda name: ext)
+    monkeypatch.setattr(checker.subprocess, "check_output", lambda *a, **k: "WASP2 1.5.0")
+    monkeypatch.setattr(checker.subprocess, "run", lambda *a, **k: None)
+    monkeypatch.setattr(
+        checker, "verify_analysis", lambda *a, **k: pytest.fail("Should fail before analysis")
+    )
+    with pytest.raises(ValueError, match="research.linear"):
+        checker.main()
+
+
+@pytest.mark.parametrize("with_e2e", [False, True])
+def test_public_installation_e2e_flag_is_opt_in(monkeypatch, with_e2e):
+    checker = load_script("public_install_check")
+    monkeypatch.setenv("EXPECTED_WASP2_VERSION", "1.5.0")
+    monkeypatch.setattr(checker.importlib.metadata, "version", lambda name: "1.5.0")
+    monkeypatch.setattr(
+        checker.importlib,
+        "import_module",
+        lambda name: SimpleNamespace(
+            __file__="native.so",
+            __version__="1.5.0",
+            research_linear_enabled=lambda: True,
+        ),
+    )
+    monkeypatch.setattr(checker.subprocess, "check_output", lambda *a, **k: "WASP2 1.5.0")
+    monkeypatch.setattr(checker.subprocess, "run", lambda *a, **k: None)
+    called = []
+    monkeypatch.setattr(checker, "verify_analysis", lambda exe: called.append("analysis"))
+    monkeypatch.setattr(checker, "verify_e2e", lambda bin_dir: called.append("e2e"))
+    checker.main(["--e2e"] if with_e2e else [])
+    assert called == (["analysis", "e2e"] if with_e2e else ["analysis"])
+
+
+def test_public_installation_e2e_requires_bwa_and_samtools(monkeypatch, tmp_path):
+    checker = load_script("public_install_check")
+    monkeypatch.setattr(
+        checker.shutil, "which", lambda tool: None if tool == "bwa" else "/usr/bin/" + tool
+    )
+    with pytest.raises(RuntimeError, match="bwa"):
+        checker.verify_e2e(tmp_path)
+
+
+def test_maintenance_failure_preserves_multi_cadence_and_clears_recovered_jobs():
+    reporter = load_script("maintenance_failure")
+    calls = []
+    existing_state = json.dumps(
+        {
+            "external-links": "https://example.test/run/monday",
+            "core": "https://example.test/run/tuesday",
+        }
+    )
+    existing_body = (
+        f"{reporter.MARKER}\n"
+        f"{reporter.STATE_PREFIX} {existing_state} -->\n\n"
+        "Failed checks: core, external-links\n\n"
+        "Latest run: https://example.test/run/tuesday\n"
+    )
+
+    def request(method, path, data=None):
+        calls.append((method, path, data))
+        if method == "GET":
+            return [
+                {
+                    "number": 42,
+                    "title": reporter.TITLE,
+                    "body": existing_body,
+                    "labels": [{"name": "bug"}],
+                    "user": {"login": "github-actions[bot]"},
+                }
+            ]
+        return {"number": 42}
+
+    results = {
+        "core": {"result": "success"},
+        "channel-version-sync": {"result": "failure"},
+        "external-links": {"result": "skipped"},
+    }
+    assert (
+        reporter.report(results, request, "https://example.test/run/wednesday", label="maintenance")
+        == 42
+    )
+    assert [call[0] for call in calls] == ["GET", "PATCH"]
+    patch_payload = calls[1][2]
+    assert patch_payload["labels"] == ["bug", "maintenance"]
+    patched_body = patch_payload["body"]
+    assert "external-links" in patched_body
+    assert "https://example.test/run/monday" in patched_body
+    assert "channel-version-sync" in patched_body
+    assert "https://example.test/run/wednesday" in patched_body
+    assert "core" not in patched_body
+
+
+def test_maintenance_failure_migrates_legacy_issue_body_without_losing_jobs():
+    reporter = load_script("maintenance_failure")
+    calls = []
+    legacy_body = (
+        f"{reporter.MARKER}\n\n"
+        "Failed checks: external-links\n\n"
+        "Latest run: https://example.test/run/old\n"
+    )
+
+    def request(method, path, data=None):
+        calls.append((method, path, data))
+        if method == "GET":
+            return [
+                {
+                    "number": 11,
+                    "title": reporter.TITLE,
+                    "body": legacy_body,
+                    "user": {"login": "github-actions[bot]"},
+                }
+            ]
+        return {"number": 11}
+
+    reporter.report(
+        {"core": {"result": "failure"}, "external-links": {"result": "skipped"}},
+        request,
+        "https://example.test/run/new",
+    )
+    body = calls[1][2]["body"]
+    assert "external-links" in body
+    assert "core" in body
+    assert "https://example.test/run/old" in body
+    assert "https://example.test/run/new" in body
+
+
+class _MockResponse:
+    def __init__(self, body: bytes = b"", headers: dict[str, str] | None = None, status: int = 200):
+        self._buf = io.BytesIO(body)
+        self.headers = headers or {}
+        self.status = status
+
+    def read(self, *args, **kwargs):
+        return self._buf.read(*args, **kwargs)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+def test_channel_sync_passes_when_all_channels_agree(monkeypatch):
+    sync = load_script("check_release_channel_sync")
+    digest = "sha256:" + "a" * 64
+
+    def fake_urlopen(req, timeout=30):
+        url = req.full_url
+        if "api.github.com/repos/mcvickerlab/WASP2/releases/latest" in url:
+            return _MockResponse(
+                json.dumps(
+                    {
+                        "tag_name": "v1.5.0",
+                        "draft": False,
+                        "prerelease": False,
+                        "published_at": "2026-12-20T00:00:00Z",
+                    }
+                ).encode()
+            )
+        if "pypi.org/pypi/wasp2/json" in url:
+            return _MockResponse(
+                json.dumps(
+                    {
+                        "info": {"version": "1.5.0"},
+                        "releases": {"1.5.0": [{"filename": "wasp2-1.5.0.whl", "yanked": False}]},
+                    }
+                ).encode()
+            )
+        if "ghcr.io/token" in url:
+            return _MockResponse(json.dumps({"token": "tok"}).encode())
+        if "ghcr.io/v2/mcvickerlab/wasp2/manifests/" in url:
+            return _MockResponse(headers={"Docker-Content-Digest": digest})
+        if "mcvickerlab.github.io/WASP2/" in url:
+            return _MockResponse(b"<html><body>WASP2 v1.5.0 documentation</body></html>")
+        if "api.anaconda.org/package/bioconda/wasp2" in url:
+            return _MockResponse(
+                json.dumps({"latest_version": "1.5.0", "versions": ["1.4.1", "1.5.0"]}).encode()
+            )
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr(sync, "urlopen", fake_urlopen)
+    report = sync.verify_all(expected_version="1.5.0")
+    assert report["status"] == "ok"
+    assert report["channels"]["ghcr"]["digest"] == digest
+    assert report["channels"]["bioconda"]["status"] == "ok"
+
+
+def test_channel_sync_bioconda_grace_window_and_skip(monkeypatch):
+    sync = load_script("check_release_channel_sync")
+    from datetime import datetime, timezone
+
+    digest = "sha256:" + "b" * 64
+    bioconda_calls = []
+
+    def fake_urlopen(req, timeout=30):
+        url = req.full_url
+        if "api.github.com/repos/" in url:
+            return _MockResponse(
+                json.dumps(
+                    {
+                        "tag_name": "v1.5.0",
+                        "draft": False,
+                        "prerelease": False,
+                        "published_at": "2026-12-20T00:00:00Z",
+                    }
+                ).encode()
+            )
+        if "pypi.org/pypi/" in url:
+            return _MockResponse(
+                json.dumps(
+                    {
+                        "info": {"version": "1.5.0"},
+                        "releases": {"1.5.0": [{"filename": "wasp2-1.5.0.whl", "yanked": False}]},
+                    }
+                ).encode()
+            )
+        if "ghcr.io/token" in url:
+            return _MockResponse(json.dumps({"token": "tok"}).encode())
+        if "ghcr.io/v2/" in url:
+            return _MockResponse(headers={"Docker-Content-Digest": digest})
+        if "mcvickerlab.github.io/WASP2/" in url:
+            return _MockResponse(b"WASP2 v1.5.0 documentation")
+        if "api.anaconda.org/package/bioconda/wasp2" in url:
+            bioconda_calls.append(url)
+            return _MockResponse(
+                json.dumps({"latest_version": "1.4.1", "versions": ["1.4.1"]}).encode()
+            )
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr(sync, "urlopen", fake_urlopen)
+    # Within 7-day grace window (3 days after publish) -> passes with grace_window status
+    within = sync.verify_all(
+        expected_version="1.5.0",
+        now=datetime(2026, 12, 23, 0, 0, tzinfo=timezone.utc),
+    )
+    assert within["channels"]["bioconda"]["status"] == "grace_window"
+
+    # Past 7-day grace window (8 days after publish) -> fails
+    with pytest.raises(ValueError, match="grace window has expired"):
+        sync.verify_all(
+            expected_version="1.5.0",
+            now=datetime(2026, 12, 28, 0, 0, tzinfo=timezone.utc),
+        )
+
+    # With skip_bioconda=True -> skips Bioconda completely
+    bioconda_calls.clear()
+    skipped = sync.verify_all(
+        expected_version="1.5.0",
+        skip_bioconda=True,
+        now=datetime(2026, 12, 28, 0, 0, tzinfo=timezone.utc),
+    )
+    assert "bioconda" not in skipped["channels"]
+    assert bioconda_calls == []
+
+
+@pytest.mark.parametrize("fault", ["ghcr_mismatch", "pypi_old", "pypi_yanked", "docs_stale"])
+def test_channel_sync_detects_channel_drift(monkeypatch, fault):
+    sync = load_script("check_release_channel_sync")
+    digest_v = "sha256:" + "a" * 64
+    digest_latest = "sha256:" + ("c" if fault == "ghcr_mismatch" else "a") * 64
+
+    def fake_urlopen(req, timeout=30):
+        url = req.full_url
+        if "api.github.com/repos/" in url:
+            return _MockResponse(
+                json.dumps(
+                    {
+                        "tag_name": "v1.5.0",
+                        "draft": False,
+                        "prerelease": False,
+                        "published_at": "2026-12-20T00:00:00Z",
+                    }
+                ).encode()
+            )
+        if "pypi.org/pypi/" in url:
+            ver = "1.4.1" if fault == "pypi_old" else "1.5.0"
+            files = [{"filename": "wasp2.whl", "yanked": fault == "pypi_yanked"}]
+            return _MockResponse(
+                json.dumps({"info": {"version": ver}, "releases": {"1.5.0": files}}).encode()
+            )
+        if "ghcr.io/token" in url:
+            return _MockResponse(json.dumps({"token": "tok"}).encode())
+        if url.endswith("/manifests/1.5.0"):
+            return _MockResponse(headers={"Docker-Content-Digest": digest_v})
+        if url.endswith("/manifests/latest"):
+            return _MockResponse(headers={"Docker-Content-Digest": digest_latest})
+        if "mcvickerlab.github.io/WASP2/" in url:
+            banner = (
+                b"WASP2 v1.4.1 documentation"
+                if fault == "docs_stale"
+                else b"WASP2 v1.5.0 documentation"
+            )
+            return _MockResponse(banner)
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr(sync, "urlopen", fake_urlopen)
+    with pytest.raises(ValueError, match="Release channel synchronization failed"):
+        sync.verify_all(expected_version="1.5.0", skip_bioconda=True)
+
+
+def test_workflow_heartbeat_checks_all_five_workflows_and_pings_on_success(monkeypatch):
+    hb = load_script("workflow_heartbeat")
+    from datetime import datetime, timezone
+
+    now = datetime(2026, 12, 22, 12, 0, tzinfo=timezone.utc)
+    seen_workflows = []
+    pings = []
+
+    def fake_urlopen(req, timeout=30):
+        url = req.full_url
+        if url.startswith("https://hc-ping.example/"):
+            pings.append(url)
+            return _MockResponse(b"OK", status=200)
+        for workflow, _age, _req_ok in hb.SCHEDULED_WORKFLOWS:
+            if f"/workflows/{workflow}/runs" in url:
+                seen_workflows.append(workflow)
+                run = {
+                    "id": 100 + len(seen_workflows),
+                    "event": "schedule",
+                    "created_at": "2026-12-21T05:23:00Z",
+                    "status": "in_progress" if workflow == "maintenance.yml" else "completed",
+                    "conclusion": None if workflow == "maintenance.yml" else "success",
+                }
+                return _MockResponse(json.dumps({"workflow_runs": [run]}).encode())
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr(hb, "urlopen", fake_urlopen)
+    report = hb.check_all(
+        "mcvickerlab/WASP2",
+        "token",
+        ping_url="https://hc-ping.example/secret-id",
+        now=now,
+    )
+    assert report["status"] == "ok"
+    assert set(seen_workflows) == {
+        "maintenance.yml",
+        "acceptance-report.yml",
+        "ci-extended.yml",
+        "codeql.yml",
+        "security.yml",
+    }
+    assert pings == ["https://hc-ping.example/secret-id"]
+    assert report["ping_host"] == "hc-ping.example"
+
+    with pytest.raises(ValueError, match="https://"):
+        hb.send_heartbeat_ping("http://insecure.example/ping")
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["stale_codeql", "failed_ci_extended", "failed_acceptance", "missing_runs"],
+)
+def test_workflow_heartbeat_fails_without_ping_on_unhealthy_schedule(monkeypatch, scenario):
+    hb = load_script("workflow_heartbeat")
+    from datetime import datetime, timezone
+
+    now = datetime(2026, 12, 22, 12, 0, tzinfo=timezone.utc)
+    pings = []
+
+    def fake_urlopen(req, timeout=30):
+        url = req.full_url
+        if url.startswith("https://hc-ping.example/"):
+            pings.append(url)
+            return _MockResponse(b"OK", status=200)
+        for workflow, _age, _req_ok in hb.SCHEDULED_WORKFLOWS:
+            if f"/workflows/{workflow}/runs" in url:
+                if scenario == "missing_runs" and workflow == "security.yml":
+                    return _MockResponse(json.dumps({"workflow_runs": []}).encode())
+                created = (
+                    "2026-12-01T06:00:00Z"
+                    if scenario == "stale_codeql" and workflow == "codeql.yml"
+                    else "2026-12-21T05:23:00Z"
+                )
+                conclusion = "success"
+                if scenario == "failed_ci_extended" and workflow == "ci-extended.yml":
+                    conclusion = "failure"
+                if scenario == "failed_acceptance" and workflow == "acceptance-report.yml":
+                    conclusion = "failure"
+                run = {
+                    "id": 99,
+                    "event": "schedule",
+                    "created_at": created,
+                    "status": "completed",
+                    "conclusion": conclusion,
+                }
+                return _MockResponse(json.dumps({"workflow_runs": [run]}).encode())
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr(hb, "urlopen", fake_urlopen)
+    with pytest.raises(ValueError, match="Scheduled workflow heartbeat failed"):
+        hb.check_all(
+            "mcvickerlab/WASP2",
+            "token",
+            ping_url="https://hc-ping.example/secret-id",
+            now=now,
+        )
+    assert pings == []
+
+
+def test_maintenance_schedule_guards_day1_qualification_and_new_jobs():
+    maintenance = (ROOT / ".github/workflows/maintenance.yml").read_text()
+    jobs = dict(re.findall(r"(?ms)^  ([a-z0-9-]+):\n(.*?)(?=^  [a-z0-9-]+:\n|\Z)", maintenance))
+    for daily_job in [
+        "core",
+        "package",
+        "docs",
+        "security",
+        "codeql",
+        "ecosystem",
+        "containers",
+    ]:
+        assert "github.event.schedule == '17 3 * * *'" in jobs[daily_job], daily_job
+    # Day-1 safe qualification distinguishes unsupported vs unavailable
+    qual = jobs["stable-qualification"]
+    assert "unsupported)" in qual and "unavailable)" in qual
+    assert "needs.resolve.outputs.stable_version != ''" in qual
+    # New jobs exist, declare minimal job-level permissions, and feed report-failure
+    for new_job in [
+        "external-links",
+        "channel-version-sync",
+        "public-e2e-weekly",
+        "workflow-heartbeat",
+    ]:
+        assert new_job in jobs, new_job
+        assert "permissions:\n" in jobs[new_job], f"{new_job} missing explicit permissions"
+        assert new_job in jobs["report-failure"], f"{new_job} missing from report-failure.needs"
+    # .lychee.toml allowlist covers required noisy/placeholder URLs
+    lychee = (ROOT / ".lychee.toml").read_text()
+    for pattern in ["fonts\\.googleapis", "fonts\\.gstatic", "nmeth\\.3582", "XXXXXXX", "\\.git"]:
+        assert pattern in lychee, pattern
+
+
+def test_maintenance_and_release_external_actions_are_sha_pinned_with_version_comments():
+    for name in ("maintenance.yml", "release.yml"):
+        text = (ROOT / ".github/workflows" / name).read_text()
+        for lineno, line in enumerate(text.splitlines(), 1):
+            match = re.match(r"^\s*-?\s*uses:\s*([^\s#]+)(.*)$", line)
+            if not match:
+                continue
+            target, rest = match.group(1), match.group(2)
+            if target.startswith("./"):
+                continue
+            assert re.fullmatch(r"[^@]+@[0-9a-f]{40}", target), (
+                f"{name}:{lineno} unpinned: {target}"
+            )
+            assert re.search(r"#\s*(v\d+|stable)", rest), (
+                f"{name}:{lineno} missing version comment: {line}"
+            )
+
+
+def test_container_smoke_test_checks_research_linear_and_count_cohort():
+    script = (ROOT / "scripts/container_smoke_test.sh").read_text()
+    assert "research_linear_enabled()" in script
+    assert "wasp2-count count-cohort" in script

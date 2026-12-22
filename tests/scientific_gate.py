@@ -34,6 +34,12 @@ SELECTION = [
     "tests/analysis/test_scipy_numerical_kernel.py::test_many_high_depth_unphased_observations_remain_finite",
     "tests/analysis/test_donor_local_statistics.py::test_allele_swap_preserves_tests_and_mirrors_single_snp_mu",
     "tests/analysis/test_centered_arithmetic.py::test_balanced_centered_bulk",
+    "tests/test_doc_cli_parity.py",
+    "tests/test_public_api_contract.py",
+    "tests/test_doc_examples_exec.py::test_doc_bulk_snv_and_pandas_postproc",
+    "tests/test_doc_examples_exec.py::test_doc_cohort_and_per_donor_workflow",
+    "tests/test_doc_examples_exec.py::test_doc_bulk_joint_snv_indel_workflow",
+    "tests/test_doc_examples_exec.py::test_doc_single_cell_tutorial_end_to_end",
 ]
 
 

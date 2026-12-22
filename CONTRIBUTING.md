@@ -422,7 +422,9 @@ python -c "import wasp2_rust; print('OK:', wasp2_rust.research_linear_enabled())
 
 **Older x86-64 HPC nodes without AVX2:**
 ```bash
-pip install "wasp2[legacy-cpu]"
+pip install "wasp2[legacy-cpu]" && \
+  pip uninstall -y polars && \
+  pip install --force-reinstall --no-deps "polars-lts-cpu>=1.0.0,<2.0"
 python scripts/check_cpu_and_polars_compat.py
 ```
 

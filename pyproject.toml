@@ -1,5 +1,5 @@
 [build-system]
-requires = ["maturin>=1.6,<2.0", "cmake>=3.14"]
+requires = ["maturin>=1.9,<2.0", "cmake>=3.14"]
 build-backend = "maturin"
 
 [project]
@@ -13,6 +13,7 @@ authors = [
     {name = "McVicker Lab"},
 ]
 license = {text = "MIT"}
+license-files = ["LICENSE", "rust/licenses/SCIPY-LICENSE.txt", "rust/licenses/NUMPY-LICENSE.txt"]
 requires-python = ">=3.10"
 keywords = [
     "bioinformatics",
@@ -74,7 +75,7 @@ dev = [
     "pre-commit>=3.0",
     "build>=0.10",
     "twine>=4.0",
-    "maturin>=1.4",
+    "maturin>=1.9,<2.0",
     # Security tools
     "bandit[toml]>=1.8.0",
     "pip-audit>=2.7.0",
@@ -101,7 +102,7 @@ tutorials = [
     "scanpy>=1.10.0",
 ]
 rust = [
-    "maturin>=1.0",
+    "maturin>=1.9,<2.0",
 ]
 plink = [
     "Pgenlib>=0.90",
@@ -123,6 +124,7 @@ wasp2-analyze = "analysis.__main__:app"
 [project.urls]
 Homepage = "https://github.com/mcvickerlab/WASP2"
 Documentation = "https://mcvickerlab.github.io/WASP2/"
+Changelog = "https://mcvickerlab.github.io/WASP2/changelog.html"
 Repository = "https://github.com/mcvickerlab/WASP2"
 Issues = "https://github.com/mcvickerlab/WASP2/issues"
 
@@ -144,7 +146,10 @@ bindings = "pyo3"
 features = ["extension-module"]
 strip = false
 include = [
-    "LICENSE", "README.md", "rust/licenses/SCIPY-LICENSE.txt", "rust/licenses/NUMPY-LICENSE.txt",
+    { path = "LICENSE", format = "sdist" },
+    { path = "README.md", format = "sdist" },
+    { path = "rust/licenses/SCIPY-LICENSE.txt", format = "sdist" },
+    { path = "rust/licenses/NUMPY-LICENSE.txt", format = "sdist" },
     { path = "scripts/container_smoke_test.sh", format = "sdist" },
     { path = "tests/shared_data/sample1.bam*", format = "sdist" },
     { path = "tests/shared_data/variants.vcf.gz*", format = "sdist" },

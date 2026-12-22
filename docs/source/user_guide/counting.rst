@@ -361,7 +361,9 @@ in v1.5.0 for script compatibility:
     with ``--reference`` routes to ``--variants joint``; passing
     ``--include-indels`` without ``--reference`` fails with exit code 2.
   * ``--use-rust`` / ``--no-rust``: retained for compatibility; the native
-    Rust counter is required.
+    Rust counter is required, so passing ``--no-rust`` fails closed immediately
+    with exit code **2** (and ``use_rust=False`` in the Python API raises
+    ``ValueError``).
   * ``--admission-mode <expanded-1b|common-support-1a>``: retained for
     certified BAMs (default ``expanded-1b``).
 

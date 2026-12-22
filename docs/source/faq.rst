@@ -97,9 +97,14 @@ Use the Nextflow pipelines for automatic parallelization across chromosomes/samp
 
 **Can I run WASP2 on multiple samples at once?**
 
-Yes. WASP2 CLI processes one sample at a time; run multiple samples in parallel
-with a job scheduler (SLURM, PBS) or use the Nextflow pipelines which handle
-parallelization automatically.
+Yes. For multi-donor bulk cohorts with one final WASP-filtered BAM per donor,
+use ``wasp2-count count-cohort`` (with a three-column ``donor_id`` /
+``vcf_sample`` / ``bam`` manifest) to produce a locked cohort bundle, then run
+``wasp2-analyze find-imbalance --scope per-donor --unit snv|feature`` for
+donor-local inference and FDR correction. For parallelizing upstream mapping
+across many samples, run jobs on a cluster scheduler (SLURM, PBS, SGE) or use
+the bundled Nextflow pipelines. See :doc:`user_guide/counting` and
+:doc:`user_guide/analysis`.
 
 **What is the --region flag for?**
 
@@ -178,9 +183,13 @@ coordinates alone cannot provide REF/ALT base evidence.
 
 **How do I get per-cell-type results?**
 
-Run WASP2 on the full BAM to get per-cell allele counts, then use the output
-with your cell type annotations in Python (AnnData/Scanpy) to aggregate by
-cell type. See :doc:`tutorials/single_cell_workflow` for an example.
+Run ``wasp2-count count-variants-sc`` on your ``CB``-tagged BAM with a
+one-column barcode whitelist to generate an ``.h5ad`` count matrix, then pass
+that ``.h5ad`` together with a two-column barcode-to-cell-type mapping TSV to
+``wasp2-analyze find-imbalance-sc`` for native per-cell-type allelic imbalance
+testing or ``wasp2-analyze compare-imbalance`` for differential allelic
+imbalance between cell types. See :doc:`user_guide/single_cell` and
+:doc:`tutorials/single_cell_workflow`.
 
 Output and Results
 ------------------

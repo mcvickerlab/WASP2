@@ -188,14 +188,20 @@ Nextflow Pipelines
 ------------------
 
 If you prefer a managed workflow with automatic parallelization,
-containerization, and output publishing, use the bundled Nextflow pipelines
+containerization, and output publishing, use the bundled Nextflow pipelines in
+`pipelines/ <https://github.com/mcvickerlab/WASP2/tree/master/pipelines>`_
 instead of invoking each CLI step manually:
 
-* **nf-rnaseq** — bulk RNA-seq allele-specific expression
-* **nf-atacseq** — bulk ATAC-seq allele-specific chromatin accessibility
-* **nf-scatac** — scATAC coverage workflow; see its documentation for current
-  BAM and inference requirements
-* **nf-outrider** — outlier expression detection with allele-aware correction
+* `nf-rnaseq <https://github.com/mcvickerlab/WASP2/tree/master/pipelines/nf-rnaseq>`_
+  — bulk RNA-seq allele-specific expression
+* `nf-atacseq <https://github.com/mcvickerlab/WASP2/tree/master/pipelines/nf-atacseq>`_
+  — bulk ATAC-seq allele-specific chromatin accessibility
+* `nf-scatac <https://github.com/mcvickerlab/WASP2/tree/master/pipelines/nf-scatac>`_
+  — scATAC coverage workflow; see its documentation for current BAM and
+  inference requirements
+* `nf-outrider <https://github.com/mcvickerlab/WASP2/tree/master/pipelines/nf-outrider>`_
+  — outlier expression detection with allele-aware correction
 
-See the pipeline-specific documentation for samplesheet formats and parameter
+See the `pipelines README <https://github.com/mcvickerlab/WASP2/blob/master/pipelines/README.md>`_
+and each pipeline's documentation for samplesheet formats and parameter
 references.
