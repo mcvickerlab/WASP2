@@ -287,11 +287,12 @@ tests do not establish real-data validation.
 Legacy CPU Compatibility and Native HTSlib Auditing
 ---------------------------------------------------
 
-On older x86-64 HPC compute nodes lacking AVX2/BMI2/FMA instructions, install
-the optional ``legacy-cpu`` extra (``pip install "wasp2[legacy-cpu]"``) so
-``polars-lts-cpu`` is used instead of the AVX2-requiring default Polars build.
-Run ``python scripts/check_cpu_and_polars_compat.py`` on target compute nodes
-before batch execution.
+On older x86-64 HPC compute nodes lacking AVX2/BMI2/FMA instructions, replace
+the default AVX2 Polars wheel with ``polars-lts-cpu`` using the three-step
+``legacy-cpu`` installation
+(``pip install "wasp2[legacy-cpu]" && pip uninstall -y polars && pip install --force-reinstall --no-deps "polars-lts-cpu>=1.0.0,<2.0"``).
+From a WASP2 source checkout, run ``python scripts/check_cpu_and_polars_compat.py``
+on target compute nodes before batch execution.
 
 To audit the exact linked C HTSlib versions embedded across ``wasp2_rust``,
 ``pysam``, ``cyvcf2``, and CLI binaries (``samtools``, ``bcftools``), run

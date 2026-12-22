@@ -284,7 +284,7 @@ Output columns for bulk ``find-imbalance`` include ``region``, ``ref_count``,
 
    import pandas as pd
 
-   results = pd.read_csv("ai_results_single.tsv", sep="\t")
+   results = pd.read_csv("ai_results_single.tsv", sep="\t")  # or "joint_ai_single.tsv"
    significant = results.loc[results["fdr_pval"] < 0.05]
    significant.to_csv("significant_ai.tsv", sep="\t", index=False)
 

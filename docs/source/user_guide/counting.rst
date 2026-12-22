@@ -91,7 +91,11 @@ How the two routes behave:
   header comment): WASP2 verifies reference and VCF provenance against the
   certificate. Certified BAMs use the original mapping VCF (do not pass
   ``--background-vcf``) and support ``--mask-snvs-bed`` plus experimental
-  ``--emit-capture-offset`` and ``--emit-haplotype-inferred`` outputs.
+  ``--emit-capture-offset`` and ``--emit-haplotype-inferred`` outputs. In
+  certified ``--variants joint`` mode (bulk and single-cell), unmasked
+  biallelic heterozygous SNVs for the selected donor must be phased
+  (``0|1`` or ``1|0``), matching ``wasp2-map make-reads --variants joint``;
+  unphased heterozygous SNVs fail closed with exit code **2**.
 * **Ordinary indexed BAMs (genotype-aware Rust direct counting)**: when no
   combinatorics provenance header is present, WASP2 invokes the native Rust
   genotype-context counting engine (``BamCounter.count_direct_fragments``).
@@ -99,7 +103,9 @@ How the two routes behave:
   context from ``--reference`` (indexed ``.fai`` required) and the indexed
   donor VCF (``--background-vcf``, defaulting to the input VCF), and scores
   read sequences directly across equivalent gap placements rather than relying
-  on raw CIGAR alignment positions alone.
+  on raw CIGAR alignment positions alone. Direct ordinary-BAM counting in
+  ``--variants joint`` mode supports both phased (``0|1``/``1|0``) and unphased
+  (``0/1``/``1/0``) heterozygous SNVs and indels.
 
   * Direct counting requires a single donor present in the genotype VCF,
     indexed VCF.GZ or BCF donor input, biallelic targets, and BED/peak

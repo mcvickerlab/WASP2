@@ -21,7 +21,7 @@
 
 - **Unified SNV, Indel (`1–20 bp`), and Joint Workflows**: Select `--variants {snv,indel,joint}` across `wasp2-map` and `wasp2-count`, with paired-end `focal-patch-v2` indel capture rescue enabled by default, fail-closed RNA splice-gap (`CIGAR N`) handling, and a strict GRCh38 `.alt`-contig projection guard (`--alt-file` / auto-discovered `<reference>.alt`).
 - **Upgraded Beta-Binomial Inference**: `--model single` defaults to centered arithmetic with automatic wide `f64` fallback (`--numeric-policy original-csv` retained for legacy archive replay); `--model linear` enables the bounded endpoint-logit optimizer (`research-linear`) by default; `count-cohort` and `--scope per-donor` support locked donor-local cohort analysis.
-- **Hardened Dual-Architecture Containers & HPC Portability**: Multi-stage **Wolfi glibc** OCI images (`linux/amd64` and `linux/arm64`) with CycloneDX SBOMs and strict Trivy release gates (`0 CRITICAL`, `0 HIGH`), Apptainer/Singularity `.sif` support, and `pip install "wasp2[legacy-cpu]"` (`polars-lts-cpu`) for older non-AVX2 x86-64 HPC nodes.
+- **Hardened Dual-Architecture Containers & HPC Portability**: Multi-stage **Wolfi glibc** OCI images (`linux/amd64` and `linux/arm64`) with CycloneDX SBOMs and strict Trivy release gates (`0 CRITICAL`, `0 HIGH`), Apptainer/Singularity `.sif` support, and a `wasp2[legacy-cpu]` (`polars-lts-cpu`) install path for older non-AVX2 x86-64 HPC nodes.
 
 ## Installation
 
@@ -50,7 +50,7 @@ tools such as `samtools`, `bcftools`, or `bedtools`; install those separately.
 
 Optional extras:
 
-- **Older non-AVX2 HPC nodes**: `pip install "wasp2[legacy-cpu]"` (installs `polars-lts-cpu`)
+- **Older non-AVX2 HPC nodes**: `pip install "wasp2[legacy-cpu]" && pip uninstall -y polars && pip install --force-reinstall --no-deps "polars-lts-cpu>=1.0.0,<2.0"` (replaces the AVX2 `polars` wheel with `polars-lts-cpu`)
 - **Zarr/Parquet export, PLINK2 PGEN, or CyVCF2**: `pip install "wasp2[export,plink,cyvcf2]"`
 
 ### Docker (Wolfi glibc, `linux/amd64` & `linux/arm64`)

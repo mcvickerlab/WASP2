@@ -29,10 +29,13 @@ or your system package manager.
 
 * **Older x86-64 HPC nodes (no AVX2/BMI2):** Standard ``polars`` wheels can fail
   with ``Illegal instruction (SIGILL)`` on older compute nodes (such as Intel
-  Ivy Bridge SGE nodes). Install the ``legacy-cpu`` extra in a clean environment:
-  ``pip install "wasp2[legacy-cpu]"`` (which installs ``polars-lts-cpu``), and
-  avoid ``RUSTFLAGS="-C target-cpu=native"`` when building from source for
-  heterogeneous clusters.
+  Ivy Bridge SGE nodes). Replace the AVX2 ``polars`` wheel with
+  ``polars-lts-cpu`` using:
+  ``pip install "wasp2[legacy-cpu]" && pip uninstall -y polars && pip install --force-reinstall --no-deps "polars-lts-cpu>=1.0.0,<2.0"``,
+  and avoid ``RUSTFLAGS="-C target-cpu=native"`` when building from source for
+  heterogeneous clusters. From a WASP2 source checkout, you can verify
+  compatibility on compute nodes with
+  ``python3 scripts/check_cpu_and_polars_compat.py``.
 * **Apple Silicon (arm64):** Native macOS 11+ ``arm64`` PyPI wheels,
   Bioconda/Pixi ``osx-arm64`` builds, and ``linux/arm64`` Docker images are
   provided; no Rosetta emulation is required.
@@ -60,9 +63,16 @@ Multi-sample VCFs are supported; use ``-s SAMPLE_ID`` to specify the target samp
 
 **Can I use an unphased VCF?**
 
-Yes. REF and ALT counts remain defined by the variant alleles. Use unphased
-inference when haplotype phase is unavailable; this marginalizes possible
-orientations rather than treating arbitrary assignments as known phase.
+Yes for SNV remapping/counting (``--variants snv``), indel-only remapping/counting
+(``--variants indel``), and direct ordinary-BAM joint counting
+(``wasp2-count --variants joint`` on an uncertified BAM). However,
+``wasp2-map make-reads --variants joint`` (and certified joint counting) requires
+phased heterozygous SNVs (``0|1`` or ``1|0``) for the selected donor and fails
+closed on unphased heterozygous SNVs; for unphased VCFs, phase the VCF first or
+run ``--variants snv`` and ``--variants indel`` separately. During analysis, omit
+``--phased`` when haplotype phase is unavailable so the unphased model
+marginalizes possible orientations rather than treating arbitrary assignments as
+known phase.
 
 **My BAM doesn't have read groups. Will WASP2 work?**
 
@@ -119,10 +129,12 @@ To disable rescue or select the earlier supplement explicitly, pass:
 
 **How does WASP2 handle GRCh38 ALT contigs during indel filtering?**
 
-When running ``wasp2-map filter-remapped`` on indel or joint bundles aligned to
-a GRCh38 reference with ALT haplotype contigs (``*_alt``), WASP2 automatically
-discovers ``<reference>.alt`` beside the reference FASTA, or uses an explicit
-``--alt-file <genome.fa.alt>``.
+When running ``wasp2-map filter-remapped`` on ``--variants indel`` or
+``--variants joint`` bundles aligned to a GRCh38 reference with ALT haplotype
+contigs (``*_alt``), WASP2 automatically discovers ``<reference>.alt`` beside
+the reference FASTA (including symlink-sibling layouts), or uses an explicit
+``--alt-file <genome.fa.alt>``. Passing ``--alt-file`` on SNV bundles,
+positional SNV BAMs, or missing/unreadable paths fails closed with exit code 2.
 
 The projection guard is strict and fail-closed: a BAM competitor set is exempted
 only when **every** listed BAM competitor for that record/window is an ``*_alt``
@@ -194,7 +206,11 @@ estimates overdispersion from the supplied counts.
   ``python -c "import wasp2_rust; print(wasp2_rust.research_linear_enabled())"``).
   Bounding logits at the observed depth endpoints (``[-10, 10]``) keeps the
   fitted dispersion curve well-behaved across depth without clipping at
-  prediction time.
+  prediction time. ``--model single`` remains the recommended default; use
+  ``--model linear`` on genome-wide variable-depth libraries (such as ATAC-seq
+  or ChIP-seq with wide sequencing-depth dynamic range), and prefer
+  ``--model single`` on small target panels or narrow/constant-depth datasets
+  where the extra depth-slope parameter ``d2`` can overfit.
 * **Legacy archive replay:** To reproduce pre-1.5.0 archived CSV arithmetic on
   ``find-imbalance`` or ``compare-imbalance``, pass
   ``--numeric-policy original-csv``.
@@ -203,7 +219,8 @@ estimates overdispersion from the supplied counts.
 
 The standard threshold is FDR < 0.05. For discovery analyses you may want
 FDR < 0.1. For validation or follow-up experiments, consider FDR < 0.01.
-See :doc:`user_guide/analysis` for the BH procedure and the NaN-propagation warning.
+See :doc:`user_guide/analysis` for the Benjamini–Hochberg FDR procedure and
+statistical contracts.
 
 **My output has very few significant sites. What's wrong?**
 

@@ -39,6 +39,27 @@ class ContextCalibrationModeChoice(str, Enum):
     loco_in_assay = "loco-in-assay"
 
 
+_ANALYSIS_USER_RUNTIME_MARKERS = (
+    "Count TSV ",
+    "Required column ",
+    "region_col ",
+    "Failed to open TSV",
+    "Failed to read TSV header",
+    "Failed to read line ",
+    "Blank row at line ",
+    "fields; expected ",
+    "Empty chromosome, REF, or ALT value",
+    "not a biallelic REF/ALT observation",
+    "Invalid pos at line ",
+    "Position must be one-based",
+    "Invalid ref_count at line ",
+    "Invalid alt_count at line ",
+    "Empty region at line ",
+    "--phased requires",
+    "raw read depth exceeds the supported range",
+)
+
+
 class CaptureOffsetModeChoice(str, Enum):
     none = "none"
     sidecar = "sidecar"
@@ -236,7 +257,7 @@ def find_imbalance(
         typer.Option(
             "--capture-offset-file",
             rich_help_panel="Experimental options",
-            help="Sidecar TSV/JSON supplying per-indel eta_capture_offset (and optional se_log_eta) for --capture-offset-mode sidecar.",
+            help="Sidecar TSV supplying per-indel eta_capture_offset (and optional se_log_eta) for --capture-offset-mode sidecar.",
         ),
     ] = None,
     capture_offset_value: Annotated[
@@ -389,8 +410,11 @@ def find_imbalance(
                 anchor_dispersion_counts=anchor_dispersion_counts,
                 fixed_family_fdr=fixed_family_fdr,
             )
-        except (ValueError, FileNotFoundError) as exc:
-            raise typer.BadParameter(str(exc)) from exc
+        except (ValueError, OSError) as exc:
+            msg = str(exc)
+            if phased and "--phased requires" in msg:
+                raise typer.BadParameter(msg, param_hint="--phased") from exc
+            raise typer.BadParameter(msg) from exc
         return
 
     try:
@@ -414,10 +438,21 @@ def find_imbalance(
             capture_offset_file=capture_offset_file,
             capture_offset_value=capture_offset_value,
         )
-    except (ValueError, RuntimeError) as exc:
-        # Rust reports genotype validation failures as RuntimeError.
-        if phased and "--phased requires" in str(exc):
-            raise typer.BadParameter(str(exc), param_hint="--phased") from exc
+    except (ValueError, OSError) as exc:
+        msg = str(exc)
+        if phased and "--phased requires" in msg:
+            raise typer.BadParameter(msg, param_hint="--phased") from exc
+        raise typer.BadParameter(msg) from exc
+    except RuntimeError as exc:
+        # Rust reports input/policy validation failures as RuntimeError; preserve
+        # genuine internal or missing-extension RuntimeErrors.
+        msg = str(exc)
+        if phased and "--phased requires" in msg:
+            raise typer.BadParameter(msg, param_hint="--phased") from exc
+        if "centered diagnostic " in msg or "Centered arithmetic " in msg:
+            raise typer.BadParameter(msg, param_hint="--numeric-policy") from exc
+        if any(marker in msg for marker in _ANALYSIS_USER_RUNTIME_MARKERS):
+            raise typer.BadParameter(msg) from exc
         raise
 
 
@@ -491,7 +526,7 @@ def find_imbalance_sc(
         ),
     ] = None,
     z_cutoff: Annotated[
-        int | None,
+        float | None,
         typer.Option(
             "-z",
             "--z_cutoff",
@@ -499,6 +534,7 @@ def find_imbalance_sc(
             "--remove_outliers",
             "--remove_extreme",
             "--z_boundary",
+            "--zscore_boundary",
             "--zcore_boundary",
             help="Remove SNPs and associated regions whose counts exceed Z-Score cutoff. (Default: None)",
         ),
@@ -590,7 +626,7 @@ def compare_imbalance(
         ),
     ] = None,
     z_cutoff: Annotated[
-        int | None,
+        float | None,
         typer.Option(
             "-z",
             "--z_cutoff",
@@ -598,6 +634,7 @@ def compare_imbalance(
             "--remove_outliers",
             "--remove_extreme",
             "--z_boundary",
+            "--zscore_boundary",
             "--zcore_boundary",
             help="Remove SNPs and associated regions whose counts exceed Z-Score cutoff. (Default: None)",
         ),

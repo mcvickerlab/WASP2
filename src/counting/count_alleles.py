@@ -101,7 +101,11 @@ def make_count_df(bam_file: str, df: pl.DataFrame, use_rust: bool = True) -> pl.
         )
 
     # Require Rust path (no Python fallback)
-    if not (use_rust and RUST_AVAILABLE):
+    if not use_rust:
+        raise ValueError(
+            "use_rust=False (--no-rust) is no longer supported; the native Rust counter is required."
+        )
+    if not RUST_AVAILABLE:
         raise RuntimeError(
             "Rust BAM counter not available. Build the extension with "
             "`maturin develop --release` in the WASP2 env."

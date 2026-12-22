@@ -262,7 +262,7 @@ def count_variants(
             "--parent_feature",
             "--parent_attribute",
             help=(
-                "Parent attribute in gtf/gff3 for feature used in counting"
+                "Parent attribute in gtf/gff3 for feature used in counting. "
                 "Defaults to 'transcript_id' in gtf and 'Parent' in gff3"
             ),
         ),
@@ -309,6 +309,11 @@ def count_variants(
     ] = True,
 ) -> None:
     """Count REF and ALT evidence in a bulk alignment."""
+    if not use_rust:
+        raise typer.BadParameter(
+            "--no-rust is no longer supported; the native Rust counter is required.",
+            param_hint="--no-rust",
+        )
     if not biallelic_only:
         raise typer.BadParameter(
             "Bulk allele counting requires biallelic variants; "
@@ -406,8 +411,12 @@ def count_variants(
             include_indels=False,
             biallelic_only=biallelic_only,
         )
-    except ContigMismatchError as exc:
+    except (ValueError, OSError) as exc:
         raise typer.BadParameter(str(exc)) from exc
+    except ImportError as exc:
+        if "pgenlib" in str(exc):
+            raise typer.BadParameter(str(exc)) from exc
+        raise
 
 
 @app.command(cls=GroupedHelpCommand)
@@ -449,7 +458,7 @@ def count_cohort(
             region_file=region_file,
             use_region_names=use_region_names,
         )
-    except ContigMismatchError as exc:
+    except (FileExistsError, ValueError, OSError) as exc:
         raise typer.BadParameter(str(exc)) from exc
     typer.echo(
         f"Locked {result['donors']} donors and {result['rows']} count rows in "
@@ -623,5 +632,9 @@ def count_variants_sc(
             include_indels=(effective_mode != "snv"),
             max_indel_len=max_indel_len,
         )
-    except ContigMismatchError as exc:
+    except (ContigMismatchError, OSError) as exc:
         raise typer.BadParameter(str(exc)) from exc
+    except ImportError as exc:
+        if "pgenlib" in str(exc):
+            raise typer.BadParameter(str(exc)) from exc
+        raise

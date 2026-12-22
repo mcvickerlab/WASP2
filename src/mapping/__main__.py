@@ -114,7 +114,7 @@ def make_reads(
             "--temp",
             "-t",
             help=(
-                "Directory for keeping intermediary files."
+                "Directory for keeping intermediary files. "
                 "Defaults to removing intermediary files using temp directory"
             ),
         ),
@@ -136,7 +136,10 @@ def make_reads(
         VariantModeChoice,
         typer.Option(
             "--variants",
-            help=("Analyze SNVs, indels up to 20 bp, or both (joint)."),
+            help=(
+                "Analyze SNVs, indels up to 20 bp, or both (joint; requires phased "
+                "heterozygous SNVs 0|1 or 1|0)."
+            ),
         ),
     ] = VariantModeChoice.snv,
     reference: Annotated[
@@ -230,8 +233,9 @@ def make_reads(
         typer.Option(
             "--phased/--unphased",
             help=(
-                "By default use supported genotype phase information. --phased requires "
-                "phased heterozygotes throughout the selected donor input, including unmasked backgrounds. --unphased treats "
+                "By default use supported genotype phase information (--variants joint requires "
+                "phased het SNVs 0|1 or 1|0). --phased requires phased heterozygotes throughout "
+                "the selected donor input, including unmasked backgrounds. --unphased treats "
                 "heterozygotes independently and requires single-sample SNV mode."
             ),
         ),
@@ -339,8 +343,12 @@ def make_reads(
                 is_paired=is_paired,
                 is_phased=is_phased,
             )
-        except (ValueError, FileNotFoundError) as exc:
+        except (ValueError, OSError) as exc:
             raise typer.BadParameter(str(exc)) from exc
+        except ImportError as exc:
+            if "pgenlib" in str(exc):
+                raise typer.BadParameter(str(exc)) from exc
+            raise
         return
 
     try:
@@ -360,8 +368,12 @@ def make_reads(
             max_seqs=max_seqs,
             threads=threads,
         )
-    except (ValueError, FileNotFoundError) as exc:
+    except (ValueError, OSError) as exc:
         raise typer.BadParameter(str(exc)) from exc
+    except ImportError as exc:
+        if "pgenlib" in str(exc):
+            raise typer.BadParameter(str(exc)) from exc
+        raise
 
 
 @app.command(cls=GroupedHelpCommand)
@@ -410,7 +422,7 @@ def filter_remapped(
         typer.Option(
             "--indel-constructor",
             rich_help_panel="Advanced mapping options",
-            help="Check or override the indel reconstruction method saved by make-reads.",
+            help="Verify that the indel reconstruction method matches the one saved by make-reads.",
         ),
     ] = None,
     indel_background_policy: Annotated[
@@ -494,6 +506,11 @@ def filter_remapped(
     ] = 0,
 ) -> None:
     """Filter reads after remapping to reduce allele-dependent mapping bias."""
+    if not use_rust:
+        raise typer.BadParameter(
+            "--no-rust is no longer supported; remapping filtering always requires Rust.",
+            param_hint="--no-rust",
+        )
     if wasp_data_json is not None:
         import json
         from pathlib import Path
@@ -545,15 +562,18 @@ def filter_remapped(
             param_hint="--alt-file",
         )
 
-    run_wasp_filt(
-        remapped_bam,
-        to_remap_bam=to_remap_bam,
-        keep_bam=keep_bam,
-        wasp_out_bam=out_bam,
-        remap_keep_bam=remap_keep_bam,
-        remap_keep_file=remap_keep_file,
-        wasp_data_json=wasp_data_json,
-        threads=threads,
-        use_rust=use_rust,
-        same_locus_slop=same_locus_slop,
-    )
+    try:
+        run_wasp_filt(
+            remapped_bam,
+            to_remap_bam=to_remap_bam,
+            keep_bam=keep_bam,
+            wasp_out_bam=out_bam,
+            remap_keep_bam=remap_keep_bam,
+            remap_keep_file=remap_keep_file,
+            wasp_data_json=wasp_data_json,
+            threads=threads,
+            use_rust=use_rust,
+            same_locus_slop=same_locus_slop,
+        )
+    except (ValueError, OSError) as exc:
+        raise typer.BadParameter(str(exc)) from exc

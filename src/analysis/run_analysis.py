@@ -138,7 +138,9 @@ class WaspAnalysisData:
             else open(self.count_file, encoding="utf-8")
         )
         with _open_hdr as f:
-            count_cols = next(reader(f, delimiter="\t"))
+            count_cols = next(reader(f, delimiter="\t"), None)
+        if not count_cols:
+            raise ValueError(f"Count table is empty or has no header: {self.count_file}")
 
         # Feature columns are the fields not owned by the variant/count schema. Identifying
         # them by name keeps pos0, sample, and donor metadata from becoming grouping keys.
@@ -187,8 +189,16 @@ def _load_capture_offset_rows(
         rows_out: list[tuple[str, int, str, str, float, float]] = []
         with sidecar_p.open("r", encoding="utf-8") as sf:
             rdr = csv.DictReader(sf, delimiter="\t")
-            if rdr.fieldnames is None or "eta_capture_offset" not in rdr.fieldnames:
-                raise ValueError(f"Sidecar {sidecar_p} lacks required 'eta_capture_offset' column")
+            fieldnames = rdr.fieldnames or []
+            missing_cols = [
+                col
+                for col in ("chrom", "pos", "ref", "alt", "eta_capture_offset")
+                if col not in fieldnames
+            ]
+            if missing_cols:
+                raise ValueError(
+                    f"Sidecar {sidecar_p} lacks required column(s): {', '.join(missing_cols)}"
+                )
             for row in rdr:
                 eta_raw = (row.get("eta_capture_offset") or "").strip()
                 if not eta_raw or eta_raw.lower() in ("na", "none", "null"):
@@ -482,7 +492,43 @@ def run_ai_analysis(
             phased=ai_files.phased,
             region_col=ai_files.groupby or ai_files.region_col,
         )
-    ai_df = pd.DataFrame(results)
+    if not results:
+        cols = (
+            [
+                "region",
+                "ref_count",
+                "alt_count",
+                "N",
+                "snp_count",
+                "null_ll",
+                "alt_ll",
+                "mu",
+                "lrt",
+                "pval",
+                "fdr_pval",
+            ]
+            if norm_offset_mode == "none"
+            else [
+                "region",
+                "ref_count",
+                "alt_count",
+                "N",
+                "snp_count",
+                "null_ll",
+                "alt_ll",
+                "mu",
+                "lrt",
+                "pval",
+                "fdr_pval",
+                "pval_marg",
+                "fdr_pval_marg",
+                "pval_sup",
+                "fdr_pval_sup",
+            ]
+        )
+        ai_df = pd.DataFrame(columns=cols)
+    else:
+        ai_df = pd.DataFrame(results)
 
     if "fdr_pval" in ai_df.columns:
         ai_df = ai_df.sort_values(by="fdr_pval", ascending=True)

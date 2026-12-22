@@ -294,6 +294,11 @@ def run_count_variants(
             region_col_name = None  # Defaults to 'region' as region name
 
         if not count_files.skip_intersect:
+            reg_path = Path(regions_to_intersect)
+            if not reg_path.is_file():
+                raise FileNotFoundError(f"Region file not found: {regions_to_intersect}")
+            if reg_path.stat().st_size == 0:
+                raise ValueError(f"Region file is empty: {regions_to_intersect}")
             intersect_vcf_region(
                 vcf_file=count_files.vcf_bed,
                 region_file=regions_to_intersect,

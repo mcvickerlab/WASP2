@@ -102,9 +102,14 @@ def parse_gene_file(
     ]
 
     # Cant use lazyframe in case of compressed
-    df = pl.read_csv(
-        gene_file, separator="\t", comment_prefix="#", has_header=False, new_columns=gtf_cols
-    )
+    try:
+        df = pl.read_csv(
+            gene_file, separator="\t", comment_prefix="#", has_header=False, new_columns=gtf_cols
+        )
+    except pl.exceptions.NoDataError as exc:
+        raise ValueError(f"Annotation file is empty: {gene_file}") from exc
+    if df.is_empty():
+        raise ValueError(f"Annotation file is empty: {gene_file}")
 
     if feature is None:
         features = df.get_column("feature")

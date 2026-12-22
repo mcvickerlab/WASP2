@@ -102,6 +102,20 @@ automatically as ``software.research_linear`` in per-donor
 * Uses wide ``f64`` arithmetic automatically (explicit
   ``--numeric-policy centered --model linear`` is rejected with exit code 2).
 
+**When to choose ``--model single`` vs. ``--model linear``:**
+
+* Keep ``--model single`` (with default ``NumericPolicy::Auto`` centered
+  arithmetic) as the recommended default for general bulk RNA-seq, bulk
+  ATAC-seq, per-donor, and target-panel analyses.
+* Consider ``--model linear`` on **genome-wide variable-depth libraries** (such
+  as ATAC-seq or ChIP-seq datasets spanning a wide sequencing-depth dynamic
+  range across thousands of loci) where overdispersion varies systematically
+  with coverage.
+* **Limitation on small or narrow/constant-depth datasets:** on small target
+  panels or libraries with a narrow/nearly constant depth range, the extra
+  depth-slope parameter :math:`d_2` can overfit noisy depth-dispersion
+  relationships; prefer ``--model single`` in those regimes.
+
 .. code-block:: bash
 
    wasp2-analyze find-imbalance counts.tsv \
@@ -257,8 +271,9 @@ Key single-cell analysis rules:
   phased (``0|1`` or ``1|0``, even a single orientation), and switches to
   unphased with a warning on mixed calls. Explicit ``--phased`` fails closed
   on unphased/missing genotypes; explicit ``--unphased`` always ignores phase.
-* ``-z`` / ``--z_cutoff`` removes SNPs and associated regions whose counts
-  exceed the specified Z-score cutoff (default: ``None``).
+* ``-z`` / ``--z_cutoff`` / ``--zscore_boundary`` removes SNPs and associated
+  regions whose counts exceed the specified floating-point Z-score cutoff
+  (default: ``None``; legacy alias ``--zcore_boundary`` is retained).
 * ``compare-imbalance`` also supports ``--numeric-policy {centered|original-csv}``
   (default: ``centered``). When omitted, single-marker shared features with
   positive adjusted counts and :math:`\le 65{,}535` combined votes use
@@ -317,7 +332,7 @@ For indel analyses with known allele-capture asymmetry, ``find-imbalance``
 provides opt-in capture-offset flags (default ``--capture-offset-mode none``):
 
 * ``--capture-offset-mode <none|sidecar|fixed-eta|fixed-log-eta>``
-* ``--capture-offset-file <PATH>``: sidecar TSV/JSON supplying per-indel
+* ``--capture-offset-file <PATH>``: sidecar TSV supplying per-indel
   ``eta_capture_offset`` (and optional ``se_log_eta``) for ``sidecar`` mode
 * ``--capture-offset-value <FLOAT>``: positive :math:`\eta` for ``fixed-eta``
   or :math:`\log(\eta)` for ``fixed-log-eta``
