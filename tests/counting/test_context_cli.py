@@ -319,3 +319,127 @@ def test_joint_preserves_snv_votes_for_equally_eligible_fragments(inputs, tmp_pa
         else:
             row = next(r for r in table(out) if int(r["pos"]) == SNV[0])
             assert (row["ref_count"], row["alt_count"]) == ("1", "1")
+
+
+def _write_certified_bam(
+    path: Path, ref: Path, variants: Path, mode: str, sample: str = "D"
+) -> None:
+    import json
+
+    from wasp2.combinatorics_indels import (
+        BAM_HEADER_PROVENANCE_PREFIX,
+        SCHEMA_COMBINATORICS_BUNDLE_V1,
+        sha256_file,
+    )
+
+    prov = {
+        "schema": SCHEMA_COMBINATORICS_BUNDLE_V1,
+        "variants_mode": mode,
+        "indel_constructor": "twin5p",
+        "indel_background_policy": "marginalized",
+        "max_indel_len": 20,
+        "sample": sample,
+        "reference_sha256": sha256_file(ref),
+        "variant_sha256": sha256_file(variants),
+        "mask_snvs_bed_sha256": None,
+        "emit_haplotype_inferred": False,
+    }
+    write_bam(
+        path,
+        [("ref", "A", REF, "49M", 0)],
+        comments=[f"{BAM_HEADER_PROVENANCE_PREFIX}{json.dumps(prov, separators=(',', ':'))}"],
+    )
+
+
+@pytest.mark.parametrize("single_cell", [False, True])
+def test_certified_bulk_and_sc_joint_reject_unphased_het_snvs(inputs, tmp_path, single_cell):
+    """DEF-07: certified bulk & SC --variants joint must fail closed on unphased het SNVs."""
+    _, _, ref = inputs
+    unphased_vcf = vcf(
+        tmp_path / "unphased.vcf",
+        [(SNV[0], SNV[1], SNV[2], "0/1"), (FOCAL[0], FOCAL[1], FOCAL[2], "0|1")],
+    )
+    cert_bam = tmp_path / "cert_joint.bam"
+    _write_certified_bam(cert_bam, ref, unphased_vcf, mode="joint")
+
+    cells = tmp_path / "cells.txt"
+    cells.write_text("A\nB\n")
+    out = tmp_path / ("cert_sc.h5ad" if single_cell else "cert_bulk.tsv")
+    result = count(
+        (cert_bam, unphased_vcf, ref),
+        out,
+        "--samples",
+        "D",
+        mode="joint",
+        cells=cells if single_cell else None,
+    )
+    output = plain_output(result)
+    assert result.exit_code == 2, (output, result.exception)
+    assert "--variants joint requires phased heterozygous SNVs" in output
+    assert not out.exists()
+
+
+@pytest.mark.parametrize("single_cell", [False, True])
+def test_direct_ordinary_bam_joint_still_counts_unphased_snvs_and_indels(
+    inputs, tmp_path, single_cell
+):
+    """DEF-07 non-regression: direct ordinary-BAM joint mode still accepts unphased 0/1 SNVs & indels."""
+    bam, _, ref = inputs
+    unphased_vcf = vcf(
+        tmp_path / "unphased_direct.vcf",
+        [(SNV[0], SNV[1], SNV[2], "0/1"), (FOCAL[0], FOCAL[1], FOCAL[2], "0/1")],
+    )
+    cells = tmp_path / "cells.txt"
+    cells.write_text("A\nB\n")
+    out = tmp_path / ("direct_sc.h5ad" if single_cell else "direct_bulk.tsv")
+    result = count(
+        (bam, unphased_vcf, ref),
+        out,
+        "--samples",
+        "D",
+        mode="joint",
+        cells=cells if single_cell else None,
+    )
+    assert result.exit_code == 0, (plain_output(result), result.exception)
+    if single_cell:
+        matrix = ad.read_h5ad(out)
+        assert list(matrix.var["pos"].astype(int)) == [SNV[0], FOCAL[0]]
+    else:
+        rows = {int(r["pos"]): r for r in table(out)}
+        assert set(rows) == {SNV[0], FOCAL[0]}
+
+
+@pytest.mark.parametrize("mode", ["indel", "joint"])
+def test_sc_count_variants_certified_indel_joint_rejects_include_multiallelic_rc2(
+    inputs, tmp_path, monkeypatch, mode
+):
+    """DEF-05a: certified SC indel/joint rejects --include-multiallelic with rc=2 before certificate hashing."""
+    from counting import direct_counting
+
+    _, variants, ref = inputs
+    cert_bam = tmp_path / f"cert_sc_{mode}.bam"
+    _write_certified_bam(cert_bam, ref, variants, mode=mode)
+    cells = tmp_path / "cells.txt"
+    cells.write_text("A\nB\n")
+    out = tmp_path / f"cert_sc_{mode}.h5ad"
+
+    def fail_if_called(*args, **kwargs):
+        raise AssertionError(
+            "validate_sc_certificate should not run when --include-multiallelic is passed"
+        )
+
+    monkeypatch.setattr(direct_counting, "validate_sc_certificate", fail_if_called)
+
+    result = count(
+        (cert_bam, variants, ref),
+        out,
+        "--samples",
+        "D",
+        "--include-multiallelic",
+        mode=mode,
+        cells=cells,
+    )
+    output = plain_output(result)
+    assert result.exit_code == 2, (output, result.exception)
+    assert "biallelic" in output.lower()
+    assert not out.exists()

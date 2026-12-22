@@ -67,18 +67,21 @@ def parse_decoy_label(label: str) -> tuple[str, int, int] | None:
 def discover_alt_file(ref_fasta: str | Path, alt_file: str | Path | None = None) -> Path | None:
     """Resolve an explicit `--alt-file` or auto-discover `<reference>.alt` when present.
 
-    - Explicit `alt_file`: must exist on disk, otherwise raises `FileNotFoundError`.
+    - Explicit `alt_file`: must exist and be readable on disk, otherwise raises
+      `FileNotFoundError` or `OSError`.
     - Omitted (`None`): checks `<ref_fasta>.alt` (and `<resolved_ref_fasta>.alt`
       for symlinked FASTAs) and returns `None` when absent so callers degrade
       cleanly as a no-op.
     """
     if alt_file is not None:
-        explicit = Path(alt_file).resolve()
+        explicit = Path(alt_file).expanduser().resolve()
         if not explicit.is_file():
             raise FileNotFoundError(f"ALT projection file not found: {explicit}")
+        with explicit.open("rb"):
+            pass
         return explicit
 
-    raw_ref = Path(ref_fasta)
+    raw_ref = Path(ref_fasta).expanduser()
     direct = Path(f"{raw_ref}.alt")
     if direct.is_file():
         return direct.resolve()
@@ -86,7 +89,7 @@ def discover_alt_file(ref_fasta: str | Path, alt_file: str | Path | None = None)
     resolved_ref = raw_ref.resolve()
     resolved_alt = Path(f"{resolved_ref}.alt")
     if resolved_alt.is_file():
-        return resolved_alt
+        return resolved_alt.resolve()
     return None
 
 

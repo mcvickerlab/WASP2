@@ -18,6 +18,7 @@ from wasp2.combinatorics_indels import (
     validate_max_indel_len,
     validate_reference_fasta,
 )
+from wasp2.contigs import validate_contig_overlap
 from wasp2.samples import normalize_names
 
 from .indel_context import _donor_records, _prepare_site
@@ -66,6 +67,28 @@ def validate_sc_certificate(bam, variants, certificate, mode, samples, reference
     _extract_and_validate_bam_provenance(
         Path(bam), mode, digest, sha256_file(variants), sample, None
     )
+    if mode == "joint":
+        with pysam.VariantFile(variants) as vcf:
+            for rec in vcf:
+                srec = rec.samples[sample]
+                gt = srec.get("GT")
+                if gt is None or len(gt) != 2 or gt[0] is None or gt[1] is None:
+                    continue
+                g0, g1 = int(gt[0]), int(gt[1])
+                if g0 == g1 or {g0, g1} != {0, 1}:
+                    continue
+                alleles = [str(a).upper() for a in (rec.alleles or ()) if a is not None]
+                if len(alleles) != 2 or len(alleles[0]) != 1 or len(alleles[1]) != 1:
+                    continue
+                if any("*" in a or "<" in a or "[" in a or "]" in a for a in alleles):
+                    continue
+                if not bool(srec.phased):
+                    raw_gt = f"{g0}/{g1}"
+                    raise ValueError(
+                        "--variants joint requires phased heterozygous SNVs (0|1 or 1|0). "
+                        f"Found unphased {raw_gt} at {rec.chrom}:{rec.pos} for sample {sample}. "
+                        "Phase the VCF first, or run --variants snv and --variants indel separately."
+                    )
     return sample
 
 
@@ -312,6 +335,29 @@ def count_direct_variants(
             for t, status in targets.items()
             if mapping is None or t in mapping
         }
+        target_contigs = [t[0] for t in targets]
+        if target_contigs:
+            validate_contig_overlap(
+                f"BAM ({Path(bam).name})",
+                lengths.keys(),
+                f"variants ({Path(variants).name})",
+                target_contigs,
+            )
+            validate_contig_overlap(
+                f"reference FASTA ({ref_path.name})",
+                fasta.references,
+                f"variants ({Path(variants).name})",
+                target_contigs,
+            )
+            donor_contigs = list(donor.header.contigs)
+            if not donor_contigs and donor.index is not None:
+                donor_contigs = list(donor.index.keys())
+            validate_contig_overlap(
+                f"donor VCF ({Path(background_vcf or variants).name})",
+                donor_contigs,
+                f"variants ({Path(variants).name})",
+                target_contigs,
+            )
         batches = _batches(evidence, fasta, donor, sample, lengths)
         rows, features, counts = _collect(
             BamCounter(bam), batches, evidence, mapping, cells, by_region

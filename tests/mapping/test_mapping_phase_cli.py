@@ -315,3 +315,96 @@ def test_multisample_rejects_conflicting_duplicates_in_either_order(tmp_path, fi
     assert result.exit_code == 2, (output, result.exception)
     assert "Conflicting genotypes" in output and "chr1:510" in output
     assert not (tmp_path / "out/reads_swapped_alleles.fq").exists()
+
+
+# ---------------------------------------------------------------------------
+# DEF-07: --variants joint must fail closed on unphased het SNVs
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("snv_gt", ["0/1", "1/0"])
+def test_parse_vcf_joint_rejects_unphased_het_snvs(tmp_path, snv_gt):
+    from wasp2.combinatorics_indels import parse_vcf_for_combinatorics, validate_reference_fasta
+
+    inputs(tmp_path, indel_gt="0|1", snv_gt=snv_gt, second_gt="0/1")
+    ref_path, contig_lengths = validate_reference_fasta(str(tmp_path / "ref.fa"))
+    vcf = tmp_path / "donor.vcf"
+
+    # --variants joint must fail closed on unphased het SNVs
+    with pytest.raises(ValueError, match=r"--variants joint requires phased heterozygous SNVs"):
+        parse_vcf_for_combinatorics(
+            variant_file=vcf,
+            ref_path=ref_path,
+            contig_lengths=contig_lengths,
+            selected_sample="A",
+            max_indel_len=20,
+            variants_mode="joint",
+        )
+
+    # --variants indel still accepts unphased het SNVs as background
+    parsed_indel = parse_vcf_for_combinatorics(
+        variant_file=vcf,
+        ref_path=ref_path,
+        contig_lengths=contig_lengths,
+        selected_sample="A",
+        max_indel_len=20,
+        variants_mode="indel",
+    )
+    assert len(parsed_indel["focal_indels"]) == 1
+
+    # Masked unphased het SNV is exempt in --variants joint
+    parsed_masked = parse_vcf_for_combinatorics(
+        variant_file=vcf,
+        ref_path=ref_path,
+        contig_lengths=contig_lengths,
+        selected_sample="A",
+        max_indel_len=20,
+        variants_mode="joint",
+        masked_snv_positions={("chr1", 509)},
+    )
+    assert len(parsed_masked["focal_indels"]) == 1
+    assert parsed_masked["phased_het_snvs"] == []
+
+
+@pytest.mark.parametrize("regime", ["all_unphased", "mixed_phased_and_unphased"])
+def test_make_reads_joint_auto_rejects_unphased_and_mixed_snvs(tmp_path, regime):
+    args = indel_args(tmp_path, "joint", indel_gt="0|1", snv_gt="0/1")
+    if regime == "mixed_phased_and_unphased":
+        vcf = tmp_path / "donor.vcf"
+        with pysam.FastaFile(str(tmp_path / "ref.fa")) as fasta:
+            ref = fasta.fetch("chr1")
+        extra_alt = "G" if ref[519] != "G" else "T"
+        vcf.write_text(
+            vcf.read_text() + f"chr1\t520\t.\t{ref[519]}\t{extra_alt}\t.\tPASS\t.\tGT\t0|1\t0/1\n"
+        )
+
+    marker = tmp_path / "out/combinatorics_indels_state/previous"
+    marker.parent.mkdir(parents=True)
+    marker.write_text("saved")
+
+    result = CLI_RUNNER.invoke(app, args)
+    output = plain_output(result)
+    assert result.exit_code == 2, (output, result.exception)
+    assert "--variants joint requires phased heterozygous SNVs" in output
+    assert "chr1:510" in output and "sample A" in output
+    assert marker.read_text() == "saved"
+
+
+def test_make_reads_joint_auto_accepts_ps_block_phased_snvs(tmp_path):
+    args = indel_args(tmp_path, "joint", indel_gt="0|1", snv_gt="1|0")
+    vcf = tmp_path / "donor.vcf"
+    with pysam.FastaFile(str(tmp_path / "ref.fa")) as fasta:
+        ref = fasta.fetch("chr1")
+    vcf.write_text(
+        "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=1000>\n"
+        '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+        '##FORMAT=<ID=PS,Number=1,Type=Integer,Description="Phase set">\n'
+        "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tA\tB\n"
+        f"chr1\t501\t.\t{ref[500]}\t{ref[500]}GG\t.\tPASS\t.\tGT:PS\t0|1:100\t0/1:.\n"
+        f"chr1\t510\t.\t{ref[509]}\t{'C' if ref[509] == 'A' else 'A'}\t.\tPASS\t.\tGT:PS\t1|0:200\t0/1:.\n"
+    )
+    result = CLI_RUNNER.invoke(app, args)
+    assert result.exit_code == 0, (plain_output(result), result.exception)
+    bundle = json.loads((tmp_path / "out/reads_wasp_data_files.json").read_text())
+    assert len(bundle["focal_indels"]) == 1
+    assert len(bundle["cluster_focal_snvs"]) == 1

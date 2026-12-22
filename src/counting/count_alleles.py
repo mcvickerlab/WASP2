@@ -5,11 +5,13 @@ from __future__ import annotations
 import os
 import timeit
 from collections.abc import Iterator
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import polars as pl
 
 from wasp2.cli import create_progress, detail, rust_status, success
+from wasp2.contigs import validate_bam_contigs_against_names
 
 if TYPE_CHECKING:
     import pysam
@@ -115,6 +117,12 @@ def make_count_df(bam_file: str, df: pl.DataFrame, use_rust: bool = True) -> pl.
 
     total_start = timeit.default_timer()
     chrom_partitions = unique_snps.partition_by("chrom", maintain_order=True, as_dict=True)
+    if chrom_partitions and Path(bam_file).is_file():
+        validate_bam_contigs_against_names(
+            bam_file,
+            (chrom for (chrom,) in chrom_partitions),
+            right_label="variants",
+        )
     chrom_row_counts = dict(df.group_by("chrom").len().iter_rows())
     total_chroms = len(chrom_partitions)
 

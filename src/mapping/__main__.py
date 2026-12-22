@@ -467,6 +467,7 @@ def filter_remapped(
             rich_help_panel="Advanced mapping options",
             help=(
                 "Optional GRCh38 .alt SAM file for strict ALT-contig decoy projection "
+                "in --variants indel or --variants joint bundles "
                 "(auto-discovers <reference>.alt when present)."
             ),
         ),
@@ -498,34 +499,51 @@ def filter_remapped(
         from pathlib import Path
 
         jp = Path(wasp_data_json)
-        if jp.is_file():
+        if not jp.is_file():
+            raise typer.BadParameter(
+                f"WASP data JSON not found: {wasp_data_json}",
+                param_hint="--wasp-data-json",
+            )
+        try:
             meta = json.loads(jp.read_text(encoding="utf-8"))
-            if meta.get("schema") == SCHEMA_COMBINATORICS_BUNDLE_V1:
-                try:
-                    run_combinatorics_filter_remapped(
-                        remapped_bam=remapped_bam,
-                        wasp_data_json=wasp_data_json,
-                        wasp_out_bam=out_bam,
-                        remap_keep_bam=remap_keep_bam,
-                        remap_keep_file=remap_keep_file,
-                        indel_constructor=(
-                            indel_constructor.value if indel_constructor is not None else None
-                        ),
-                        indel_background_policy=(
-                            indel_background_policy.value
-                            if indel_background_policy is not None
-                            else None
-                        ),
-                        emit_haplotype_inferred=emit_haplotype_inferred,
-                        v7a_repeat_completion=v7a_repeat_completion,
-                        complete_repeat_searches=complete_repeat_searches,
-                        bwa_index=bwa_index,
-                        alt_file=alt_file,
-                        threads=threads,
-                    )
-                except (ValueError, FileNotFoundError) as exc:
-                    raise typer.BadParameter(str(exc)) from exc
-                return
+        except (OSError, json.JSONDecodeError) as exc:
+            raise typer.BadParameter(
+                f"Cannot read WASP data JSON {wasp_data_json}: {exc}",
+                param_hint="--wasp-data-json",
+            ) from exc
+        if isinstance(meta, dict) and meta.get("schema") == SCHEMA_COMBINATORICS_BUNDLE_V1:
+            try:
+                run_combinatorics_filter_remapped(
+                    remapped_bam=remapped_bam,
+                    wasp_data_json=wasp_data_json,
+                    wasp_out_bam=out_bam,
+                    remap_keep_bam=remap_keep_bam,
+                    remap_keep_file=remap_keep_file,
+                    indel_constructor=(
+                        indel_constructor.value if indel_constructor is not None else None
+                    ),
+                    indel_background_policy=(
+                        indel_background_policy.value
+                        if indel_background_policy is not None
+                        else None
+                    ),
+                    emit_haplotype_inferred=emit_haplotype_inferred,
+                    v7a_repeat_completion=v7a_repeat_completion,
+                    complete_repeat_searches=complete_repeat_searches,
+                    bwa_index=bwa_index,
+                    alt_file=alt_file,
+                    threads=threads,
+                )
+            except (ValueError, OSError) as exc:
+                raise typer.BadParameter(str(exc)) from exc
+            return
+
+    if alt_file is not None:
+        raise typer.BadParameter(
+            "--alt-file is only supported with --variants indel or --variants joint bundles "
+            "(not SNV remapping bundles or positional BAM inputs).",
+            param_hint="--alt-file",
+        )
 
     run_wasp_filt(
         remapped_bam,

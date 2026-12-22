@@ -599,11 +599,15 @@ def parse_vcf_for_combinatorics(
     excluded_indels: list[dict[str, Any]] = []
     all_phased_het_snvs: list[dict[str, Any]] = []
     gt_max_indel_intervals: dict[str, list[tuple[int, int]]] = collections.defaultdict(list)
+    seen_vcf_chroms: dict[str, None] = {}
+    matched_any_contig = False
 
     for rec in vf.fetch():
         chrom = str(rec.chrom)
+        seen_vcf_chroms.setdefault(chrom, None)
         if chrom not in contig_lengths:
             continue
+        matched_any_contig = True
         srec = rec.samples[sample]
         gt = srec.get("GT")
         if gt is None or len(gt) != 2 or gt[0] is None or gt[1] is None:
@@ -658,6 +662,22 @@ def parse_vcf_for_combinatorics(
             raise ValueError(
                 f"--phased requires phased heterozygotes. Found {raw_gt} at "
                 f"{chrom}:{pos1} for sample {sample}. Omit --phased for automatic handling."
+            )
+        if (
+            variants_mode == "joint"
+            and g0 != g1
+            and is_snv
+            and not is_phased
+            and len(alleles) == 2
+            and {g0, g1} == {0, 1}
+            and not is_masked
+        ):
+            fasta.close()
+            vf.close()
+            raise ValueError(
+                "--variants joint requires phased heterozygous SNVs (0|1 or 1|0). "
+                f"Found unphased {raw_gt} at {chrom}:{pos1} for sample {sample}. "
+                "Phase the VCF first, or run --variants snv and --variants indel separately."
             )
         is_biallelic_phased_snv = (
             g0 != g1 and is_snv and is_phased and len(alleles) == 2 and {g0, g1} == {0, 1}
@@ -959,6 +979,15 @@ def parse_vcf_for_combinatorics(
 
     fasta.close()
     vf.close()
+    if seen_vcf_chroms and not matched_any_contig:
+        from wasp2.contigs import validate_contig_overlap
+
+        validate_contig_overlap(
+            f"reference FASTA ({ref_path.name})",
+            contig_lengths.keys(),
+            f"variant file ({Path(variant_file).name})",
+            seen_vcf_chroms.keys(),
+        )
     return {
         "sample": sample,
         "focal_indels": focal_indels,
@@ -1473,6 +1502,7 @@ def run_combinatorics_make_reads(
     supp_mode = normalize_capture_supplement(indel_capture_supplement)
     eff_max_indel_len = validate_max_indel_len(max_indel_len)
     ref_path, contig_lengths = validate_reference_fasta(reference)
+    raw_ref_input = str(Path(os.path.abspath(os.path.expanduser(str(reference)))))
     mask_bed_path, masked_snvs = load_masked_snv_positions(mask_snvs_bed)
 
     bam_path = Path(bam_file).resolve()
@@ -1548,6 +1578,16 @@ def run_combinatorics_make_reads(
         variants_mode=v_mode,
         masked_snv_positions=masked_snvs,
         require_phased=is_phased is True,
+    )
+    from wasp2.contigs import validate_bam_contigs_against_names
+
+    target_contigs = [t["chrom"] for t in parsed["focal_indels"]]
+    if v_mode == "joint":
+        target_contigs.extend(snv["chrom"] for snv in parsed["phased_het_snvs"])
+    validate_bam_contigs_against_names(
+        bam_path,
+        target_contigs,
+        right_label=f"variants ({variant_path.name})",
     )
 
     # Validate the selected donor before replacing an earlier run's state.
@@ -2481,6 +2521,7 @@ def run_combinatorics_make_reads(
         "variant_file": str(variant_path),
         "variant_sha256": sha256_file(variant_path),
         "reference_file": str(ref_path),
+        "reference_input_file": raw_ref_input,
         "reference_sha256": sha256_file(ref_path),
         "mask_snvs_bed": str(mask_bed_path) if mask_bed_path is not None else None,
         "mask_snvs_bed_sha256": sha256_file(mask_bed_path) if mask_bed_path is not None else None,
@@ -2621,7 +2662,13 @@ def run_combinatorics_filter_remapped(
     ref_path = Path(bundle["reference_file"])
     if not ref_path.is_file() or sha256_file(ref_path) != bundle["reference_sha256"]:
         raise ValueError("Reference FASTA SHA-256 mismatch against Step 1 bundle")
-    resolved_alt_path = discover_alt_file(ref_path, alt_file=alt_file)
+    alt_discovery_ref = ref_path
+    raw_ref_input = bundle.get("reference_input_file")
+    if raw_ref_input:
+        candidate_ref = Path(str(raw_ref_input))
+        if candidate_ref.is_file() and candidate_ref.resolve() == ref_path.resolve():
+            alt_discovery_ref = candidate_ref
+    resolved_alt_path = discover_alt_file(alt_discovery_ref, alt_file=alt_file)
     keep_bam = Path(bundle["keep_bam"])
     indel_orig_bam = Path(bundle["indel_to_remap_bam"])
     cand_fq_tsv = Path(bundle["candidate_fastq_tsv"])
@@ -3914,8 +3961,14 @@ def run_combinatorics_count_variants(
     max_indel_len: int | None = None,
     dedup_scope: str = "auto",
     mask_snvs_bed: str | None = None,
+    biallelic_only: bool = True,
 ) -> dict[str, Any]:
     """Step 3 (`wasp2-count count-variants --variants {indel, joint}`): count alleles from `<wasp_filt.bam>`."""
+    if not biallelic_only:
+        raise ValueError(
+            "Bulk allele counting requires biallelic variants; "
+            "--include-multiallelic is not supported. Normalize and filter the input first."
+        )
     from wasp2.samples import normalize_names
 
     v_mode = normalize_variant_mode(variants_mode)
@@ -4004,6 +4057,17 @@ def run_combinatorics_count_variants(
     focal_indels: list[dict[str, Any]] = parsed["focal_indels"]
     cluster_focal_snvs: dict[str, dict[str, Any]] = parsed["cluster_focal_snvs"]
     phased_het_snvs: list[dict[str, Any]] = parsed["phased_het_snvs"]
+
+    from wasp2.contigs import validate_bam_contigs_against_names
+
+    target_contigs = [t["chrom"] for t in focal_indels]
+    if v_mode == "joint":
+        target_contigs.extend(snv["chrom"] for snv in phased_het_snvs)
+    validate_bam_contigs_against_names(
+        bam_path,
+        target_contigs,
+        right_label=f"variants ({variant_path.name})",
+    )
 
     detected_constructor = str(bam_prov["indel_constructor"])
     detected_bg_policy = str(bam_prov["indel_background_policy"])
