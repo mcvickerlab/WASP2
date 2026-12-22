@@ -38,9 +38,9 @@ jobs:
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884  # v10.3.0
       - name: Resolve auditable dependencies
         run: |
-          uv pip compile pyproject.toml --extra dev --extra docs --extra plink --extra cyvcf2 --extra export --output-file /tmp/wasp2-audit.txt
+          uv pip compile pyproject.toml --python-version 3.13 --extra dev --extra docs --extra plink --extra cyvcf2 --extra export --output-file /tmp/wasp2-audit.txt
           python -c 'import tomllib; print("\n".join(tomllib.load(open("pyproject.toml", "rb"))["build-system"]["requires"]))' > /tmp/wasp2-build-audit.in
-          uv pip compile /tmp/wasp2-build-audit.in --output-file /tmp/wasp2-build-audit.txt
+          uv pip compile /tmp/wasp2-build-audit.in --python-version 3.13 --output-file /tmp/wasp2-build-audit.txt
       - name: Verify dependency resolution across supported Python versions
         run: |
           for pyver in 3.10 3.11 3.12 3.13; do
@@ -48,8 +48,8 @@ jobs:
           done
       - name: Audit Python dependencies
         run: |
-          uvx pip-audit==2.10.1 --requirement /tmp/wasp2-audit.txt
-          uvx pip-audit==2.10.1 --requirement /tmp/wasp2-build-audit.txt
+          uvx --python 3.13 pip-audit==2.10.1 --requirement /tmp/wasp2-audit.txt
+          uvx --python 3.13 pip-audit==2.10.1 --requirement /tmp/wasp2-build-audit.txt
       - name: Run Bandit
         run: uvx --from 'bandit[toml]==1.9.4' bandit -c pyproject.toml -r src
       - name: Preserve resolved audit inputs
@@ -77,8 +77,8 @@ jobs:
       - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884  # v10.3.0
       - name: Resolve optional tutorial and benchmark environments
         run: |
-          uv pip compile pyproject.toml --extra tutorials --output-file /tmp/wasp2-tutorials-audit.txt
-          uv pip compile pyproject.toml --extra benchmark --output-file /tmp/wasp2-benchmark-audit.txt
+          uv pip compile pyproject.toml --python-version 3.13 --extra tutorials --output-file /tmp/wasp2-tutorials-audit.txt
+          uv pip compile pyproject.toml --python-version 3.13 --extra benchmark --output-file /tmp/wasp2-benchmark-audit.txt
       - name: Audit optional tutorial and benchmark dependencies (advisory tracking)
         run: |
           python - <<'PYOPT'
@@ -97,7 +97,7 @@ jobs:
               req = f"/tmp/wasp2-{extra}-audit.txt"
               out = Path(f"/tmp/wasp2-{extra}-audit.json")
               proc = subprocess.run(
-                  ["uvx", "pip-audit==2.10.1", "--requirement", req, "--format", "json", "--output", str(out)],
+                  ["uvx", "--python", "3.13", "pip-audit==2.10.1", "--requirement", req, "--format", "json", "--output", str(out)],
                   capture_output=True,
                   text=True,
                   check=False,
