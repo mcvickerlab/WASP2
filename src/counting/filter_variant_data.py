@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -129,6 +130,11 @@ def intersect_vcf_region(
     out_file : str | Path
         Output intersection file path.
     """
+    if shutil.which("bedtools") is None:
+        raise FileNotFoundError(
+            "bedtools is required for --region / --feature intersection but was not found on PATH. "
+            "Install bedtools (e.g., `mamba install -c bioconda bedtools`)."
+        )
     intersect_cmd = ["bedtools", "intersect", "-a", str(vcf_file), "-b", str(region_file), "-wb"]
 
     # write intersect out
@@ -173,40 +179,50 @@ def parse_intersect_region_new(
 
     vcf_ncols = len(vcf_cols)
 
+    intersect_path = Path(intersect_file)
+    if not intersect_path.exists() or intersect_path.stat().st_size == 0:
+        raise ValueError("No variants overlapped the specified regions (empty intersection).")
+
     # Process with gt
-    df = pl.scan_csv(
-        intersect_file,
-        separator="\t",
-        has_header=False,
-        infer_schema_length=0,
-        new_columns=vcf_cols,
-        schema_overrides=dict(zip(vcf_cols, vcf_schema)),
-    )
+    try:
+        df = pl.scan_csv(
+            intersect_file,
+            separator="\t",
+            has_header=False,
+            infer_schema_length=0,
+            new_columns=vcf_cols,
+            schema_overrides=dict(zip(vcf_cols, vcf_schema)),
+        ).with_columns((pl.col("pos0") + 1).cast(pl.UInt32).alias("pos"))
 
-    # Check how many region columns
-    subset_cols = [vcf_cols[0], *vcf_cols[2:]]  # skip pos0
-    schema = df.collect_schema()
-    intersect_ncols = len(schema.names())
+        # Check how many region columns
+        subset_cols = [vcf_cols[0], *vcf_cols[2:]]  # skip pos0
+        schema = df.collect_schema()
+        intersect_ncols = len(schema.names())
 
-    # Intersected with peak, check if region col needs to be made
-    if intersect_ncols > vcf_ncols:
-        subset_cols.append(region_col)
+        # Intersected with peak, check if region col needs to be made
+        if intersect_ncols > vcf_ncols:
+            subset_cols.append(region_col)
 
-        # Contains a fourth column to be used as regions
-        if use_region_names and (intersect_ncols - vcf_ncols) > 3:
-            df = df.rename({df.columns[vcf_ncols + 3]: region_col})
+            # Contains a fourth column to be used as regions
+            if use_region_names and (intersect_ncols - vcf_ncols) > 3:
+                df = df.rename({df.columns[vcf_ncols + 3]: region_col})
 
-        else:
-            df = df.with_columns(
-                pl.concat_str(
-                    [pl.col(i) for i in schema.names()[vcf_ncols : vcf_ncols + 3]], separator="_"
-                ).alias(region_col)
-            )
+            else:
+                df = df.with_columns(
+                    pl.concat_str(
+                        [pl.col(i) for i in schema.names()[vcf_ncols : vcf_ncols + 3]],
+                        separator="_",
+                    ).alias(region_col)
+                )
 
-        # Retrieve region col
-        df = df.select(subset_cols)
+            # Retrieve region col
+            df = df.select(subset_cols)
 
-    return df.unique(maintain_order=True).collect()
+        return df.unique(maintain_order=True).collect()
+    except pl.exceptions.NoDataError as exc:
+        raise ValueError(
+            "No variants overlapped the specified regions (empty intersection)."
+        ) from exc
 
 
 def parse_intersect_region(

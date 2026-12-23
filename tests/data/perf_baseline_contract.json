@@ -1,0 +1,48 @@
+{
+  "schema_version": "1.0",
+  "description": "CI-safe scientific acceptance gate and deterministic micro-benchmark performance contract for WASP2.",
+  "scientific_gate": {
+    "module": "tests.scientific_gate",
+    "min_passed": 16,
+    "max_failed": 0,
+    "max_skipped": 0
+  },
+  "benchmarks": {
+    "vcf_sweep_line_windowing": {
+      "description": "Sweep-line _indexed_window_expand_and_slice on 20,000 deterministic sites and 400 spans",
+      "warmup_iterations": 1,
+      "iterations": 5,
+      "baseline_median_ms": 15.0,
+      "max_median_ms": 150.0,
+      "max_peak_tracemalloc_mib": 16.0,
+      "max_regression_factor": 10.0
+    },
+    "single_dispersion_centered": {
+      "description": "Single-dispersion centered allelic imbalance inference on 500 deterministic synthetic regions",
+      "warmup_iterations": 1,
+      "iterations": 5,
+      "baseline_median_ms": 50.0,
+      "max_median_ms": 500.0,
+      "max_peak_tracemalloc_mib": 16.0,
+      "max_regression_factor": 10.0
+    },
+    "linear_dispersion_bounded": {
+      "description": "Linear-dispersion allelic imbalance inference verifying bounded research-linear optimization on 500 synthetic regions",
+      "warmup_iterations": 1,
+      "iterations": 5,
+      "baseline_median_ms": 80.0,
+      "max_median_ms": 800.0,
+      "max_peak_tracemalloc_mib": 16.0,
+      "max_regression_factor": 10.0
+    },
+    "alt_projection_lookup": {
+      "description": "GRCh38 .alt SAM index parse (500 valid + 50 ambiguous contigs) and 2,000 deterministic interval projections",
+      "warmup_iterations": 1,
+      "iterations": 5,
+      "baseline_median_ms": 15.0,
+      "max_median_ms": 150.0,
+      "max_peak_tracemalloc_mib": 16.0,
+      "max_regression_factor": 10.0
+    }
+  }
+}

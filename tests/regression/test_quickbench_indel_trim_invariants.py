@@ -3,6 +3,13 @@ from pathlib import Path
 
 import pytest
 
+from tests.regression.mapping_fixtures import (
+    iter_fastq,
+    quickbench_indel_variants,
+    write_bed,
+    write_synthetic_bam_indel,
+)
+
 ROOT = Path(__file__).resolve().parents[2]
 SRC = ROOT / "src"
 
@@ -23,17 +30,6 @@ def test_quickbench_indel_trim_invariants(tmp_path: Path) -> None:
     """INDEL-mode produces N+1 trim-combos for a +2bp insertion and preserves read length."""
     wasp2_rust = pytest.importorskip("wasp2_rust")
 
-    # Skip if benchmarking module not available (not included in release)
-    try:
-        from benchmarking.quickbench.fastq_utils import iter_fastq
-        from benchmarking.quickbench.synthetic_dataset import (
-            quickbench_indel_variants,
-            write_bed,
-            write_synthetic_bam_indel,
-        )
-    except ImportError:
-        pytest.skip("benchmarking module not available (not included in release)")
-
     import pysam
 
     bam = tmp_path / "synthetic_indel.bam"
@@ -47,18 +43,45 @@ def test_quickbench_indel_trim_invariants(tmp_path: Path) -> None:
     out_r1 = out_dir / "r1.fq"
     out_r2 = out_dir / "r2.fq"
 
-    wasp2_rust.unified_make_reads_py(
-        str(bam),
-        str(bed),
-        str(out_r1),
-        str(out_r2),
-        max_seqs=256,
-        threads=1,
-        compression_threads=1,
-        compress_output=False,
-        indel_mode=True,
-        max_indel_size=50,
-    )
+    if hasattr(wasp2_rust, "_internal_legacy_unified_make_reads_test_only_py"):
+        with pytest.raises(ValueError, match="does not support indel_mode"):
+            wasp2_rust.unified_make_reads_py(
+                str(bam),
+                str(bed),
+                str(out_r1),
+                str(out_r2),
+                max_seqs=256,
+                threads=1,
+                compression_threads=1,
+                compress_output=False,
+                indel_mode=True,
+                max_indel_size=50,
+            )
+        wasp2_rust._internal_legacy_unified_make_reads_test_only_py(
+            str(bam),
+            str(bed),
+            str(out_r1),
+            str(out_r2),
+            max_seqs=256,
+            threads=1,
+            compression_threads=1,
+            compress_output=False,
+            indel_mode=True,
+            max_indel_size=50,
+        )
+    else:
+        wasp2_rust.unified_make_reads_py(
+            str(bam),
+            str(bed),
+            str(out_r1),
+            str(out_r2),
+            max_seqs=256,
+            threads=1,
+            compression_threads=1,
+            compress_output=False,
+            indel_mode=True,
+            max_indel_size=50,
+        )
 
     with pysam.AlignmentFile(str(bam), "rb") as bf:
         recs = [r for r in bf.fetch(until_eof=True) if r.query_name == "pairI"]

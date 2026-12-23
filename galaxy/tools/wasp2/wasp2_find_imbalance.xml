@@ -27,7 +27,7 @@
                label="Allele counts file"
                help="Output from 'WASP2 Count Variants'"/>
 
-        <param argument="--min" name="min_count" type="integer" value="10" min="1"
+        <param argument="--min" name="min_count" type="integer" value="10" min="0"
                label="Minimum allele count"
                help="Minimum total read count at a variant to test for imbalance"/>
 
@@ -69,6 +69,8 @@
             <param name="min_count" value="10"/>
             <output name="output_results" ftype="tabular">
                 <assert_contents>
+                    <has_n_lines n="11"/>
+                    <has_text text="chr_test_10800&#9;18&#9;15&#9;33&#9;1&#9;"/>
                     <has_text text="pval"/>
                 </assert_contents>
             </output>
@@ -98,7 +100,6 @@ WASP2 uses a beta-binomial model to test for allelic imbalance:
     - Region/feature identifier
     - Total reference and alternate counts
     - Estimated allelic ratio
-    - Dispersion parameter
     - P-value for imbalance
     - FDR-corrected q-value
 
@@ -111,9 +112,10 @@ WASP2 uses a beta-binomial model to test for allelic imbalance:
 
 **Usage Notes**
 
-For single-cell data, use "WASP2 Find Imbalance SC" with barcode groupings.
+Single-cell analysis with barcode groupings is available through the WASP2 command line; no single-cell Galaxy wrapper is included.
 
-For comparing imbalance between conditions/cell types, use "WASP2 Compare Imbalance".
+For comparing imbalance between conditions/cell types, use the command-line
+``wasp2-analyze compare-imbalance`` command.
 
     ]]></help>
 

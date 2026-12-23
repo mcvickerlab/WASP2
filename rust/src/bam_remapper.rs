@@ -21,24 +21,55 @@ use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::Path;
 
-use crate::seq_decode::{copy_qual_into, decode_seq_into};
+use crate::seq_decode::decode_seq_into;
+use crate::snv_phase::{self, Call, Enumeration, PhaseGroup};
+
+/// Resolve numeric VCF genotypes or translated nucleotide genotypes at the
+/// mapping boundary. Counting retains numeric genotypes for its phase tests.
+pub(crate) fn genotype_to_alleles_view<'a>(
+    genotype: &'a str,
+    ref_allele: &'a str,
+    alt_allele: &'a str,
+) -> Option<(&'a str, &'a str)> {
+    let (left, right) = genotype.split_once('|')?;
+    let resolve = |allele: &'a str| -> Option<&'a str> {
+        if allele.is_empty() || allele == "." {
+            return None;
+        }
+        if allele.bytes().all(|base| base.is_ascii_digit()) {
+            let index = allele.parse::<usize>().ok()?;
+            if index == 0 {
+                Some(ref_allele)
+            } else {
+                alt_allele.split(',').nth(index - 1)
+            }
+        } else {
+            Some(allele)
+        }
+    };
+    Some((resolve(left)?, resolve(right)?))
+}
 
 // ============================================================================
 // Data Structures
 // ============================================================================
 
+const COMPLEMENT_LUT: [u8; 256] = {
+    let mut table = [b'N'; 256];
+    table[b'A' as usize] = b'T';
+    table[b'C' as usize] = b'G';
+    table[b'G' as usize] = b'C';
+    table[b'T' as usize] = b'A';
+    table[b'a' as usize] = b't';
+    table[b'c' as usize] = b'g';
+    table[b'g' as usize] = b'c';
+    table[b't' as usize] = b'a';
+    table
+};
+
+#[inline]
 fn complement_base(b: u8) -> u8 {
-    match b {
-        b'A' => b'T',
-        b'C' => b'G',
-        b'G' => b'C',
-        b'T' => b'A',
-        b'a' => b't',
-        b'c' => b'g',
-        b'g' => b'c',
-        b't' => b'a',
-        _ => b'N',
-    }
+    COMPLEMENT_LUT[b as usize]
 }
 
 fn reverse_complement_in_place(seq: &mut [u8]) {
@@ -63,12 +94,24 @@ pub struct VariantSpan {
     pub vcf_start: u32,
     /// VCF variant end position (genomic coordinates)
     pub vcf_stop: u32,
+    pub phase: PhaseGroup,
     /// Which mate (1 or 2)
     pub mate: u8,
     /// Haplotype 1 allele (phased genotype)
     pub hap1: String,
     /// Haplotype 2 allele (phased genotype)
     pub hap2: String,
+}
+
+impl VariantSpan {
+    fn call(&self) -> Call<'_> {
+        Call {
+            pos: self.vcf_start,
+            group: self.phase,
+            first: &self.hap1,
+            second: &self.hap2,
+        }
+    }
 }
 
 /// Lightweight view of a variant span for allele swapping.
@@ -96,6 +139,8 @@ pub struct RemapConfig {
     pub max_seqs: usize,
     /// Whether genotypes are phased
     pub is_phased: bool,
+    /// Quality for inserted bases when neither flank provides qualities.
+    pub insert_qual: u8,
 }
 
 impl Default for RemapConfig {
@@ -103,6 +148,7 @@ impl Default for RemapConfig {
         Self {
             max_seqs: 64,
             is_phased: true,
+            insert_qual: 30,
         }
     }
 }
@@ -120,7 +166,7 @@ pub struct HaplotypeRead {
     /// Original alignment position (for filtering later)
     pub original_pos: (u32, u32), // (read1_pos, read2_pos)
     /// Which haplotype this represents (1 or 2)
-    pub haplotype: u8,
+    pub haplotype: usize,
 }
 
 /// Statistics tracked during remapping
@@ -134,6 +180,7 @@ pub struct RemapStats {
     pub haplotypes_generated: usize,
     /// Reads discarded (unmapped, improper pair, etc.)
     pub reads_discarded: usize,
+    pub dropped_exceeded_max_seqs: usize,
 }
 
 // ============================================================================
@@ -223,101 +270,119 @@ impl Default for IndelConfig {
 /// # Performance
 /// - Python: 0.020-0.030s (Polars DataFrame with deduplication)
 /// - Rust: ~0.010s (streaming + FxHashMap) → 2-3x faster
+fn parse_intersect_bed_line(line: &str) -> Result<(&str, &str, VariantSpan)> {
+    let mut fields = line.split('\t');
+    let chrom = fields
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("Missing single-sample genotype in intersection: {line}"))?;
+    let start_s = fields
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("Missing single-sample genotype in intersection: {line}"))?;
+    let stop_s = fields
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("Missing single-sample genotype in intersection: {line}"))?;
+    let read_with_mate = fields
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("Missing single-sample genotype in intersection: {line}"))?;
+    let _mapq = fields
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("Missing single-sample genotype in intersection: {line}"))?;
+    let _strand = fields
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("Missing single-sample genotype in intersection: {line}"))?;
+    let vcf_chrom = fields
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("Missing single-sample genotype in intersection: {line}"))?;
+    let vcf_start_s = fields
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("Missing single-sample genotype in intersection: {line}"))?;
+    let vcf_stop_s = fields
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("Missing single-sample genotype in intersection: {line}"))?;
+    let ref_allele = fields
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("Missing single-sample genotype in intersection: {line}"))?;
+    let alt_allele = fields
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("Missing single-sample genotype in intersection: {line}"))?;
+    let genotype = fields
+        .next()
+        .ok_or_else(|| anyhow::anyhow!("Missing single-sample genotype in intersection: {line}"))?;
+
+    let start = start_s
+        .parse::<u32>()
+        .context("Failed to parse start position")?;
+    let stop = stop_s
+        .parse::<u32>()
+        .context("Failed to parse stop position")?;
+    let vcf_start = vcf_start_s
+        .parse::<u32>()
+        .context("Failed to parse VCF start position")?;
+    let vcf_stop = vcf_stop_s
+        .parse::<u32>()
+        .context("Failed to parse VCF stop position")?;
+
+    let (name, mate_s) = read_with_mate
+        .rsplit_once('/')
+        .context("Missing intersection mate suffix")?;
+    let mate = mate_s
+        .parse::<u8>()
+        .context("Failed to parse mate number")?;
+
+    let call = Call::parse(vcf_start, genotype, ref_allele, alt_allele)
+        .with_context(|| format!("{vcf_chrom}:{} GT {genotype}", vcf_start + 1))?;
+
+    let span = VariantSpan {
+        phase: call.group,
+        chrom: chrom.to_owned(),
+        start,
+        stop,
+        vcf_start,
+        vcf_stop,
+        mate,
+        hap1: call.first.to_owned(),
+        hap2: call.second.to_owned(),
+    };
+    Ok((chrom, name, span))
+}
+
+#[inline]
+fn push_dedup_span(spans: &mut Vec<VariantSpan>, span: VariantSpan) {
+    let is_dup = spans.iter().any(|existing| {
+        existing.vcf_start == span.vcf_start
+            && existing.vcf_stop == span.vcf_stop
+            && existing.mate == span.mate
+            && existing.chrom == span.chrom
+    });
+    if !is_dup {
+        spans.push(span);
+    }
+}
+
 pub fn parse_intersect_bed<P: AsRef<Path>>(
     intersect_bed: P,
 ) -> Result<FxHashMap<Vec<u8>, Vec<VariantSpan>>> {
     let file =
         File::open(intersect_bed.as_ref()).context("Failed to open intersection BED file")?;
-    let reader = BufReader::new(file);
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
+    let mut variants: FxHashMap<Vec<u8>, Vec<VariantSpan>> = FxHashMap::default();
+    let mut line = String::new();
 
-    // First pass: collect all spans
-    let mut all_spans: Vec<(Vec<u8>, VariantSpan)> = Vec::new();
-
-    for line in reader.lines() {
-        let line = line?;
-        if line.trim().is_empty() {
+    while reader.read_line(&mut line)? > 0 {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.trim().is_empty() {
+            line.clear();
             continue;
         }
 
-        let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() < 12 {
-            continue; // Skip malformed lines
+        let (_chrom, name, span) = parse_intersect_bed_line(trimmed)?;
+        let name_bytes = name.as_bytes();
+        if let Some(entry) = variants.get_mut(name_bytes) {
+            push_dedup_span(entry, span);
+        } else {
+            variants.insert(name_bytes.to_vec(), vec![span]);
         }
-
-        // Parse fields (matching Python's column selection)
-        let chrom = fields[0].to_string(); // Read chromosome
-        let start = fields[1]
-            .parse::<u32>()
-            .context("Failed to parse start position")?;
-        let stop = fields[2]
-            .parse::<u32>()
-            .context("Failed to parse stop position")?;
-        let read_with_mate = fields[3]; // e.g., "SRR891276.10516353/2"
-        let vcf_start = fields[7]
-            .parse::<u32>()
-            .context("Failed to parse VCF start position")?;
-        let vcf_stop = fields[8]
-            .parse::<u32>()
-            .context("Failed to parse VCF stop position")?;
-        let genotype = fields[11]; // e.g., "C|T"
-
-        // Extract read name and mate
-        let parts: Vec<&str> = read_with_mate.split('/').collect();
-        if parts.len() != 2 {
-            continue; // Skip malformed read names
-        }
-        let read_name = parts[0].as_bytes().to_vec();
-        let mate = parts[1]
-            .parse::<u8>()
-            .context("Failed to parse mate number")?;
-
-        // Parse phased genotype
-        let gt_parts: Vec<&str> = genotype.split('|').collect();
-        if gt_parts.len() != 2 {
-            continue; // Skip unphased or malformed genotypes
-        }
-        let hap1 = gt_parts[0].to_string();
-        let hap2 = gt_parts[1].to_string();
-
-        let span = VariantSpan {
-            chrom,
-            start,
-            stop,
-            vcf_start,
-            vcf_stop,
-            mate,
-            hap1,
-            hap2,
-        };
-
-        all_spans.push((read_name, span));
-    }
-
-    // Deduplicate exact duplicates on the variant span for each read/mate.
-    // We'll use a HashSet to track seen combinations
-    let mut seen: std::collections::HashSet<(Vec<u8>, String, u32, u32, u8)> =
-        std::collections::HashSet::new();
-    let mut deduped_spans: Vec<(Vec<u8>, VariantSpan)> = Vec::new();
-
-    for (read_name, span) in all_spans {
-        let key = (
-            read_name.clone(),
-            span.chrom.clone(),
-            span.vcf_start,
-            span.vcf_stop,
-            span.mate,
-        );
-
-        if !seen.contains(&key) {
-            seen.insert(key);
-            deduped_spans.push((read_name, span));
-        }
-    }
-
-    // Group by read name
-    let mut variants: FxHashMap<Vec<u8>, Vec<VariantSpan>> = FxHashMap::default();
-    for (read_name, span) in deduped_spans {
-        variants.entry(read_name).or_default().push(span);
+        line.clear();
     }
 
     Ok(variants)
@@ -339,99 +404,31 @@ pub fn parse_intersect_bed_by_chrom<P: AsRef<Path>>(
 ) -> Result<FxHashMap<String, FxHashMap<Vec<u8>, Vec<VariantSpan>>>> {
     let file =
         File::open(intersect_bed.as_ref()).context("Failed to open intersection BED file")?;
-    let reader = BufReader::new(file);
-
-    // First pass: collect all spans with chromosome info
-    let mut all_spans: Vec<(String, Vec<u8>, VariantSpan)> = Vec::new();
-
-    for line in reader.lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-
-        let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() < 12 {
-            continue;
-        }
-
-        let chrom = fields[0].to_string();
-        let start = fields[1]
-            .parse::<u32>()
-            .context("Failed to parse start position")?;
-        let stop = fields[2]
-            .parse::<u32>()
-            .context("Failed to parse stop position")?;
-        let read_with_mate = fields[3];
-        let vcf_start = fields[7]
-            .parse::<u32>()
-            .context("Failed to parse VCF start position")?;
-        let vcf_stop = fields[8]
-            .parse::<u32>()
-            .context("Failed to parse VCF stop position")?;
-        let genotype = fields[11];
-
-        let parts: Vec<&str> = read_with_mate.split('/').collect();
-        if parts.len() != 2 {
-            continue;
-        }
-        let read_name = parts[0].as_bytes().to_vec();
-        let mate = parts[1]
-            .parse::<u8>()
-            .context("Failed to parse mate number")?;
-
-        let gt_parts: Vec<&str> = genotype.split('|').collect();
-        if gt_parts.len() != 2 {
-            continue;
-        }
-        let hap1 = gt_parts[0].to_string();
-        let hap2 = gt_parts[1].to_string();
-
-        let span = VariantSpan {
-            chrom: chrom.clone(),
-            start,
-            stop,
-            vcf_start,
-            vcf_stop,
-            mate,
-            hap1,
-            hap2,
-        };
-
-        all_spans.push((chrom, read_name, span));
-    }
-
-    // Deduplicate exact duplicates on the variant span for each read/mate.
-    let mut seen: std::collections::HashSet<(String, Vec<u8>, u32, u32, u8)> =
-        std::collections::HashSet::new();
-    let mut deduped_spans: Vec<(String, Vec<u8>, VariantSpan)> = Vec::new();
-
-    for (chrom, read_name, span) in all_spans {
-        let key = (
-            chrom.clone(),
-            read_name.clone(),
-            span.vcf_start,
-            span.vcf_stop,
-            span.mate,
-        );
-
-        if !seen.contains(&key) {
-            seen.insert(key);
-            deduped_spans.push((chrom, read_name, span));
-        }
-    }
-
-    // Group by chromosome, then by read name
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
     let mut variants_by_chrom: FxHashMap<String, FxHashMap<Vec<u8>, Vec<VariantSpan>>> =
         FxHashMap::default();
+    let mut line = String::new();
 
-    for (chrom, read_name, span) in deduped_spans {
-        variants_by_chrom
-            .entry(chrom)
-            .or_default()
-            .entry(read_name)
-            .or_default()
-            .push(span);
+    while reader.read_line(&mut line)? > 0 {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.trim().is_empty() {
+            line.clear();
+            continue;
+        }
+
+        let (chrom, name, span) = parse_intersect_bed_line(trimmed)?;
+        let chrom_map = if let Some(m) = variants_by_chrom.get_mut(chrom) {
+            m
+        } else {
+            variants_by_chrom.entry(chrom.to_owned()).or_default()
+        };
+        let name_bytes = name.as_bytes();
+        if let Some(entry) = chrom_map.get_mut(name_bytes) {
+            push_dedup_span(entry, span);
+        } else {
+            chrom_map.insert(name_bytes.to_vec(), vec![span]);
+        }
+        line.clear();
     }
 
     Ok(variants_by_chrom)
@@ -453,18 +450,32 @@ pub fn parse_intersect_bed_by_chrom<P: AsRef<Path>>(
 /// # Performance
 /// - Python: 0.147s (string operations + dict lookups)
 /// - Rust: ~0.020s (byte operations + FxHashMap) → 7x faster
-pub fn swap_alleles_for_chrom(
+pub type HaplotypePair = (HaplotypeRead, HaplotypeRead);
+
+#[inline]
+fn is_valid_paired_primary(read: &bam::Record) -> bool {
+    !read.is_unmapped()
+        && read.is_paired()
+        && read.is_proper_pair()
+        && !read.is_secondary()
+        && !read.is_supplementary()
+        && (read.is_first_in_template() != read.is_last_in_template())
+}
+
+pub fn swap_alleles_pairs_for_chrom(
     bam_path: &str,
     variants: &FxHashMap<Vec<u8>, Vec<VariantSpan>>,
     chrom: &str,
     config: &RemapConfig,
-) -> Result<(Vec<HaplotypeRead>, RemapStats)> {
+) -> Result<(Vec<HaplotypePair>, RemapStats)> {
+    use rustc_hash::FxHashSet;
+
     let mut bam = bam::IndexedReader::from_path(bam_path).context("Failed to open BAM file")?;
 
     // Enable parallel BGZF decompression (2 threads per chromosome worker)
     bam.set_threads(2).ok();
 
-    let mut results = Vec::new();
+    let mut results: Vec<HaplotypePair> = Vec::new();
     let mut stats = RemapStats::default();
 
     // Fetch reads for this chromosome
@@ -472,53 +483,135 @@ pub fn swap_alleles_for_chrom(
     let header = bam.header().clone();
     let tid = header
         .tid(chrom.as_bytes())
-        .ok_or_else(|| anyhow::anyhow!("Chromosome {} not found in BAM", chrom))?;
+        .ok_or_else(|| anyhow::anyhow!("Chromosome {chrom} not found in BAM"))?;
 
     bam.fetch(tid as i32)
         .context("Failed to fetch chromosome")?;
 
-    // Pair reads using a HashMap (like Python's paired_read_gen)
+    // Pair reads with strict mate-flag and duplicate-primary validation
     let mut read_dict: FxHashMap<Vec<u8>, bam::Record> = FxHashMap::default();
+    let mut corrupt_qnames: FxHashSet<Vec<u8>> = FxHashSet::default();
+    let mut completed_qnames: FxHashSet<Vec<u8>> = FxHashSet::default();
+    let mut pending_results: FxHashMap<Vec<u8>, Vec<HaplotypePair>> = FxHashMap::default();
 
-    for result in bam.records() {
-        let read = result.context("Failed to read BAM record")?;
+    let mut read = bam::Record::new();
+    while let Some(result) = bam.read(&mut read) {
+        result.context("Failed to read BAM record")?;
 
-        // Filter: only proper pairs, no secondary/supplementary
-        if !read.is_proper_pair() || read.is_secondary() || read.is_supplementary() {
+        // Secondary and supplementary alignments are skipped without tainting primary pairs
+        if read.is_secondary() || read.is_supplementary() {
             stats.reads_discarded += 1;
             continue;
         }
 
-        let read_name = read.qname().to_vec();
+        if !is_valid_paired_primary(&read) {
+            stats.reads_discarded += 1;
+            continue;
+        }
 
-        // Check if we've seen the mate
-        if let Some(mate) = read_dict.remove(&read_name) {
-            // Found the pair! Process it
+        let qname_slice = read.qname();
+        if corrupt_qnames.contains(qname_slice) {
+            stats.reads_discarded += 1;
+            continue;
+        }
+        if completed_qnames.contains(qname_slice) {
+            // A third primary record sharing QNAME makes this QNAME ambiguous:
+            // retract any previously staged output for this QNAME and mark corrupt.
+            if let Some(prev) = pending_results.remove(qname_slice) {
+                stats.haplotypes_generated =
+                    stats.haplotypes_generated.saturating_sub(prev.len() * 2);
+                stats.pairs_processed = stats.pairs_processed.saturating_sub(1);
+            }
+            corrupt_qnames.insert(qname_slice.to_vec());
+            stats.reads_discarded += 3;
+            continue;
+        }
+
+        // Check if we've seen the mate (reuse stored Vec<u8> key on hit)
+        if let Some((read_name, mate)) = read_dict.remove_entry(qname_slice) {
+            // Require complementary mate flags (one R1 and one R2)
+            if read.is_first_in_template() == mate.is_first_in_template() {
+                corrupt_qnames.insert(read_name);
+                stats.reads_discarded += 2;
+                continue;
+            }
+
             stats.pairs_processed += 1;
 
-            // Determine R1 and R2
+            // Determine R1 and R2 without allocating a fresh Record for `read`
             let (read1, read2) = if read.is_first_in_template() {
-                (read, mate)
+                (&read, &mate)
             } else {
-                (mate, read)
+                (&mate, &read)
             };
 
-            // Process this pair
+            // Process this pair into atomic (R1, R2) tuples
             if let Some(pair_results) =
-                process_read_pair(&read1, &read2, variants, config, &mut stats)?
+                process_read_pair_tuples(read1, read2, variants, config, &mut stats)?
             {
-                results.extend(pair_results);
+                completed_qnames.insert(read_name.clone());
+                pending_results.insert(read_name, pair_results);
+            } else {
+                completed_qnames.insert(read_name);
             }
         } else {
-            // Haven't seen mate yet, store this read
-            read_dict.insert(read_name, read);
+            // Haven't seen mate yet, store this read and allocate a fresh Record for next read
+            let read_name = qname_slice.to_vec();
+            let owned_read = std::mem::replace(&mut read, bam::Record::new());
+            read_dict.insert(read_name, owned_read);
         }
     }
 
     // Any unpaired reads left are discarded
     stats.reads_discarded += read_dict.len();
 
+    // Collect non-corrupt pairs in deterministic order
+    for (_qn, pairs) in pending_results {
+        results.extend(pairs);
+    }
+
     Ok((results, stats))
+}
+
+pub fn swap_alleles_for_chrom(
+    bam_path: &str,
+    variants: &FxHashMap<Vec<u8>, Vec<VariantSpan>>,
+    chrom: &str,
+    config: &RemapConfig,
+) -> Result<(Vec<HaplotypeRead>, RemapStats)> {
+    let (pair_tuples, stats) = swap_alleles_pairs_for_chrom(bam_path, variants, chrom, config)?;
+    let mut flat = Vec::with_capacity(pair_tuples.len() * 2);
+    for (r1, r2) in pair_tuples {
+        flat.push(r1);
+        flat.push(r2);
+    }
+    Ok((flat, stats))
+}
+
+/// Process a single read pair and generate atomic (R1, R2) haplotype pairs
+fn process_read_pair_tuples(
+    read1: &bam::Record,
+    read2: &bam::Record,
+    variants: &FxHashMap<Vec<u8>, Vec<VariantSpan>>,
+    config: &RemapConfig,
+    stats: &mut RemapStats,
+) -> Result<Option<Vec<HaplotypePair>>> {
+    let flat = match process_read_pair(read1, read2, variants, config, stats)? {
+        Some(v) => v,
+        None => return Ok(None),
+    };
+    let mut pairs = Vec::with_capacity(flat.len() / 2);
+    let mut iter = flat.into_iter();
+    while let (Some(r1), Some(r2)) = (iter.next(), iter.next()) {
+        debug_assert!(r1.name.ends_with(b"/1"));
+        debug_assert!(r2.name.ends_with(b"/2"));
+        pairs.push((r1, r2));
+    }
+    if pairs.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(pairs))
+    }
 }
 
 /// Process a single read pair and generate haplotypes
@@ -547,63 +640,107 @@ fn process_read_pair(
 
     let r2_variants: Vec<&VariantSpan> = read_variants.iter().filter(|v| v.mate == 2).collect();
 
-    // Generate haplotype sequences for R1 (with quality scores)
-    let r1_haps = if !r1_variants.is_empty() {
-        match generate_haplotype_seqs(read1, &r1_variants, config)? {
-            Some(haps) => haps,
-            None => return Ok(None), // Skip this read pair - variant overlaps unmapped region
+    // Get original sequences once (reused for both haplotype generation and change detection)
+    let mut r1_original = Vec::with_capacity(read1.seq_len());
+    let mut r2_original = Vec::with_capacity(read2.seq_len());
+    decode_seq_into(read1, &mut r1_original);
+    decode_seq_into(read2, &mut r2_original);
+
+    let (r1_haps, r2_haps) = if read_variants
+        .iter()
+        .any(|v| v.phase != read_variants[0].phase)
+    {
+        let first: Vec<_> = r1_variants.iter().map(|v| v.call()).collect();
+        let second: Vec<_> = r2_variants.iter().map(|v| v.call()).collect();
+        match snv_phase::enumerate(&[(read1, &first), (read2, &second)], config.max_seqs)? {
+            Enumeration::Copies([r1, r2]) => (r1, r2),
+            Enumeration::ExceededLimit => {
+                stats.dropped_exceeded_max_seqs += 1;
+                return Ok(None);
+            }
+            Enumeration::Unmappable => return Ok(None),
         }
     } else {
-        // No variants, return original sequence twice
-        let seq = read1.seq().as_bytes();
-        let qual = read1.qual().to_vec();
-        vec![(seq.clone(), qual.clone()), (seq, qual)]
+        let r1_views: smallvec::SmallVec<[VariantSpanView<'_>; 8]> = r1_variants
+            .iter()
+            .map(|v| VariantSpanView {
+                vcf_start: v.vcf_start,
+                vcf_stop: v.vcf_stop,
+                hap1: &v.hap1,
+                hap2: &v.hap2,
+            })
+            .collect();
+        let r2_views: smallvec::SmallVec<[VariantSpanView<'_>; 8]> = r2_variants
+            .iter()
+            .map(|v| VariantSpanView {
+                vcf_start: v.vcf_start,
+                vcf_stop: v.vcf_stop,
+                hap1: &v.hap1,
+                hap2: &v.hap2,
+            })
+            .collect();
+        let Some(r1) = generate_haplotype_seqs_view_with_buffers(
+            read1,
+            &r1_views,
+            config,
+            &r1_original,
+            read1.qual(),
+        )?
+        else {
+            return Ok(None);
+        };
+        let Some(r2) = generate_haplotype_seqs_view_with_buffers(
+            read2,
+            &r2_views,
+            config,
+            &r2_original,
+            read2.qual(),
+        )?
+        else {
+            return Ok(None);
+        };
+        (r1, r2)
     };
-
-    // Generate haplotype sequences for R2 (with quality scores)
-    let r2_haps = if !r2_variants.is_empty() {
-        match generate_haplotype_seqs(read2, &r2_variants, config)? {
-            Some(haps) => haps,
-            None => return Ok(None), // Skip this read pair - variant overlaps unmapped region
-        }
-    } else {
-        // No variants, return original sequence twice
-        let seq = read2.seq().as_bytes();
-        let qual = read2.qual().to_vec();
-        vec![(seq.clone(), qual.clone()), (seq, qual)]
-    };
-
-    // Get original sequences for comparison
-    let r1_original = read1.seq().as_bytes();
-    let r2_original = read2.seq().as_bytes();
 
     // Create pairs: (r1_hap1, r2_hap1), (r1_hap2, r2_hap2)
     // Only keep pairs where at least one read differs from original
-    let mut haplotype_reads = Vec::new();
+    let changed_pairs: Vec<_> = r1_haps
+        .into_iter()
+        .zip(r2_haps)
+        .enumerate()
+        .filter(|(_, ((r1_seq, _), (r2_seq, _)))| r1_seq != &r1_original || r2_seq != &r2_original)
+        .collect();
+    let total_seqs = changed_pairs.len();
+    if total_seqs > config.max_seqs {
+        stats.dropped_exceeded_max_seqs += 1;
+        return Ok(None);
+    }
+    if total_seqs == 0 {
+        return Ok(None);
+    }
 
-    for (hap_idx, ((r1_seq, r1_qual), (r2_seq, r2_qual))) in
-        r1_haps.iter().zip(r2_haps.iter()).enumerate()
+    let r1_pos = read1.pos() as u32;
+    let r2_pos = read2.pos() as u32;
+    let r1_is_rev = read1.is_reverse();
+    let r2_is_rev = read2.is_reverse();
+    let mut haplotype_reads = Vec::with_capacity(total_seqs * 2);
+
+    for (
+        write_idx,
+        (hap_idx, ((mut r1_seq_out, mut r1_qual_out), (mut r2_seq_out, mut r2_qual_out))),
+    ) in changed_pairs.into_iter().enumerate()
     {
-        // Skip if both sequences are unchanged
-        if r1_seq == &r1_original && r2_seq == &r2_original {
-            continue;
-        }
-
         stats.haplotypes_generated += 2; // Count both R1 and R2
 
-        // Generate WASP names
-        let r1_pos = read1.pos() as u32;
-        let r2_pos = read2.pos() as u32;
-        let seq_num = hap_idx + 1;
-        let total_seqs = 2; // We're generating 2 haplotypes (hap1, hap2)
+        // The filter expects the number of pairs actually written, as in Python.
+        let seq_num = write_idx + 1;
 
-        let base_name = generate_wasp_name(read_name, r1_pos, r2_pos, seq_num, total_seqs);
+        let mut r1_name = generate_wasp_name(read_name, r1_pos, r2_pos, seq_num, total_seqs);
+        r1_name.extend_from_slice(b"/1");
+        let mut r2_name = r1_name.clone();
+        *r2_name.last_mut().unwrap() = b'2';
 
-        // Create R1 HaplotypeRead with indel-adjusted qualities
-        let r1_name = [base_name.as_slice(), b"/1"].concat();
-        let mut r1_seq_out = r1_seq.clone();
-        let mut r1_qual_out = r1_qual.clone();
-        if read1.is_reverse() {
+        if r1_is_rev {
             reverse_complement_in_place(&mut r1_seq_out);
             r1_qual_out.reverse();
         }
@@ -612,14 +749,10 @@ fn process_read_pair(
             sequence: r1_seq_out,
             quals: r1_qual_out, // NOW USES INDEL-ADJUSTED QUALITIES
             original_pos: (r1_pos, r2_pos),
-            haplotype: (hap_idx + 1) as u8,
+            haplotype: hap_idx + 1,
         });
 
-        // Create R2 HaplotypeRead with indel-adjusted qualities
-        let r2_name = [base_name.as_slice(), b"/2"].concat();
-        let mut r2_seq_out = r2_seq.clone();
-        let mut r2_qual_out = r2_qual.clone();
-        if read2.is_reverse() {
+        if r2_is_rev {
             reverse_complement_in_place(&mut r2_seq_out);
             r2_qual_out.reverse();
         }
@@ -628,15 +761,11 @@ fn process_read_pair(
             sequence: r2_seq_out,
             quals: r2_qual_out, // NOW USES INDEL-ADJUSTED QUALITIES
             original_pos: (r1_pos, r2_pos),
-            haplotype: (hap_idx + 1) as u8,
+            haplotype: hap_idx + 1,
         });
     }
 
-    if haplotype_reads.is_empty() {
-        Ok(None)
-    } else {
-        Ok(Some(haplotype_reads))
-    }
+    Ok(Some(haplotype_reads))
 }
 
 /// Generate haplotype sequences with quality scores (INDEL-AWARE)
@@ -660,228 +789,40 @@ fn process_read_pair(
 pub fn generate_haplotype_seqs(
     read: &bam::Record,
     variants: &[&VariantSpan],
-    _config: &RemapConfig,
+    config: &RemapConfig,
 ) -> Result<Option<Vec<(Vec<u8>, Vec<u8>)>>> {
-    if variants.is_empty() {
-        // No variants, return original sequence twice
-        let seq = read.seq().as_bytes();
-        let qual = read.qual().to_vec();
-        return Ok(Some(vec![(seq.clone(), qual.clone()), (seq, qual)]));
-    }
-
-    // Get original sequence and qualities
-    let original_seq = read.seq().as_bytes();
-    let original_qual = read.qual();
-
-    // Detect if any variants are indels
-    let has_indels = variants.iter().any(|v| {
-        let ref_len = (v.vcf_stop - v.vcf_start) as usize;
-        v.hap1.len() != ref_len || v.hap2.len() != ref_len
-    });
-
-    let (split_positions, split_qual_positions) = if has_indels {
-        // Indel-aware mapping: map BED half-open coordinates [start, stop) to query positions.
-        // This matches Python’s remap_utils.py behavior:
-        //   query_start = ref2q_left[start]
-        //   query_stop  = ref2q_right[stop]
-        let mut seq_pos = vec![0];
-        let mut qual_pos = vec![0];
-
-        for variant in variants {
-            let read_start = match find_query_boundary(read, variant.vcf_start) {
-                Some(pos) => pos,
-                None => return Ok(None), // Variant overlaps unmapped region (e.g. splice), skip
-            };
-            let read_stop = match find_query_boundary(read, variant.vcf_stop) {
-                Some(pos) => pos,
-                None => return Ok(None),
-            };
-
-            // Skip reads where variant positions are inverted (complex CIGAR or overlapping variants)
-            if read_start > read_stop {
-                return Ok(None);
-            }
-
-            seq_pos.push(read_start);
-            seq_pos.push(read_stop);
-            qual_pos.push(read_start);
-            qual_pos.push(read_stop);
-        }
-
-        seq_pos.push(original_seq.len());
-        qual_pos.push(original_qual.len());
-
-        (seq_pos, qual_pos)
-    } else {
-        // SNP-only fast path: use on-demand position lookup
-        let mut positions = vec![0];
-
-        for variant in variants {
-            let read_start = match find_read_position(read, variant.vcf_start) {
-                Some(pos) => pos,
-                None => return Ok(None), // Variant overlaps unmapped region, skip this read
-            };
-            let read_stop = match find_read_position(read, variant.vcf_stop - 1) {
-                Some(pos) => pos,
-                None => return Ok(None), // Variant overlaps unmapped region, skip this read
-            };
-
-            // Skip reads where variant positions are inverted (complex CIGAR or overlapping variants)
-            if read_start > read_stop {
-                return Ok(None);
-            }
-
-            positions.push(read_start);
-            positions.push(read_stop + 1);
-        }
-
-        positions.push(original_seq.len());
-        (positions.clone(), positions)
-    };
-
-    // Validate positions are monotonically increasing (overlapping variants or complex CIGARs can cause issues)
-    for i in 1..split_positions.len() {
-        if split_positions[i] < split_positions[i - 1] {
-            return Ok(None); // Skip reads with overlapping or out-of-order variant positions
-        }
-    }
-    for i in 1..split_qual_positions.len() {
-        if split_qual_positions[i] < split_qual_positions[i - 1] {
-            return Ok(None);
-        }
-    }
-
-    // Split sequence and quality into segments
-    let mut split_seq: Vec<&[u8]> = Vec::new();
-    let mut split_qual: Vec<&[u8]> = Vec::new();
-
-    for i in 0..split_positions.len() - 1 {
-        split_seq.push(&original_seq[split_positions[i]..split_positions[i + 1]]);
-    }
-
-    for i in 0..split_qual_positions.len() - 1 {
-        split_qual.push(&original_qual[split_qual_positions[i]..split_qual_positions[i + 1]]);
-    }
-
-    // Build haplotype 1 with quality-aware allele swapping
-    let mut hap1_seq_parts: Vec<Vec<u8>> = Vec::new();
-    let mut hap1_qual_parts: Vec<Vec<u8>> = Vec::new();
-
-    for (i, seq_part) in split_seq.iter().enumerate() {
-        if i % 2 == 0 {
-            // Non-variant segment - same for both haplotypes
-            hap1_seq_parts.push(seq_part.to_vec());
-            hap1_qual_parts.push(split_qual[i].to_vec());
-        } else {
-            // Variant segment - swap allele
-            let variant_idx = i / 2;
-            let variant = variants[variant_idx];
-            let allele = variant.hap1.as_bytes();
-
-            hap1_seq_parts.push(allele.to_vec());
-
-            // Handle quality scores for length changes
-            let orig_len = seq_part.len();
-            let allele_len = allele.len();
-
-            if allele_len == orig_len {
-                // Same length - use original qualities
-                hap1_qual_parts.push(split_qual[i].to_vec());
-            } else if allele_len < orig_len {
-                // Deletion - truncate qualities
-                hap1_qual_parts.push(split_qual[i][..allele_len].to_vec());
-            } else {
-                // Insertion - fill extra qualities
-                let extra_len = allele_len - orig_len;
-                let left_qual = if i > 0 { split_qual[i - 1] } else { &[] };
-                let right_qual = if i < split_qual.len() - 1 {
-                    split_qual[i + 1]
-                } else {
-                    &[]
-                };
-
-                let extra_quals = fill_insertion_quals(extra_len, left_qual, right_qual, 30);
-                let mut combined = split_qual[i].to_vec();
-                combined.extend(extra_quals);
-                hap1_qual_parts.push(combined);
-            }
-        }
-    }
-
-    // Build haplotype 2 with quality-aware allele swapping
-    let mut hap2_seq_parts: Vec<Vec<u8>> = Vec::new();
-    let mut hap2_qual_parts: Vec<Vec<u8>> = Vec::new();
-
-    for (i, seq_part) in split_seq.iter().enumerate() {
-        if i % 2 == 0 {
-            // Non-variant segment - same for both haplotypes
-            hap2_seq_parts.push(seq_part.to_vec());
-            hap2_qual_parts.push(split_qual[i].to_vec());
-        } else {
-            // Variant segment - swap allele
-            let variant_idx = i / 2;
-            let variant = variants[variant_idx];
-            let allele = variant.hap2.as_bytes();
-
-            hap2_seq_parts.push(allele.to_vec());
-
-            // Handle quality scores for length changes
-            let orig_len = seq_part.len();
-            let allele_len = allele.len();
-
-            if allele_len == orig_len {
-                // Same length - use original qualities
-                hap2_qual_parts.push(split_qual[i].to_vec());
-            } else if allele_len < orig_len {
-                // Deletion - truncate qualities
-                hap2_qual_parts.push(split_qual[i][..allele_len].to_vec());
-            } else {
-                // Insertion - fill extra qualities
-                let extra_len = allele_len - orig_len;
-                let left_qual = if i > 0 { split_qual[i - 1] } else { &[] };
-                let right_qual = if i < split_qual.len() - 1 {
-                    split_qual[i + 1]
-                } else {
-                    &[]
-                };
-
-                let extra_quals = fill_insertion_quals(extra_len, left_qual, right_qual, 30);
-                let mut combined = split_qual[i].to_vec();
-                combined.extend(extra_quals);
-                hap2_qual_parts.push(combined);
-            }
-        }
-    }
-
-    // Join segments to create final sequences and qualities
-    let hap1_seq: Vec<u8> = hap1_seq_parts.into_iter().flatten().collect();
-    let hap1_qual: Vec<u8> = hap1_qual_parts.into_iter().flatten().collect();
-    let hap2_seq: Vec<u8> = hap2_seq_parts.into_iter().flatten().collect();
-    let hap2_qual: Vec<u8> = hap2_qual_parts.into_iter().flatten().collect();
-
-    Ok(Some(vec![(hap1_seq, hap1_qual), (hap2_seq, hap2_qual)]))
+    let mut seq_buf = Vec::with_capacity(read.seq_len());
+    decode_seq_into(read, &mut seq_buf);
+    let views: smallvec::SmallVec<[VariantSpanView<'_>; 8]> = variants
+        .iter()
+        .map(|v| VariantSpanView {
+            vcf_start: v.vcf_start,
+            vcf_stop: v.vcf_stop,
+            hap1: &v.hap1,
+            hap2: &v.hap2,
+        })
+        .collect();
+    generate_haplotype_seqs_view_with_buffers(read, &views, config, &seq_buf, read.qual())
 }
 
 #[allow(dead_code)]
 pub fn generate_haplotype_seqs_view(
     read: &bam::Record,
     variants: &[VariantSpanView<'_>],
-    _config: &RemapConfig,
+    config: &RemapConfig,
 ) -> Result<Option<Vec<(Vec<u8>, Vec<u8>)>>> {
     // Compatibility wrapper: keep the old signature for tests/other callers.
     // Hot-path callers should use `generate_haplotype_seqs_view_with_buffers`.
-    let mut seq_buf: Vec<u8> = Vec::new();
-    let mut qual_buf: Vec<u8> = Vec::new();
+    let mut seq_buf: Vec<u8> = Vec::with_capacity(read.seq_len());
     decode_seq_into(read, &mut seq_buf);
-    copy_qual_into(read, &mut qual_buf);
 
-    generate_haplotype_seqs_view_with_buffers(read, variants, _config, &seq_buf, &qual_buf)
+    generate_haplotype_seqs_view_with_buffers(read, variants, config, &seq_buf, read.qual())
 }
 
 pub fn generate_haplotype_seqs_view_with_buffers(
     read: &bam::Record,
     variants: &[VariantSpanView<'_>],
-    _config: &RemapConfig,
+    config: &RemapConfig,
     original_seq: &[u8],
     original_qual: &[u8],
 ) -> Result<Option<Vec<(Vec<u8>, Vec<u8>)>>> {
@@ -897,11 +838,10 @@ pub fn generate_haplotype_seqs_view_with_buffers(
     });
 
     // Fast path (common case): no INDEL variants AND the mapped query slice length matches allele length.
-    // This avoids splitting/allocating segment vectors for SNVs/MNPs.
+    // Uses SmallVec to avoid heap allocations for typical variant counts (<= 8 per read).
     if !has_indels {
-        // Precompute all query ranges; fall back to slow path if any mapping is odd (e.g., read CIGAR indel
-        // within the variant span causing query_len != ref_len).
-        let mut edits: Vec<(usize, usize, &[u8], &[u8])> = Vec::with_capacity(variants.len());
+        let mut edits: smallvec::SmallVec<[(usize, usize, &[u8], &[u8]); 8]> =
+            smallvec::SmallVec::new();
         let mut prev_end: usize = 0;
 
         let mut can_fast = true;
@@ -914,9 +854,14 @@ pub fn generate_haplotype_seqs_view_with_buffers(
                 Some(pos) => pos,
                 None => return Ok(None),
             };
-            let stop_inclusive = match find_read_position(read, v.vcf_stop - 1) {
-                Some(pos) => pos,
-                None => return Ok(None),
+            // Avoid a duplicate CIGAR walk for the 95%+ SNV case (vcf_stop == vcf_start + 1).
+            let stop_inclusive = if v.vcf_stop == v.vcf_start + 1 {
+                start
+            } else {
+                match find_read_position(read, v.vcf_stop - 1) {
+                    Some(pos) => pos,
+                    None => return Ok(None),
+                }
             };
             let stop = stop_inclusive + 1;
 
@@ -952,10 +897,10 @@ pub fn generate_haplotype_seqs_view_with_buffers(
         }
     }
 
-    let (split_positions, split_qual_positions) = if has_indels {
-        let mut seq_pos = vec![0];
-        let mut qual_pos = vec![0];
+    let mut split_positions: smallvec::SmallVec<[usize; 16]> = smallvec::SmallVec::new();
+    split_positions.push(0);
 
+    if has_indels {
         for variant in variants {
             let read_start = match find_query_boundary(read, variant.vcf_start) {
                 Some(pos) => pos,
@@ -965,146 +910,133 @@ pub fn generate_haplotype_seqs_view_with_buffers(
                 Some(pos) => pos,
                 None => return Ok(None),
             };
-
             if read_start > read_stop {
                 return Ok(None);
             }
-
-            seq_pos.push(read_start);
-            seq_pos.push(read_stop);
-            qual_pos.push(read_start);
-            qual_pos.push(read_stop);
+            split_positions.push(read_start);
+            split_positions.push(read_stop);
         }
-
-        seq_pos.push(original_seq.len());
-        qual_pos.push(original_qual.len());
-
-        (seq_pos, qual_pos)
     } else {
-        let mut positions = vec![0];
         for variant in variants {
             let read_start = match find_read_position(read, variant.vcf_start) {
                 Some(pos) => pos,
                 None => return Ok(None),
             };
-            let read_stop = match find_read_position(read, variant.vcf_stop - 1) {
-                Some(pos) => pos,
-                None => return Ok(None),
+            let read_stop = if variant.vcf_stop == variant.vcf_start + 1 {
+                read_start
+            } else {
+                match find_read_position(read, variant.vcf_stop - 1) {
+                    Some(pos) => pos,
+                    None => return Ok(None),
+                }
             };
-
             if read_start > read_stop {
                 return Ok(None);
             }
-
-            positions.push(read_start);
-            positions.push(read_stop + 1);
+            split_positions.push(read_start);
+            split_positions.push(read_stop + 1);
         }
+    }
 
-        positions.push(original_seq.len());
-        (positions.clone(), positions)
-    };
-
+    let seq_end = original_seq.len();
+    let qual_end = original_qual.len();
+    let last_inner = *split_positions.last().unwrap_or(&0);
+    if seq_end < last_inner || qual_end < last_inner {
+        return Ok(None);
+    }
     for i in 1..split_positions.len() {
         if split_positions[i] < split_positions[i - 1] {
             return Ok(None);
         }
     }
-    for i in 1..split_qual_positions.len() {
-        if split_qual_positions[i] < split_qual_positions[i - 1] {
-            return Ok(None);
-        }
+
+    // Build haplotype sequences & qualities directly into 4 pre-sized buffers (zero segment Vecs).
+    let n_segs = split_positions.len(); // last segment closes at seq_end / qual_end
+    let mut hap1_cap = seq_end;
+    let mut hap2_cap = seq_end;
+    for (v_idx, v) in variants.iter().enumerate() {
+        let orig_span = split_positions[v_idx * 2 + 2] - split_positions[v_idx * 2 + 1];
+        hap1_cap = hap1_cap.saturating_add(v.hap1.len().saturating_sub(orig_span));
+        hap2_cap = hap2_cap.saturating_add(v.hap2.len().saturating_sub(orig_span));
     }
 
-    let mut split_seq: Vec<&[u8]> = Vec::new();
-    let mut split_qual: Vec<&[u8]> = Vec::new();
+    let mut hap1_seq = Vec::with_capacity(hap1_cap);
+    let mut hap1_qual = Vec::with_capacity(hap1_cap);
+    let mut hap2_seq = Vec::with_capacity(hap2_cap);
+    let mut hap2_qual = Vec::with_capacity(hap2_cap);
 
-    for i in 0..split_positions.len() - 1 {
-        split_seq.push(&original_seq[split_positions[i]..split_positions[i + 1]]);
-    }
-    for i in 0..split_qual_positions.len() - 1 {
-        split_qual.push(&original_qual[split_qual_positions[i]..split_qual_positions[i + 1]]);
-    }
-
-    let mut hap1_seq_parts: Vec<Vec<u8>> = Vec::new();
-    let mut hap1_qual_parts: Vec<Vec<u8>> = Vec::new();
-
-    for (i, seq_part) in split_seq.iter().enumerate() {
-        if i % 2 == 0 {
-            hap1_seq_parts.push(seq_part.to_vec());
-            hap1_qual_parts.push(split_qual[i].to_vec());
+    let seg_qual = |seg_idx: usize| -> &[u8] {
+        let s = split_positions[seg_idx];
+        let e = if seg_idx + 1 < split_positions.len() {
+            split_positions[seg_idx + 1]
         } else {
-            let variant_idx = i / 2;
-            let variant = &variants[variant_idx];
-            let allele = variant.hap1.as_bytes();
+            qual_end
+        };
+        &original_qual[s..e]
+    };
 
-            hap1_seq_parts.push(allele.to_vec());
+    for seg_idx in 0..n_segs {
+        let s = split_positions[seg_idx];
+        let e_seq = if seg_idx + 1 < split_positions.len() {
+            split_positions[seg_idx + 1]
+        } else {
+            seq_end
+        };
+        if seg_idx % 2 == 0 {
+            let seq_part = &original_seq[s..e_seq];
+            let q_part = seg_qual(seg_idx);
+            hap1_seq.extend_from_slice(seq_part);
+            hap1_qual.extend_from_slice(q_part);
+            hap2_seq.extend_from_slice(seq_part);
+            hap2_qual.extend_from_slice(q_part);
+        } else {
+            let variant = &variants[seg_idx / 2];
+            let orig_len = e_seq - s;
+            let q_part = seg_qual(seg_idx);
+            let a1 = variant.hap1.as_bytes();
+            let a2 = variant.hap2.as_bytes();
 
-            let orig_len = seq_part.len();
-            let allele_len = allele.len();
+            hap1_seq.extend_from_slice(a1);
+            hap2_seq.extend_from_slice(a2);
 
-            if allele_len == orig_len {
-                hap1_qual_parts.push(split_qual[i].to_vec());
-            } else if allele_len < orig_len {
-                hap1_qual_parts.push(split_qual[i][..allele_len].to_vec());
+            let mut fill_q_cache: Option<u8> = None;
+            let mut get_fill_q = || -> u8 {
+                *fill_q_cache.get_or_insert_with(|| {
+                    let left_qual = if seg_idx > 0 {
+                        seg_qual(seg_idx - 1)
+                    } else {
+                        &[]
+                    };
+                    let right_qual = if seg_idx + 1 < n_segs {
+                        seg_qual(seg_idx + 1)
+                    } else {
+                        &[]
+                    };
+                    compute_insertion_qual(left_qual, right_qual, config.insert_qual)
+                })
+            };
+
+            if a1.len() == orig_len {
+                hap1_qual.extend_from_slice(q_part);
+            } else if a1.len() < orig_len {
+                hap1_qual.extend_from_slice(&q_part[..a1.len()]);
             } else {
-                let extra_len = allele_len - orig_len;
-                let left_qual = if i > 0 { split_qual[i - 1] } else { &[] };
-                let right_qual = if i < split_qual.len() - 1 {
-                    split_qual[i + 1]
-                } else {
-                    &[]
-                };
+                hap1_qual.extend_from_slice(q_part);
+                let fill_q = get_fill_q();
+                hap1_qual.resize(hap1_qual.len() + (a1.len() - orig_len), fill_q);
+            }
 
-                let extra_quals = fill_insertion_quals(extra_len, left_qual, right_qual, 30);
-                let mut combined = split_qual[i].to_vec();
-                combined.extend(extra_quals);
-                hap1_qual_parts.push(combined);
+            if a2.len() == orig_len {
+                hap2_qual.extend_from_slice(q_part);
+            } else if a2.len() < orig_len {
+                hap2_qual.extend_from_slice(&q_part[..a2.len()]);
+            } else {
+                hap2_qual.extend_from_slice(q_part);
+                let fill_q = get_fill_q();
+                hap2_qual.resize(hap2_qual.len() + (a2.len() - orig_len), fill_q);
             }
         }
     }
-
-    let mut hap2_seq_parts: Vec<Vec<u8>> = Vec::new();
-    let mut hap2_qual_parts: Vec<Vec<u8>> = Vec::new();
-
-    for (i, seq_part) in split_seq.iter().enumerate() {
-        if i % 2 == 0 {
-            hap2_seq_parts.push(seq_part.to_vec());
-            hap2_qual_parts.push(split_qual[i].to_vec());
-        } else {
-            let variant_idx = i / 2;
-            let variant = &variants[variant_idx];
-            let allele = variant.hap2.as_bytes();
-
-            hap2_seq_parts.push(allele.to_vec());
-
-            let orig_len = seq_part.len();
-            let allele_len = allele.len();
-
-            if allele_len == orig_len {
-                hap2_qual_parts.push(split_qual[i].to_vec());
-            } else if allele_len < orig_len {
-                hap2_qual_parts.push(split_qual[i][..allele_len].to_vec());
-            } else {
-                let extra_len = allele_len - orig_len;
-                let left_qual = if i > 0 { split_qual[i - 1] } else { &[] };
-                let right_qual = if i < split_qual.len() - 1 {
-                    split_qual[i + 1]
-                } else {
-                    &[]
-                };
-
-                let extra_quals = fill_insertion_quals(extra_len, left_qual, right_qual, 30);
-                let mut combined = split_qual[i].to_vec();
-                combined.extend(extra_quals);
-                hap2_qual_parts.push(combined);
-            }
-        }
-    }
-
-    let hap1_seq: Vec<u8> = hap1_seq_parts.into_iter().flatten().collect();
-    let hap1_qual: Vec<u8> = hap1_qual_parts.into_iter().flatten().collect();
-    let hap2_seq: Vec<u8> = hap2_seq_parts.into_iter().flatten().collect();
-    let hap2_qual: Vec<u8> = hap2_qual_parts.into_iter().flatten().collect();
 
     Ok(Some(vec![(hap1_seq, hap1_qual), (hap2_seq, hap2_qual)]))
 }
@@ -1320,43 +1252,39 @@ pub fn write_fastq_pair<P: AsRef<Path>>(
 ) -> Result<(usize, usize)> {
     use std::io::Write as IoWrite;
 
-    let mut r1_file = std::io::BufWriter::new(
+    let mut r1_file = std::io::BufWriter::with_capacity(
+        1024 * 1024,
         File::create(r1_path.as_ref()).context("Failed to create R1 FASTQ")?,
     );
-    let mut r2_file = std::io::BufWriter::new(
+    let mut r2_file = std::io::BufWriter::with_capacity(
+        1024 * 1024,
         File::create(r2_path.as_ref()).context("Failed to create R2 FASTQ")?,
     );
 
     let mut r1_count = 0;
     let mut r2_count = 0;
+    let mut qual_buf: Vec<u8> = Vec::with_capacity(256);
 
-    // Write each haplotype to the appropriate file
+    // Write each haplotype to the appropriate file (zero per-read format! / UTF-8 allocations)
     for hap in haplotypes {
-        // Determine if this is R1 or R2 by checking the name suffix
         let is_r1 = hap.name.ends_with(b"/1");
+        qual_buf.clear();
+        qual_buf.extend(hap.quals.iter().map(|&q| q + 33));
 
-        // Convert quality scores to ASCII (Phred+33)
-        let qual_string: Vec<u8> = hap.quals.iter().map(|&q| q + 33).collect();
-
-        // Write FASTQ format: @name\nseq\n+\nquals\n
-        let fastq_entry = format!(
-            "@{}\n{}\n+\n{}\n",
-            String::from_utf8_lossy(&hap.name),
-            String::from_utf8_lossy(&hap.sequence),
-            String::from_utf8_lossy(&qual_string)
-        );
-
-        if is_r1 {
-            r1_file
-                .write_all(fastq_entry.as_bytes())
-                .context("Failed to write R1 FASTQ entry")?;
+        let writer = if is_r1 {
             r1_count += 1;
+            &mut r1_file
         } else {
-            r2_file
-                .write_all(fastq_entry.as_bytes())
-                .context("Failed to write R2 FASTQ entry")?;
             r2_count += 1;
-        }
+            &mut r2_file
+        };
+        writer.write_all(b"@")?;
+        writer.write_all(&hap.name)?;
+        writer.write_all(b"\n")?;
+        writer.write_all(&hap.sequence)?;
+        writer.write_all(b"\n+\n")?;
+        writer.write_all(&qual_buf)?;
+        writer.write_all(b"\n")?;
     }
 
     // Flush buffers
@@ -1422,6 +1350,7 @@ pub fn process_all_chromosomes_parallel(
         combined_stats.pairs_with_variants += stats.pairs_with_variants;
         combined_stats.haplotypes_generated += stats.haplotypes_generated;
         combined_stats.reads_discarded += stats.reads_discarded;
+        combined_stats.dropped_exceeded_max_seqs += stats.dropped_exceeded_max_seqs;
     }
 
     Ok((all_haplotypes, combined_stats))
@@ -1476,9 +1405,9 @@ pub fn process_and_write_parallel<P: AsRef<std::path::Path>>(
         return Ok(RemapStats::default());
     }
 
-    // Bounded channel to prevent unbounded memory growth
-    // Buffer ~1000 haplotypes at a time
-    let (tx, rx): (Sender<HaplotypeRead>, _) = bounded(1000);
+    // Bounded channel transporting COMPLETE (R1, R2) pairs as atomic units so concurrent
+    // Rayon chromosome workers can never interleave R1 and R2 writes across FASTQ files.
+    let (tx, rx): (Sender<HaplotypePair>, _) = bounded(1000);
 
     // Clone paths for writer thread
     let r1_path_str = r1_path.as_ref().to_path_buf();
@@ -1486,39 +1415,48 @@ pub fn process_and_write_parallel<P: AsRef<std::path::Path>>(
 
     // Spawn writer thread (consumer)
     let writer_handle = thread::spawn(move || -> Result<(usize, usize)> {
-        let mut r1_file = std::io::BufWriter::new(
+        let mut r1_file = std::io::BufWriter::with_capacity(
+            1024 * 1024,
             std::fs::File::create(&r1_path_str).context("Failed to create R1 FASTQ")?,
         );
-        let mut r2_file = std::io::BufWriter::new(
+        let mut r2_file = std::io::BufWriter::with_capacity(
+            1024 * 1024,
             std::fs::File::create(&r2_path_str).context("Failed to create R2 FASTQ")?,
         );
 
-        let mut r1_count = 0;
-        let mut r2_count = 0;
+        let mut r1_count = 0usize;
+        let mut r2_count = 0usize;
+        let mut qual_buf: Vec<u8> = Vec::with_capacity(256);
 
-        // Receive and write haplotypes as they arrive
-        for hap in rx {
-            let is_r1 = hap.name.ends_with(b"/1");
-            let qual_string: Vec<u8> = hap.quals.iter().map(|&q| q + 33).collect();
+        let write_entry = |writer: &mut std::io::BufWriter<std::fs::File>,
+                           hap: &HaplotypeRead,
+                           qbuf: &mut Vec<u8>|
+         -> Result<()> {
+            qbuf.clear();
+            qbuf.extend(hap.quals.iter().map(|&q| q.saturating_add(33)));
+            writer.write_all(b"@")?;
+            writer.write_all(&hap.name)?;
+            writer.write_all(b"\n")?;
+            writer.write_all(&hap.sequence)?;
+            writer.write_all(b"\n+\n")?;
+            writer.write_all(qbuf)?;
+            writer.write_all(b"\n")?;
+            Ok(())
+        };
 
-            let fastq_entry = format!(
-                "@{}\n{}\n+\n{}\n",
-                String::from_utf8_lossy(&hap.name),
-                String::from_utf8_lossy(&hap.sequence),
-                String::from_utf8_lossy(&qual_string)
-            );
-
-            if is_r1 {
-                r1_file
-                    .write_all(fastq_entry.as_bytes())
-                    .context("Failed to write R1 FASTQ entry")?;
-                r1_count += 1;
-            } else {
-                r2_file
-                    .write_all(fastq_entry.as_bytes())
-                    .context("Failed to write R2 FASTQ entry")?;
-                r2_count += 1;
+        // Receive and write each complete pair atomically in lockstep
+        for (r1_hap, r2_hap) in rx {
+            if !r1_hap.name.ends_with(b"/1") || !r2_hap.name.ends_with(b"/2") {
+                return Err(anyhow::anyhow!(
+                    "Malformed HaplotypePair mate suffixes during parallel FASTQ write"
+                ));
             }
+            write_entry(&mut r1_file, &r1_hap, &mut qual_buf)
+                .context("Failed to write R1 FASTQ entry")?;
+            write_entry(&mut r2_file, &r2_hap, &mut qual_buf)
+                .context("Failed to write R2 FASTQ entry")?;
+            r1_count += 1;
+            r2_count += 1;
         }
 
         r1_file.flush().context("Failed to flush R1 file")?;
@@ -1534,14 +1472,14 @@ pub fn process_and_write_parallel<P: AsRef<std::path::Path>>(
             let chrom_variants = variants_by_chrom.get(*chrom).unwrap();
             let tx = tx.clone();
 
-            // Process chromosome
-            let (haplotypes, stats) =
-                swap_alleles_for_chrom(bam_path, chrom_variants, chrom, config)?;
+            // Process chromosome into atomic (R1, R2) pairs
+            let (pair_tuples, stats) =
+                swap_alleles_pairs_for_chrom(bam_path, chrom_variants, chrom, config)?;
 
-            // Stream haplotypes to writer
-            for hap in haplotypes {
+            // Stream atomic pairs to writer
+            for pair in pair_tuples {
                 // If channel is closed, writer failed - abort
-                if tx.send(hap).is_err() {
+                if tx.send(pair).is_err() {
                     return Err(anyhow::anyhow!("Writer thread failed"));
                 }
             }
@@ -1566,6 +1504,7 @@ pub fn process_and_write_parallel<P: AsRef<std::path::Path>>(
         combined_stats.pairs_with_variants += stats.pairs_with_variants;
         combined_stats.haplotypes_generated += stats.haplotypes_generated;
         combined_stats.reads_discarded += stats.reads_discarded;
+        combined_stats.dropped_exceeded_max_seqs += stats.dropped_exceeded_max_seqs;
     }
 
     Ok(combined_stats)
@@ -1589,46 +1528,317 @@ pub fn process_all_chromosomes_sequential(
         combined_stats.pairs_with_variants += stats.pairs_with_variants;
         combined_stats.haplotypes_generated += stats.haplotypes_generated;
         combined_stats.reads_discarded += stats.reads_discarded;
+        combined_stats.dropped_exceeded_max_seqs += stats.dropped_exceeded_max_seqs;
     }
 
     Ok((all_haplotypes, combined_stats))
 }
 
 // ============================================================================
+// Single-End Remapping Pipeline (Commit A4)
+// ============================================================================
+
+#[inline]
+fn is_valid_single_primary(read: &bam::Record) -> bool {
+    !read.is_unmapped() && !read.is_paired() && !read.is_secondary() && !read.is_supplementary()
+}
+
+pub fn swap_alleles_for_chrom_single(
+    bam_path: &str,
+    variants: &FxHashMap<Vec<u8>, Vec<VariantSpan>>,
+    chrom: &str,
+    config: &RemapConfig,
+) -> Result<(Vec<HaplotypeRead>, RemapStats)> {
+    use rustc_hash::FxHashSet;
+
+    let mut bam = bam::IndexedReader::from_path(bam_path).context("Failed to open BAM file")?;
+    bam.set_threads(2).ok();
+
+    let mut results: Vec<HaplotypeRead> = Vec::new();
+    let mut stats = RemapStats::default();
+
+    let header = bam.header().clone();
+    let tid = header
+        .tid(chrom.as_bytes())
+        .ok_or_else(|| anyhow::anyhow!("Chromosome {chrom} not found in BAM"))?;
+    bam.fetch(tid as i32)
+        .context("Failed to fetch chromosome")?;
+
+    let mut seen_qnames: FxHashSet<Vec<u8>> = FxHashSet::default();
+    let mut corrupt_qnames: FxHashSet<Vec<u8>> = FxHashSet::default();
+    let mut pending_results: FxHashMap<Vec<u8>, Vec<HaplotypeRead>> = FxHashMap::default();
+
+    let mut read = bam::Record::new();
+    while let Some(result) = bam.read(&mut read) {
+        result.context("Failed to read BAM record")?;
+        if read.is_secondary() || read.is_supplementary() {
+            stats.reads_discarded += 1;
+            continue;
+        }
+        if !is_valid_single_primary(&read) {
+            stats.reads_discarded += 1;
+            continue;
+        }
+
+        let qname_slice = read.qname();
+        if corrupt_qnames.contains(qname_slice) {
+            stats.reads_discarded += 1;
+            continue;
+        }
+        if seen_qnames.contains(qname_slice) {
+            if let Some(prev) = pending_results.remove(qname_slice) {
+                stats.haplotypes_generated = stats.haplotypes_generated.saturating_sub(prev.len());
+                stats.pairs_processed = stats.pairs_processed.saturating_sub(1);
+            }
+            corrupt_qnames.insert(qname_slice.to_vec());
+            stats.reads_discarded += 2;
+            continue;
+        }
+
+        let read_name = qname_slice.to_vec();
+        stats.pairs_processed += 1;
+
+        if let Some(read_haps) = process_single_read(&read, variants, config, &mut stats)? {
+            seen_qnames.insert(read_name.clone());
+            pending_results.insert(read_name, read_haps);
+        } else {
+            seen_qnames.insert(read_name);
+        }
+    }
+
+    for (_qn, haps) in pending_results {
+        results.extend(haps);
+    }
+
+    Ok((results, stats))
+}
+
+fn process_single_read(
+    read: &bam::Record,
+    variants: &FxHashMap<Vec<u8>, Vec<VariantSpan>>,
+    config: &RemapConfig,
+    stats: &mut RemapStats,
+) -> Result<Option<Vec<HaplotypeRead>>> {
+    let read_name = read.qname();
+    let read_variants = match variants.get(read_name) {
+        Some(v) if !v.is_empty() => v,
+        _ => return Ok(None),
+    };
+
+    stats.pairs_with_variants += 1;
+    let r_variants: Vec<&VariantSpan> = read_variants.iter().collect();
+
+    let candidates = if read_variants
+        .iter()
+        .any(|v| v.phase != read_variants[0].phase)
+    {
+        let calls: Vec<_> = r_variants.iter().map(|v| v.call()).collect();
+        match snv_phase::enumerate(&[(read, &calls)], config.max_seqs)? {
+            Enumeration::Copies([haps]) => Some(haps),
+            Enumeration::ExceededLimit => {
+                stats.dropped_exceeded_max_seqs += 1;
+                return Ok(None);
+            }
+            Enumeration::Unmappable => None,
+        }
+    } else {
+        generate_haplotype_seqs(read, &r_variants, config)?
+    };
+    let haps = match candidates {
+        Some(h) => h,
+        None => return Ok(None),
+    };
+
+    let original_seq = read.seq().as_bytes();
+    let changed: Vec<(usize, (Vec<u8>, Vec<u8>))> = haps
+        .into_iter()
+        .enumerate()
+        .filter(|(_, (seq, _))| seq != &original_seq)
+        .collect();
+
+    let total_seqs = changed.len();
+    if total_seqs > config.max_seqs {
+        stats.dropped_exceeded_max_seqs += 1;
+        return Ok(None);
+    }
+    if total_seqs == 0 {
+        return Ok(None);
+    }
+
+    let r_pos = read.pos() as u32;
+    let mut out = Vec::with_capacity(total_seqs);
+    for (write_idx, (hap_idx, (mut seq_out, mut qual_out))) in changed.into_iter().enumerate() {
+        stats.haplotypes_generated += 1;
+        let seq_num = write_idx + 1;
+        // Single-end WASP name omits /1 or /2 so aligners preserve the full suffix in QNAME
+        let wasp_name = generate_wasp_name(read_name, r_pos, 0, seq_num, total_seqs);
+        if read.is_reverse() {
+            reverse_complement_in_place(&mut seq_out);
+            qual_out.reverse();
+        }
+        out.push(HaplotypeRead {
+            name: wasp_name,
+            sequence: seq_out,
+            quals: qual_out,
+            original_pos: (r_pos, 0),
+            haplotype: hap_idx + 1,
+        });
+    }
+
+    Ok(Some(out))
+}
+
+pub fn write_fastq_single<P: AsRef<Path>>(
+    haplotypes: &[HaplotypeRead],
+    out_path: P,
+) -> Result<usize> {
+    use std::io::Write as IoWrite;
+    let mut file = std::io::BufWriter::with_capacity(
+        1024 * 1024,
+        File::create(out_path.as_ref()).context("Failed to create single-end FASTQ")?,
+    );
+    let mut qual_buf: Vec<u8> = Vec::with_capacity(256);
+    for hap in haplotypes {
+        qual_buf.clear();
+        qual_buf.extend(hap.quals.iter().map(|&q| q.saturating_add(33)));
+        file.write_all(b"@")?;
+        file.write_all(&hap.name)?;
+        file.write_all(b"\n")?;
+        file.write_all(&hap.sequence)?;
+        file.write_all(b"\n+\n")?;
+        file.write_all(&qual_buf)?;
+        file.write_all(b"\n")?;
+    }
+    file.flush().context("Failed to flush single-end FASTQ")?;
+    Ok(haplotypes.len())
+}
+
+pub fn process_all_chromosomes_sequential_single(
+    bam_path: &str,
+    variants_by_chrom: &FxHashMap<String, FxHashMap<Vec<u8>, Vec<VariantSpan>>>,
+    config: &RemapConfig,
+) -> Result<(Vec<HaplotypeRead>, RemapStats)> {
+    let mut all_haplotypes: Vec<HaplotypeRead> = Vec::new();
+    let mut combined_stats = RemapStats::default();
+    for (chrom, chrom_variants) in variants_by_chrom.iter() {
+        let (haps, stats) = swap_alleles_for_chrom_single(bam_path, chrom_variants, chrom, config)?;
+        all_haplotypes.extend(haps);
+        combined_stats.pairs_processed += stats.pairs_processed;
+        combined_stats.pairs_with_variants += stats.pairs_with_variants;
+        combined_stats.haplotypes_generated += stats.haplotypes_generated;
+        combined_stats.reads_discarded += stats.reads_discarded;
+        combined_stats.dropped_exceeded_max_seqs += stats.dropped_exceeded_max_seqs;
+    }
+    Ok((all_haplotypes, combined_stats))
+}
+
+pub fn process_and_write_parallel_single<P: AsRef<std::path::Path>>(
+    bam_path: &str,
+    variants_by_chrom: &FxHashMap<String, FxHashMap<Vec<u8>, Vec<VariantSpan>>>,
+    config: &RemapConfig,
+    out_path: P,
+    num_threads: usize,
+) -> Result<RemapStats> {
+    use crossbeam_channel::{bounded, Sender};
+    use rayon::prelude::*;
+    use std::io::Write as IoWrite;
+    use std::thread;
+
+    if num_threads > 0 {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(num_threads)
+            .build_global()
+            .ok();
+    }
+
+    let chromosomes: Vec<&String> = variants_by_chrom.keys().collect();
+    if chromosomes.is_empty() {
+        std::fs::File::create(out_path.as_ref())?;
+        return Ok(RemapStats::default());
+    }
+
+    let (tx, rx): (Sender<HaplotypeRead>, _) = bounded(1000);
+    let out_path_buf = out_path.as_ref().to_path_buf();
+
+    let writer_handle = thread::spawn(move || -> Result<usize> {
+        let mut out_file = std::io::BufWriter::with_capacity(
+            1024 * 1024,
+            std::fs::File::create(&out_path_buf).context("Failed to create single-end FASTQ")?,
+        );
+        let mut count = 0usize;
+        let mut qual_buf: Vec<u8> = Vec::with_capacity(256);
+        for hap in rx {
+            qual_buf.clear();
+            qual_buf.extend(hap.quals.iter().map(|&q| q.saturating_add(33)));
+            out_file.write_all(b"@")?;
+            out_file.write_all(&hap.name)?;
+            out_file.write_all(b"\n")?;
+            out_file.write_all(&hap.sequence)?;
+            out_file.write_all(b"\n+\n")?;
+            out_file.write_all(&qual_buf)?;
+            out_file.write_all(b"\n")?;
+            count += 1;
+        }
+        out_file.flush()?;
+        Ok(count)
+    });
+
+    let results: Vec<Result<RemapStats>> = chromosomes
+        .par_iter()
+        .map(|chrom| {
+            let chrom_variants = variants_by_chrom.get(*chrom).unwrap();
+            let tx = tx.clone();
+            let (haps, stats) =
+                swap_alleles_for_chrom_single(bam_path, chrom_variants, chrom, config)?;
+            for hap in haps {
+                if tx.send(hap).is_err() {
+                    return Err(anyhow::anyhow!("Single-end writer thread failed"));
+                }
+            }
+            Ok(stats)
+        })
+        .collect();
+
+    drop(tx);
+    let _written = writer_handle
+        .join()
+        .map_err(|_| anyhow::anyhow!("Single-end writer thread panicked"))??;
+
+    let mut combined = RemapStats::default();
+    for res in results {
+        let st = res?;
+        combined.pairs_processed += st.pairs_processed;
+        combined.pairs_with_variants += st.pairs_with_variants;
+        combined.haplotypes_generated += st.haplotypes_generated;
+        combined.reads_discarded += st.reads_discarded;
+        combined.dropped_exceeded_max_seqs += st.dropped_exceeded_max_seqs;
+    }
+    Ok(combined)
+}
+
+// ============================================================================
 // Helper Functions
 // ============================================================================
 
-/// Fill quality scores for inserted bases
+/// Compute quality score for inserted bases without intermediate heap allocation.
 ///
-/// When an insertion makes a haplotype longer than the original read,
-/// we need to generate quality scores for the extra bases.
-///
-/// Strategy: Average the flanking quality scores, or use default Q30.
-///
-/// Mirrors Python's `_fill_insertion_quals()` in remap_utils.py (lines 204-223)
-fn fill_insertion_quals(
-    insert_len: usize,
-    left_qual: &[u8],
-    right_qual: &[u8],
-    insert_qual: u8,
-) -> Vec<u8> {
-    if left_qual.is_empty() && right_qual.is_empty() {
-        // No flanking data - use default
-        return vec![insert_qual; insert_len];
+/// Strategy: Average the flanking quality scores, or use default `insert_qual`.
+/// Mirrors Python's `_fill_insertion_quals()` in remap_utils.py (lines 204-223).
+#[inline]
+fn compute_insertion_qual(left_qual: &[u8], right_qual: &[u8], insert_qual: u8) -> u8 {
+    let total_len = left_qual.len() + right_qual.len();
+    if total_len == 0 {
+        return insert_qual;
     }
-
-    // Average flanking qualities
-    let mut flank_quals = Vec::new();
-    flank_quals.extend_from_slice(left_qual);
-    flank_quals.extend_from_slice(right_qual);
-
-    let sum: u32 = flank_quals.iter().map(|&q| q as u32).sum();
-    let mean_qual = (sum / flank_quals.len() as u32) as u8;
-
-    vec![mean_qual; insert_len]
+    let sum: u32 = left_qual
+        .iter()
+        .chain(right_qual.iter())
+        .map(|&q| q as u32)
+        .sum();
+    (sum / total_len as u32) as u8
 }
 
-/// Map a reference coordinate to a query (read) coordinate using CIGAR.
+/// Map a reference coordinate to a query (read) coordinate using raw CIGAR words (zero-alloc).
 ///
 /// Returns the query position corresponding to the *boundary before* `target_ref_pos`
 /// in the reference coordinate system, which matches the semantics used by WASP2’s
@@ -1640,54 +1850,51 @@ fn fill_insertion_quals(
 /// - `D` (deletion) as mappable using the current query position (flank)
 /// - `N` (ref-skip / splice) as NOT mappable (returns None)
 fn find_query_boundary(read: &bam::Record, target_ref_pos: u32) -> Option<usize> {
-    use rust_htslib::bam::record::Cigar;
-
     let mut query_pos: usize = 0;
     let mut ref_pos: u32 = read.pos() as u32;
 
-    for op in read.cigar().iter() {
+    for &raw in read.raw_cigar() {
+        let op = raw & 0xF;
+        let op_len = raw >> 4;
         match op {
-            Cigar::Ins(len) | Cigar::SoftClip(len) => {
-                // Query advances, reference stays. This must be applied before mapping the
-                // next reference-consuming operation at the same ref_pos.
-                query_pos += *len as usize;
+            // I (1) | S (4): query advances, reference stays.
+            1 | 4 => {
+                query_pos += op_len as usize;
             }
-            Cigar::Match(len) | Cigar::Equal(len) | Cigar::Diff(len) => {
-                let op_ref_len = *len;
+            // M (0) | = (7) | X (8): consume both ref and query.
+            0 | 7 | 8 => {
                 if target_ref_pos < ref_pos {
                     return None;
                 }
-                if target_ref_pos < ref_pos + op_ref_len {
+                if target_ref_pos < ref_pos + op_len {
                     let offset = (target_ref_pos - ref_pos) as usize;
                     return Some(query_pos + offset);
                 }
-                // target is at or after end of this op
-                query_pos += op_ref_len as usize;
-                ref_pos += op_ref_len;
+                query_pos += op_len as usize;
+                ref_pos += op_len;
             }
-            Cigar::Del(len) => {
-                let op_ref_len = *len;
+            // D (2): inside deletion returns flank (query doesn't advance).
+            2 => {
                 if target_ref_pos < ref_pos {
                     return None;
                 }
-                if target_ref_pos < ref_pos + op_ref_len {
-                    // Inside a deletion: return flank (query doesn't advance)
+                if target_ref_pos < ref_pos + op_len {
                     return Some(query_pos);
                 }
-                ref_pos += op_ref_len;
+                ref_pos += op_len;
             }
-            Cigar::RefSkip(len) => {
-                let op_ref_len = *len;
+            // N (3, RefSkip): splice/intron skip is unmappable.
+            3 => {
                 if target_ref_pos < ref_pos {
                     return None;
                 }
-                if target_ref_pos < ref_pos + op_ref_len {
-                    // Splice/intron skip: treat as unmappable
+                if target_ref_pos < ref_pos + op_len {
                     return None;
                 }
-                ref_pos += op_ref_len;
+                ref_pos += op_len;
             }
-            Cigar::HardClip(_) | Cigar::Pad(_) => {}
+            // H (5) | P (6): no advancement.
+            _ => {}
         }
     }
 
@@ -1699,52 +1906,43 @@ fn find_query_boundary(read: &bam::Record, target_ref_pos: u32) -> Option<usize>
     }
 }
 
-/// Find read position for a given reference position (optimized)
+/// Find read position for a given reference position (optimized, zero-alloc raw_cigar).
 ///
 /// Walks CIGAR string to find read position corresponding to genomic position.
 /// This is O(k) where k = number of CIGAR operations, instead of O(n) where n = read length.
 ///
-/// Much faster than building a full HashMap when you only need a few lookups.
-///
 /// # Returns
 /// Some(read_pos) if position is mapped, None if in deletion/unmapped region
-fn find_read_position(read: &bam::Record, target_ref_pos: u32) -> Option<usize> {
-    let cigar = read.cigar();
+pub(crate) fn find_read_position(read: &bam::Record, target_ref_pos: u32) -> Option<usize> {
     let mut read_pos: usize = 0;
     let mut ref_pos = read.pos() as u32;
 
-    for op in cigar.iter() {
-        use rust_htslib::bam::record::Cigar;
-
+    for &raw in read.raw_cigar() {
+        let op = raw & 0xF;
+        let len = raw >> 4;
         match op {
-            Cigar::Match(len) | Cigar::Equal(len) | Cigar::Diff(len) => {
-                // Check if target position is in this match block
+            // M (0) | = (7) | X (8)
+            0 | 7 | 8 => {
                 if target_ref_pos >= ref_pos && target_ref_pos < ref_pos + len {
                     let offset = (target_ref_pos - ref_pos) as usize;
                     return Some(read_pos + offset);
                 }
-                read_pos += *len as usize;
+                read_pos += len as usize;
                 ref_pos += len;
             }
-            Cigar::Ins(len) => {
-                // Insertion: only read advances
-                read_pos += *len as usize;
+            // I (1) | S (4): only read advances
+            1 | 4 => {
+                read_pos += len as usize;
             }
-            Cigar::Del(len) | Cigar::RefSkip(len) => {
-                // Deletion/skip: only reference advances
-                // If target is in deletion, return None
+            // D (2) | N (3): only reference advances; target inside deletion/skip returns None
+            2 | 3 => {
                 if target_ref_pos >= ref_pos && target_ref_pos < ref_pos + len {
                     return None;
                 }
                 ref_pos += len;
             }
-            Cigar::SoftClip(len) => {
-                // Soft clip: only read advances
-                read_pos += *len as usize;
-            }
-            Cigar::HardClip(_) | Cigar::Pad(_) => {
-                // Hard clip/pad: no advancement
-            }
+            // H (5) | P (6): no advancement
+            _ => {}
         }
     }
 
@@ -1788,35 +1986,29 @@ pub fn classify_variant_location(
 ) -> VariantLocation {
     // Get read's reference span from alignment
     let read_ref_start = read.pos() as u32;
-    // Compute reference end from CIGAR (more reliable than reference_end()
-    // which depends on bam_endpos() internal state)
-    let cigar = read.cigar();
-    let cigar_ref_len: u32 = cigar
-        .iter()
-        .map(|op| match op {
-            rust_htslib::bam::record::Cigar::Match(l)
-            | rust_htslib::bam::record::Cigar::Del(l)
-            | rust_htslib::bam::record::Cigar::RefSkip(l)
-            | rust_htslib::bam::record::Cigar::Equal(l)
-            | rust_htslib::bam::record::Cigar::Diff(l) => *l,
-            _ => 0,
-        })
-        .sum();
-    let read_ref_end = read_ref_start + cigar_ref_len;
 
-    // Variant ends before read starts on reference
+    // Fast path: upstream and spans-start checks do not even need the CIGAR walk.
     if variant_end <= read_ref_start {
         return VariantLocation::Upstream;
     }
+    if variant_start < read_ref_start {
+        return VariantLocation::SpansStart;
+    }
+
+    // Compute reference end from raw_cigar() without allocating Vec<Cigar>.
+    let mut cigar_ref_len: u32 = 0;
+    for &raw in read.raw_cigar() {
+        match raw & 0xF {
+            // M (0), D (2), N (3), = (7), X (8)
+            0 | 2 | 3 | 7 | 8 => cigar_ref_len += raw >> 4,
+            _ => {}
+        }
+    }
+    let read_ref_end = read_ref_start + cigar_ref_len;
 
     // Variant starts after read ends on reference
     if variant_start >= read_ref_end {
         return VariantLocation::Downstream;
-    }
-
-    // Variant spans the read start boundary
-    if variant_start < read_ref_start && variant_end > read_ref_start {
-        return VariantLocation::SpansStart;
     }
 
     // Otherwise, variant is within the read's aligned region
@@ -1956,12 +2148,23 @@ fn generate_wasp_name(
     seq_num: usize,
     total_seqs: usize,
 ) -> Vec<u8> {
-    let name_str = std::str::from_utf8(original_name).unwrap_or("unknown");
-    format!(
-        "{}_WASP_{}_{}_{}_{}",
-        name_str, pos1, pos2, seq_num, total_seqs
-    )
-    .into_bytes()
+    let prefix = if std::str::from_utf8(original_name).is_ok() {
+        original_name
+    } else {
+        b"unknown"
+    };
+    let mut out = Vec::with_capacity(prefix.len() + 48);
+    let mut ibuf = itoa::Buffer::new();
+    out.extend_from_slice(prefix);
+    out.extend_from_slice(b"_WASP_");
+    out.extend_from_slice(ibuf.format(pos1).as_bytes());
+    out.push(b'_');
+    out.extend_from_slice(ibuf.format(pos2).as_bytes());
+    out.push(b'_');
+    out.extend_from_slice(ibuf.format(seq_num).as_bytes());
+    out.push(b'_');
+    out.extend_from_slice(ibuf.format(total_seqs).as_bytes());
+    out
 }
 
 // ============================================================================
@@ -1973,6 +2176,124 @@ mod tests {
     use super::*;
     use std::io::Write;
     use tempfile::NamedTempFile;
+
+    #[test]
+    fn test_insert_quality_configuration_reaches_owned_and_borrowed_haplotypes() {
+        // A one-base read has no flanking sequence, so only the inserted bases
+        // use the configured fallback. The original base retains its quality.
+        let read = create_test_record(100, "1M");
+        let variant = VariantSpan {
+            phase: PhaseGroup::Block(None),
+            chrom: "chr1".into(),
+            start: 100,
+            stop: 101,
+            vcf_start: 100,
+            vcf_stop: 101,
+            mate: 1,
+            hap1: "A".into(),
+            hap2: "ATT".into(),
+        };
+        let view = [VariantSpanView {
+            vcf_start: 100,
+            vcf_stop: 101,
+            hap1: "A",
+            hap2: "ATT",
+        }];
+        for quality in [7, 30, 45] {
+            let config = RemapConfig {
+                insert_qual: quality,
+                ..RemapConfig::default()
+            };
+            let owned = generate_haplotype_seqs(&read, &[&variant], &config)
+                .unwrap()
+                .unwrap();
+            let borrowed = generate_haplotype_seqs_view(&read, &view, &config)
+                .unwrap()
+                .unwrap();
+            assert_eq!(owned, borrowed);
+            assert_eq!(owned[1].0, b"ATT");
+            assert_eq!(owned[1].1, vec![30, quality, quality]);
+        }
+    }
+
+    #[test]
+    fn test_remap_names_count_only_changed_pairs() {
+        for (hap1, expected_pairs) in [("A", 1), ("G", 2)] {
+            let read1 = create_test_record(100, "50M");
+            let read2 = create_test_record(200, "50M");
+            let mut variants = FxHashMap::default();
+            variants.insert(
+                b"test_read".to_vec(),
+                vec![VariantSpan {
+                    phase: PhaseGroup::Block(None),
+                    chrom: "chr1".into(),
+                    start: 100,
+                    stop: 150,
+                    vcf_start: 110,
+                    vcf_stop: 111,
+                    mate: 1,
+                    hap1: hap1.into(),
+                    hap2: "C".into(),
+                }],
+            );
+            let output = process_read_pair(
+                &read1,
+                &read2,
+                &variants,
+                &RemapConfig::default(),
+                &mut RemapStats::default(),
+            )
+            .unwrap()
+            .unwrap();
+            assert_eq!(output.len(), expected_pairs * 2);
+            for (index, pair) in output.as_chunks::<2>().0.iter().enumerate() {
+                let base = format!("test_read_WASP_100_200_{}_{}", index + 1, expected_pairs);
+                assert_eq!(pair[0].name, format!("{base}/1").as_bytes());
+                assert_eq!(pair[1].name, format!("{base}/2").as_bytes());
+            }
+        }
+    }
+
+    #[test]
+    fn test_numeric_and_translated_genotypes_resolve_identically() {
+        for (genotype, expected) in [
+            ("0|1", Some(("A", "G"))),
+            ("1|0", Some(("G", "A"))),
+            ("A|G", Some(("A", "G"))),
+            ("0/1", None),
+            (".|1", None),
+            ("2|0", None),
+        ] {
+            assert_eq!(genotype_to_alleles_view(genotype, "A", "G"), expected);
+        }
+        assert_eq!(
+            genotype_to_alleles_view("1|2", "A", "C,G"),
+            Some(("C", "G"))
+        );
+        assert_eq!(
+            genotype_to_alleles_view("0|1", "A", "ATT"),
+            Some(("A", "ATT"))
+        );
+    }
+
+    #[test]
+    fn test_both_intersection_parsers_translate_numeric_genotypes() {
+        let mut input = NamedTempFile::new().unwrap();
+        writeln!(
+            input,
+            "chr1\t100\t150\tread/1\t60\t+\tchr1\t110\t111\tA\tG\t1|0"
+        )
+        .unwrap();
+        input.flush().unwrap();
+        let parsed = parse_intersect_bed(input.path()).unwrap();
+        let grouped = parse_intersect_bed_by_chrom(input.path()).unwrap();
+        for spans in [
+            parsed.get(b"read".as_slice()).unwrap(),
+            grouped["chr1"].get(b"read".as_slice()).unwrap(),
+        ] {
+            assert_eq!((spans[0].hap1.as_str(), spans[0].hap2.as_str()), ("G", "A"));
+        }
+    }
 
     #[test]
     fn test_parse_intersect_bed() {
@@ -2051,30 +2372,6 @@ mod tests {
         assert!(mate2
             .iter()
             .any(|s| s.vcf_start == 87401 && s.vcf_stop == 87402));
-    }
-
-    #[test]
-    #[ignore]
-    fn test_generate_haplotype_seqs() {
-        // TODO: Create mock BAM record
-        // TODO: Create test variants
-        // TODO: Generate haplotypes
-        // TODO: Verify sequences are correct
-    }
-
-    #[test]
-    #[ignore]
-    fn test_build_alignment_map() {
-        // TODO: Create read with known alignment
-        // TODO: Build map
-        // TODO: Verify positions are correct
-    }
-
-    #[test]
-    #[ignore]
-    fn test_generate_wasp_name() {
-        // TODO: Generate name with test inputs
-        // TODO: Verify format matches Python implementation
     }
 
     // ============================================================================
@@ -2371,6 +2668,7 @@ mod tests {
     fn test_generate_haplotype_seqs_view_matches_owned_snp() {
         let rec = create_test_record(100, "50M");
         let owned = [VariantSpan {
+            phase: PhaseGroup::Block(None),
             chrom: "chr1".to_string(),
             start: 100,
             stop: 150,
@@ -2399,6 +2697,7 @@ mod tests {
     fn test_generate_haplotype_seqs_view_matches_owned_insertion() {
         let rec = create_test_record(100, "50M");
         let owned = [VariantSpan {
+            phase: PhaseGroup::Block(None),
             chrom: "chr1".to_string(),
             start: 100,
             stop: 150,
@@ -2662,5 +2961,152 @@ mod tests {
         let variants = vec![(110u32, 115u32, -5i32)];
         let expected = compute_expected_position_cigar_aware(&rec, &variants);
         assert_eq!(expected, 100); // No shift
+    }
+
+    #[test]
+    fn test_raw_cigar_helpers_and_direct_indel_builder_match_reference() {
+        // Complex CIGAR exercising S, M, I, D, N, =, X, H
+        let rec = create_test_record(1000, "5S10M3I8M4D6M100N12=3X4S2H");
+        // Verify find_read_position, find_query_boundary, and classify_variant_location
+        assert_eq!(find_read_position(&rec, 999), None);
+        assert_eq!(find_read_position(&rec, 1000), Some(5));
+        assert_eq!(find_read_position(&rec, 1009), Some(14));
+        assert_eq!(find_read_position(&rec, 1010), Some(18)); // +3I
+        assert_eq!(find_read_position(&rec, 1018), None); // inside 4D
+        assert_eq!(find_query_boundary(&rec, 1018), Some(26)); // deletion flank
+        assert_eq!(find_read_position(&rec, 1022), Some(26));
+        assert_eq!(find_read_position(&rec, 1028), None); // inside 100N
+        assert_eq!(find_query_boundary(&rec, 1050), None); // inside 100N
+        assert_eq!(find_read_position(&rec, 1128), Some(32)); // after 100N
+        assert_eq!(find_read_position(&rec, 1142), Some(46)); // last X base
+        assert_eq!(find_read_position(&rec, 1143), None);
+        assert_eq!(find_query_boundary(&rec, 1143), Some(51)); // end of query after trailing 4S
+
+        // Cross-check raw_cigar find_read_position against unpacked read.cigar() across full span
+        let unpacked_find = |target: u32| -> Option<usize> {
+            use rust_htslib::bam::record::Cigar;
+            let mut q = 0usize;
+            let mut r = rec.pos() as u32;
+            for op in rec.cigar().iter() {
+                match op {
+                    Cigar::Match(l) | Cigar::Equal(l) | Cigar::Diff(l) => {
+                        if target >= r && target < r + l {
+                            return Some(q + (target - r) as usize);
+                        }
+                        q += *l as usize;
+                        r += l;
+                    }
+                    Cigar::Ins(l) | Cigar::SoftClip(l) => q += *l as usize,
+                    Cigar::Del(l) | Cigar::RefSkip(l) => {
+                        if target >= r && target < r + l {
+                            return None;
+                        }
+                        r += l;
+                    }
+                    Cigar::HardClip(_) | Cigar::Pad(_) => {}
+                }
+            }
+            None
+        };
+        for pos in 995..=1150 {
+            assert_eq!(
+                find_read_position(&rec, pos),
+                unpacked_find(pos),
+                "raw_cigar mismatch at pos={pos}"
+            );
+        }
+
+        assert_eq!(
+            classify_variant_location(&rec, 990, 1000),
+            VariantLocation::Upstream
+        );
+        assert_eq!(
+            classify_variant_location(&rec, 995, 1005),
+            VariantLocation::SpansStart
+        );
+        assert_eq!(
+            classify_variant_location(&rec, 1050, 1051),
+            VariantLocation::WithinRead
+        );
+        assert_eq!(
+            classify_variant_location(&rec, 1143, 1144),
+            VariantLocation::Downstream
+        );
+
+        // Multi-variant mixed insertion + deletion with varying flanking qualities
+        let mut rec_q = create_test_record(100, "20M");
+        let quals: Vec<u8> = (10..30).collect();
+        rec_q.set(
+            b"q_mixed",
+            Some(&rust_htslib::bam::record::CigarString(vec![
+                rust_htslib::bam::record::Cigar::Match(20),
+            ])),
+            &[b'A'; 20],
+            &quals,
+        );
+        rec_q.set_pos(100);
+        let views = [
+            VariantSpanView {
+                vcf_start: 105,
+                vcf_stop: 106,
+                hap1: "A",
+                hap2: "ACCC", // +3 insertion
+            },
+            VariantSpanView {
+                vcf_start: 112,
+                vcf_stop: 115,
+                hap1: "AAA",
+                hap2: "G", // -2 deletion
+            },
+        ];
+        let haps = generate_haplotype_seqs_view(&rec_q, &views, &RemapConfig::default())
+            .unwrap()
+            .unwrap();
+        assert_eq!(haps[0].0, vec![b'A'; 20]);
+        assert_eq!(haps[0].1, quals);
+        assert_eq!(haps[1].0.len(), 21);
+        assert_eq!(&haps[1].0[5..9], b"ACCC");
+        assert_eq!(haps[1].0[15], b'G');
+        // Left flank of ins: quals[0..5] = [10,11,12,13,14], right flank: quals[6..12] = [16..22]
+        // Sum = 60 + 111 = 171, len = 11 -> mean = 171 / 11 = 15
+        assert_eq!(&haps[1].1[5..9], &[15, 15, 15, 15]);
+        assert_eq!(haps[1].1.len(), 21);
+
+        // Verify generate_wasp_name (itoa) and write_fastq_pair exact bytes
+        let wn = generate_wasp_name(b"readA", 100, 200, 1, 2);
+        assert_eq!(wn, b"readA_WASP_100_200_1_2");
+        assert_eq!(
+            generate_wasp_name(&[0xFF, 0xFE], 1, 2, 1, 1),
+            b"unknown_WASP_1_2_1_1"
+        );
+
+        let td = tempfile::tempdir().unwrap();
+        let fq1 = td.path().join("r1.fq");
+        let fq2 = td.path().join("r2.fq");
+        let hrs = vec![
+            HaplotypeRead {
+                name: b"readA_WASP_100_200_1_2/1".to_vec(),
+                sequence: b"ACGT".to_vec(),
+                quals: vec![0, 10, 20, 30],
+                original_pos: (100, 200),
+                haplotype: 1,
+            },
+            HaplotypeRead {
+                name: b"readA_WASP_100_200_1_2/2".to_vec(),
+                sequence: b"TGCA".to_vec(),
+                quals: vec![30, 20, 10, 0],
+                original_pos: (100, 200),
+                haplotype: 1,
+            },
+        ];
+        assert_eq!(write_fastq_pair(&hrs, &fq1, &fq2).unwrap(), (1, 1));
+        assert_eq!(
+            std::fs::read(&fq1).unwrap(),
+            b"@readA_WASP_100_200_1_2/1\nACGT\n+\n!+5?\n"
+        );
+        assert_eq!(
+            std::fs::read(&fq2).unwrap(),
+            b"@readA_WASP_100_200_1_2/2\nTGCA\n+\n?5+!\n"
+        );
     }
 }

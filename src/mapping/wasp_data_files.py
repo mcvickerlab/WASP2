@@ -14,6 +14,8 @@ from pathlib import Path
 from pysam import VariantFile
 from pysam.libcalignmentfile import AlignmentFile
 
+from wasp2.samples import normalize_names
+
 logger = logging.getLogger(__name__)
 
 
@@ -29,6 +31,7 @@ class WaspDataFiles:
         is_phased: bool | None = None,
         out_dir: str | Path | None = None,
         temp_loc: str | Path | None = None,
+        single_sample_snv: bool = False,
     ) -> None:
         # User input files
         self.bam_file = bam_file
@@ -42,24 +45,16 @@ class WaspDataFiles:
         # Autoparse args
         if self.is_paired is None:
             with AlignmentFile(str(self.bam_file), "r") as bam:
-                self.is_paired = next(bam.head(1)).is_paired
+                first_rec = next(bam.head(1), None)
+                self.is_paired = bool(first_rec.is_paired) if first_rec is not None else True
 
-        # Process samples as list
+        self.samples = normalize_names(self.samples)
         if self.samples is None:
-            self.is_phased = False  # No phasing w/o sample
-        elif isinstance(self.samples, str):
-            # Check if sample file or comma delim string
-            if Path(self.samples).is_file():
-                with open(self.samples) as sample_file:
-                    self.samples = [l.strip() for l in sample_file]
+            self.is_phased = False  # No phasing without a sample selection.
 
-            else:
-                self.samples = [s.strip() for s in self.samples.split(",")]
-
-        # At this point, self.samples is normalized to Optional[List[str]]
-
-        # Check if variant file is phased (only works for VCF/BCF, not PGEN)
-        if self.is_phased is None and self.samples is not None:
+        # SNV mapping checks selected calls during conversion. A file prefix
+        # may contain unrelated sites or homozygotes with no phase information.
+        if self.is_phased is None and self.samples and not single_sample_snv:
             variant_path = Path(self.variant_file)
             suffix = variant_path.suffix.lower()
             if suffix in (".vcf", ".bcf") or str(variant_path).lower().endswith(".vcf.gz"):

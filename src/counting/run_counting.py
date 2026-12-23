@@ -7,6 +7,9 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import ParamSpec, TypeVar
 
+from wasp2.contigs import validate_bam_contigs_against_bed
+from wasp2.samples import normalize_names
+
 from .count_alleles import make_count_df
 
 # local imports
@@ -79,16 +82,7 @@ class WaspCountFiles:
         self.is_gene_file = False  # check if using gff3/gtf
         self.gtf_bed = None
 
-        # Make sure samples turned into str list
-        if isinstance(samples, str):
-            # Check if sample file or comma delim string
-            if Path(samples).is_file():
-                with open(samples) as sample_file:
-                    self.samples = [l.strip() for l in sample_file]
-            else:
-                self.samples = [s.strip() for s in samples.split(",")]
-        else:
-            self.samples = samples
+        self.samples = normalize_names(samples)
 
         # parse output?
         self.out_file: str = out_file if out_file is not None else str(Path.cwd() / "counts.tsv")
@@ -236,6 +230,12 @@ def run_count_variants(
     Returns:
         None. Results are written to out_file.
     """
+    if not biallelic_only:
+        raise ValueError(
+            "Bulk allele counting requires biallelic variants; "
+            "--include-multiallelic is not supported. Normalize and filter the input first."
+        )
+
     # call the data class
     count_files = WaspCountFiles(
         bam_file,
@@ -264,6 +264,13 @@ def run_count_variants(
             biallelic_only=biallelic_only,
         )
 
+    if Path(count_files.bam_file).is_file() and Path(count_files.vcf_bed).is_file():
+        validate_bam_contigs_against_bed(
+            count_files.bam_file,
+            count_files.vcf_bed,
+            right_label=f"variants ({Path(count_files.variant_file).name})",
+        )
+
     region_col_name = None  # Defaults to 'region' as region name
     intersect_genes = False
 
@@ -287,6 +294,11 @@ def run_count_variants(
             region_col_name = None  # Defaults to 'region' as region name
 
         if not count_files.skip_intersect:
+            reg_path = Path(regions_to_intersect)
+            if not reg_path.is_file():
+                raise FileNotFoundError(f"Region file not found: {regions_to_intersect}")
+            if reg_path.stat().st_size == 0:
+                raise ValueError(f"Region file is empty: {regions_to_intersect}")
             intersect_vcf_region(
                 vcf_file=count_files.vcf_bed,
                 region_file=regions_to_intersect,

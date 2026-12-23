@@ -95,51 +95,66 @@ pub struct VariantStore {
 /// - Memory: ~23MB for trees + ~200MB for variant data (2M variants)
 pub fn build_variant_store(bed_path: &str) -> Result<VariantStore> {
     let file = File::open(bed_path).context("Failed to open BED file")?;
-    let reader = BufReader::with_capacity(1024 * 1024, file); // 1MB buffer
+    let mut reader = BufReader::with_capacity(1024 * 1024, file); // 1MB buffer
 
     // Store all variants in a vector
     let mut variants: Vec<VariantInfo> = Vec::new();
 
     // Collect interval nodes per chromosome (storing indices)
     let mut chrom_intervals: FxHashMap<String, Vec<IntervalNode<u32, u32>>> = FxHashMap::default();
+    let mut line = String::with_capacity(256);
 
-    for line in reader.lines() {
-        let line = line?;
+    while reader.read_line(&mut line)? > 0 {
+        let trimmed = line.strip_suffix('\n').unwrap_or(&line);
+        let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
 
         // Skip comments and empty lines
-        if line.starts_with('#') || line.trim().is_empty() {
+        if trimmed.starts_with('#') || trimmed.trim().is_empty() {
+            line.clear();
             continue;
         }
 
-        let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() < 6 {
+        let mut fields = trimmed.split('\t');
+        let (Some(chrom_str), Some(start_s), Some(stop_s), Some(ref_s), Some(alt_s), Some(gt_s)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            line.clear();
             continue; // Skip malformed lines
-        }
+        };
 
-        let chrom = fields[0].to_string();
-        let start = fields[1]
+        let start = start_s
             .parse::<u32>()
             .context("Failed to parse start position")?;
-        let stop = fields[2]
+        let stop = stop_s
             .parse::<u32>()
             .context("Failed to parse stop position")?;
 
         // Store variant data
         let idx = variants.len() as u32;
         variants.push(VariantInfo {
-            chrom: chrom.clone(),
+            chrom: chrom_str.to_string(),
             start,
             stop,
-            ref_allele: fields[3].to_string(),
-            alt_allele: fields[4].to_string(),
-            genotype: fields[5].to_string(),
+            ref_allele: ref_s.to_string(),
+            alt_allele: alt_s.to_string(),
+            genotype: gt_s.to_string(),
         });
 
         // coitrees uses end-inclusive intervals, BED is half-open [start, stop)
         // Store the INDEX as metadata (not the full VariantInfo)
         let node = IntervalNode::new(start as i32, (stop - 1) as i32, idx);
 
-        chrom_intervals.entry(chrom).or_default().push(node);
+        if let Some(nodes) = chrom_intervals.get_mut(chrom_str) {
+            nodes.push(node);
+        } else {
+            chrom_intervals.insert(chrom_str.to_string(), vec![node]);
+        }
+        line.clear();
     }
 
     eprintln!("  Parsed {} variants from BED file", variants.len());
@@ -151,7 +166,7 @@ pub fn build_variant_store(bed_path: &str) -> Result<VariantStore> {
         .map(|(chrom, intervals)| {
             let interval_count = intervals.len();
             let tree = COITree::new(&intervals);
-            eprintln!("    {}: {} variants", chrom, interval_count);
+            eprintln!("    {chrom}: {interval_count} variants");
             (chrom, tree)
         })
         .collect();
@@ -204,100 +219,145 @@ pub fn intersect_bam_with_store(
     let mut read_count = 0;
     let mut reads_with_overlaps = 0;
 
-    // Build chromosome name lookup
-    let mut tid_to_name: Vec<String> = Vec::new();
+    // Build chromosome name lookup and direct tid-indexed querent/tree table (O(1) per read).
+    let target_count = header.target_count() as usize;
+    let mut tid_to_name: Vec<String> = Vec::with_capacity(target_count);
+    let mut tid_querents: Vec<Option<(COITreeSortedQuerent<u32, u32>, &VariantTree)>> =
+        Vec::with_capacity(target_count);
     for tid in 0..header.target_count() {
         let name = std::str::from_utf8(header.tid2name(tid))
             .unwrap_or("unknown")
             .to_string();
+        let entry = store
+            .trees
+            .get(&name)
+            .map(|tree| (SortedQuerent::new(tree), tree));
         tid_to_name.push(name);
+        tid_querents.push(entry);
     }
 
-    // Create SortedQuerent for each chromosome (2-5x faster for sorted BAM)
-    // Now works with AVX2 because u32 is Copy + Default!
-    let mut querents: FxHashMap<String, COITreeSortedQuerent<u32, u32>> = store
-        .trees
+    // Sequence reconstruction applies SNV edits from left to right. Interval
+    // trees do not guarantee that order, regardless of how the GT is phased.
+    // Retain the existing ordering policy for stores containing indels.
+    let order_hits = store
+        .variants
         .iter()
-        .map(|(k, v)| (k.clone(), SortedQuerent::new(v)))
-        .collect();
+        .all(|v| v.ref_allele.len() == 1 && v.alt_allele.split(',').all(|alt| alt.len() == 1))
+        || store
+            .variants
+            .iter()
+            .any(|v| v.genotype.contains(['/', '@']));
 
     // Use read() with pre-allocated Record instead of records() iterator for better performance
     let mut read = bam::Record::new();
+    let mut seen_indices: smallvec::SmallVec<[u32; 8]> = smallvec::SmallVec::new();
+    let mut int_buf = itoa::Buffer::new();
     while let Some(result) = bam.read(&mut read) {
         result?;
         read_count += 1;
 
-        // Skip unmapped, secondary, supplementary
+        // Skip unmapped, secondary, supplementary, or malformed paired flags
         if read.is_unmapped() || read.is_secondary() || read.is_supplementary() {
             continue;
         }
-
-        // Get chromosome name
-        let tid = read.tid();
-        if tid < 0 || tid as usize >= tid_to_name.len() {
+        if read.is_paired() && (read.is_first_in_template() == read.is_last_in_template()) {
             continue;
         }
-        let chrom = &tid_to_name[tid as usize];
 
-        // Skip if no variants on this chromosome
-        let querent = match querents.get_mut(chrom) {
-            Some(q) => q,
+        // O(1) direct tid lookup (zero chromosome string hashing per read)
+        let tid = read.tid();
+        if tid < 0 || tid as usize >= tid_querents.len() {
+            continue;
+        }
+        let tid_idx = tid as usize;
+        let (querent, tree) = match tid_querents[tid_idx].as_mut() {
+            Some(entry) => entry,
             None => continue,
         };
 
-        // Read coordinates (0-based, half-open)
+        // Actual overlap queries inspect only non-RefSkip ('N') exon blocks so intronic SNVs are excluded.
+        let blocks = crate::cigar_utils::exon_ref_blocks(&read);
+        if blocks.is_empty() {
+            continue;
+        }
+
+        seen_indices.clear();
+        let (b0_start, b0_end) = blocks[0];
+        querent.query(b0_start, b0_end, |node| {
+            let idx = interval_index(node);
+            if !seen_indices.contains(&idx) {
+                seen_indices.push(idx);
+            }
+        });
+        if blocks.len() > 1 {
+            for &(bk_start, bk_end) in &blocks[1..] {
+                tree.query(bk_start, bk_end, |node| {
+                    let idx = interval_index(node);
+                    if !seen_indices.contains(&idx) {
+                        seen_indices.push(idx);
+                    }
+                });
+            }
+        }
+
+        if seen_indices.is_empty() {
+            continue;
+        }
+        if order_hits && seen_indices.len() > 1 {
+            seen_indices.sort_unstable_by_key(|&idx| store.variants[idx as usize].start);
+        }
+
+        // Defer output metadata extraction until after confirming at least one overlap.
+        let chrom_bytes = tid_to_name[tid_idx].as_bytes();
         let read_start = read.pos();
         let read_end = read.reference_end();
-
-        // Determine mate number and strand for output
-        let mate = if read.is_first_in_template() { 1 } else { 2 };
-        let strand = if read.is_reverse() { '-' } else { '+' };
+        let mate_suffix: &[u8] = if !read.is_paired() || read.is_first_in_template() {
+            b"/1\t"
+        } else {
+            b"/2\t"
+        };
+        let strand_tab: &[u8] = if read.is_reverse() {
+            b"\t-\t"
+        } else {
+            b"\t+\t"
+        };
         let mapq = read.mapq();
         let read_name = String::from_utf8_lossy(read.qname());
+        let read_name_bytes = read_name.as_bytes();
 
-        let mut has_overlap = false;
-
-        // Query overlapping variants using SortedQuerent + AVX2
-        // coitrees uses inclusive intervals, so query [start, end-1]
-        querent.query(read_start as i32, read_end as i32 - 1, |node| {
-            // Lookup full variant data by index (only on matches!)
-            let idx = interval_index(node) as usize;
-            let info = &store.variants[idx];
-            has_overlap = true;
-
-            // Write bedtools-compatible output format
-            writeln!(
-                writer,
-                "{}\t{}\t{}\t{}/{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                chrom,
-                read_start,
-                read_end,
-                read_name,
-                mate,
-                mapq,
-                strand,
-                info.chrom,
-                info.start,
-                info.stop,
-                info.ref_allele,
-                info.alt_allele,
-                info.genotype,
-            )
-            .ok();
-
-            intersection_count += 1;
-        });
-
-        if has_overlap {
-            reads_with_overlaps += 1;
+        reads_with_overlaps += 1;
+        intersection_count += seen_indices.len();
+        for &idx in &seen_indices {
+            let info = &store.variants[idx as usize];
+            writer.write_all(chrom_bytes)?;
+            writer.write_all(b"\t")?;
+            writer.write_all(int_buf.format(read_start).as_bytes())?;
+            writer.write_all(b"\t")?;
+            writer.write_all(int_buf.format(read_end).as_bytes())?;
+            writer.write_all(b"\t")?;
+            writer.write_all(read_name_bytes)?;
+            writer.write_all(mate_suffix)?;
+            writer.write_all(int_buf.format(mapq).as_bytes())?;
+            writer.write_all(strand_tab)?;
+            writer.write_all(info.chrom.as_bytes())?;
+            writer.write_all(b"\t")?;
+            writer.write_all(int_buf.format(info.start).as_bytes())?;
+            writer.write_all(b"\t")?;
+            writer.write_all(int_buf.format(info.stop).as_bytes())?;
+            writer.write_all(b"\t")?;
+            writer.write_all(info.ref_allele.as_bytes())?;
+            writer.write_all(b"\t")?;
+            writer.write_all(info.alt_allele.as_bytes())?;
+            writer.write_all(b"\t")?;
+            writer.write_all(info.genotype.as_bytes())?;
+            writer.write_all(b"\n")?;
         }
     }
 
     writer.flush()?;
 
     eprintln!(
-        "  Processed {} reads, {} with overlaps, {} total intersections",
-        read_count, reads_with_overlaps, intersection_count
+        "  Processed {read_count} reads, {reads_with_overlaps} with overlaps, {intersection_count} total intersections"
     );
 
     Ok(intersection_count)
@@ -319,7 +379,7 @@ pub fn intersect_bam_with_variants(
     bed_path: &str,
     out_path: &str,
 ) -> Result<usize> {
-    eprintln!("Building variant store from {}...", bed_path);
+    eprintln!("Building variant store from {bed_path}...");
     let store = build_variant_store(bed_path)?;
     eprintln!(
         "  {} chromosomes, {} total variants",
@@ -329,7 +389,7 @@ pub fn intersect_bam_with_variants(
 
     eprintln!("Intersecting reads with variants...");
     let count = intersect_bam_with_store(bam_path, &store, out_path)?;
-    eprintln!("  {} intersections found", count);
+    eprintln!("  {count} intersections found");
 
     Ok(count)
 }
@@ -371,47 +431,63 @@ pub struct VariantStoreMulti {
 /// ```
 pub fn build_variant_store_multi(bed_path: &str, num_samples: usize) -> Result<VariantStoreMulti> {
     let file = File::open(bed_path).context("Failed to open BED file")?;
-    let reader = BufReader::with_capacity(1024 * 1024, file);
+    let mut reader = BufReader::with_capacity(1024 * 1024, file);
 
     let mut variants: Vec<VariantInfoMulti> = Vec::new();
     let mut chrom_intervals: FxHashMap<String, Vec<IntervalNode<u32, u32>>> = FxHashMap::default();
+    let mut line = String::with_capacity(256 + num_samples * 6);
 
-    let expected_cols = 5 + num_samples; // chrom, start, stop, ref, alt, GT1, GT2, ...
+    while reader.read_line(&mut line)? > 0 {
+        let trimmed = line.strip_suffix('\n').unwrap_or(&line);
+        let trimmed = trimmed.strip_suffix('\r').unwrap_or(trimmed);
 
-    for line in reader.lines() {
-        let line = line?;
-
-        if line.starts_with('#') || line.trim().is_empty() {
+        if trimmed.starts_with('#') || trimmed.trim().is_empty() {
+            line.clear();
             continue;
         }
 
-        let fields: Vec<&str> = line.split('\t').collect();
-        if fields.len() < expected_cols {
+        let mut fields = trimmed.split('\t');
+        let (Some(chrom_str), Some(start_s), Some(stop_s), Some(ref_s), Some(alt_s)) = (
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+            fields.next(),
+        ) else {
+            line.clear();
             continue;
-        }
+        };
 
-        let chrom = fields[0].to_string();
-        let start = fields[1].parse::<u32>().context("Failed to parse start")?;
-        let stop = fields[2].parse::<u32>().context("Failed to parse stop")?;
-
-        // Collect sample genotypes
+        // Collect sample genotypes (skip line if fewer than num_samples genotype columns)
         let mut sample_genotypes = Vec::with_capacity(num_samples);
-        for i in 0..num_samples {
-            sample_genotypes.push(fields[5 + i].to_string());
+        for gt in fields.take(num_samples) {
+            sample_genotypes.push(gt.to_string());
         }
+        if sample_genotypes.len() < num_samples {
+            line.clear();
+            continue;
+        }
+
+        let start = start_s.parse::<u32>().context("Failed to parse start")?;
+        let stop = stop_s.parse::<u32>().context("Failed to parse stop")?;
 
         let idx = variants.len() as u32;
         variants.push(VariantInfoMulti {
-            chrom: chrom.clone(),
+            chrom: chrom_str.to_string(),
             start,
             stop,
-            ref_allele: fields[3].to_string(),
-            alt_allele: fields[4].to_string(),
+            ref_allele: ref_s.to_string(),
+            alt_allele: alt_s.to_string(),
             sample_genotypes,
         });
 
         let node = IntervalNode::new(start as i32, (stop - 1) as i32, idx);
-        chrom_intervals.entry(chrom).or_default().push(node);
+        if let Some(nodes) = chrom_intervals.get_mut(chrom_str) {
+            nodes.push(node);
+        } else {
+            chrom_intervals.insert(chrom_str.to_string(), vec![node]);
+        }
+        line.clear();
     }
 
     eprintln!(
@@ -463,24 +539,27 @@ pub fn intersect_bam_with_store_multi(
     let mut intersection_count = 0;
     let mut read_count = 0;
 
-    // Build chromosome name lookup
-    let mut tid_to_name: Vec<String> = Vec::new();
+    // Build chromosome name lookup and direct tid-indexed querent/tree table (O(1) per read).
+    let target_count = header.target_count() as usize;
+    let mut tid_to_name: Vec<String> = Vec::with_capacity(target_count);
+    let mut tid_querents: Vec<Option<(COITreeSortedQuerent<u32, u32>, &VariantTree)>> =
+        Vec::with_capacity(target_count);
     for tid in 0..header.target_count() {
         let name = std::str::from_utf8(header.tid2name(tid))
             .unwrap_or("unknown")
             .to_string();
+        let entry = store
+            .trees
+            .get(&name)
+            .map(|tree| (SortedQuerent::new(tree), tree));
         tid_to_name.push(name);
+        tid_querents.push(entry);
     }
-
-    // Create SortedQuerent for each chromosome
-    let mut querents: FxHashMap<String, COITreeSortedQuerent<u32, u32>> = store
-        .trees
-        .iter()
-        .map(|(k, v)| (k.clone(), SortedQuerent::new(v)))
-        .collect();
 
     // Use read() with pre-allocated Record instead of records() iterator for better performance
     let mut read = bam::Record::new();
+    let mut seen_indices: smallvec::SmallVec<[u32; 8]> = smallvec::SmallVec::new();
+    let mut int_buf = itoa::Buffer::new();
     while let Some(result) = bam.read(&mut read) {
         result?;
         read_count += 1;
@@ -488,56 +567,93 @@ pub fn intersect_bam_with_store_multi(
         if read.is_unmapped() || read.is_secondary() || read.is_supplementary() {
             continue;
         }
-
-        let tid = read.tid();
-        if tid < 0 || tid as usize >= tid_to_name.len() {
+        if read.is_paired() && (read.is_first_in_template() == read.is_last_in_template()) {
             continue;
         }
-        let chrom = &tid_to_name[tid as usize];
 
-        let querent = match querents.get_mut(chrom) {
-            Some(q) => q,
+        let tid = read.tid();
+        if tid < 0 || tid as usize >= tid_querents.len() {
+            continue;
+        }
+        let tid_idx = tid as usize;
+        let (querent, tree) = match tid_querents[tid_idx].as_mut() {
+            Some(entry) => entry,
             None => continue,
         };
 
+        let blocks = crate::cigar_utils::exon_ref_blocks(&read);
+        if blocks.is_empty() {
+            continue;
+        }
+
+        seen_indices.clear();
+        let (b0_start, b0_end) = blocks[0];
+        querent.query(b0_start, b0_end, |node| {
+            let idx = interval_index(node);
+            if !seen_indices.contains(&idx) {
+                seen_indices.push(idx);
+            }
+        });
+        if blocks.len() > 1 {
+            for &(bk_start, bk_end) in &blocks[1..] {
+                tree.query(bk_start, bk_end, |node| {
+                    let idx = interval_index(node);
+                    if !seen_indices.contains(&idx) {
+                        seen_indices.push(idx);
+                    }
+                });
+            }
+        }
+
+        if seen_indices.is_empty() {
+            continue;
+        }
+
+        let chrom_bytes = tid_to_name[tid_idx].as_bytes();
         let read_start = read.pos();
         let read_end = read.reference_end();
-        let mate = if read.is_first_in_template() { 1 } else { 2 };
-        let strand = if read.is_reverse() { '-' } else { '+' };
+        let mate_suffix: &[u8] = if !read.is_paired() || read.is_first_in_template() {
+            b"/1\t"
+        } else {
+            b"/2\t"
+        };
+        let strand_tab: &[u8] = if read.is_reverse() {
+            b"\t-\t"
+        } else {
+            b"\t+\t"
+        };
         let mapq = read.mapq();
         let read_name = String::from_utf8_lossy(read.qname());
+        let read_name_bytes = read_name.as_bytes();
 
-        querent.query(read_start as i32, read_end as i32 - 1, |node| {
-            let idx = interval_index(node) as usize;
-            let info = &store.variants[idx];
-
-            // Write base columns
-            write!(
-                writer,
-                "{}\t{}\t{}\t{}/{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-                chrom,
-                read_start,
-                read_end,
-                read_name,
-                mate,
-                mapq,
-                strand,
-                info.chrom,
-                info.start,
-                info.stop,
-                info.ref_allele,
-                info.alt_allele,
-            )
-            .ok();
-
-            // Write all sample genotypes
+        intersection_count += seen_indices.len();
+        for &idx in &seen_indices {
+            let info = &store.variants[idx as usize];
+            writer.write_all(chrom_bytes)?;
+            writer.write_all(b"\t")?;
+            writer.write_all(int_buf.format(read_start).as_bytes())?;
+            writer.write_all(b"\t")?;
+            writer.write_all(int_buf.format(read_end).as_bytes())?;
+            writer.write_all(b"\t")?;
+            writer.write_all(read_name_bytes)?;
+            writer.write_all(mate_suffix)?;
+            writer.write_all(int_buf.format(mapq).as_bytes())?;
+            writer.write_all(strand_tab)?;
+            writer.write_all(info.chrom.as_bytes())?;
+            writer.write_all(b"\t")?;
+            writer.write_all(int_buf.format(info.start).as_bytes())?;
+            writer.write_all(b"\t")?;
+            writer.write_all(int_buf.format(info.stop).as_bytes())?;
+            writer.write_all(b"\t")?;
+            writer.write_all(info.ref_allele.as_bytes())?;
+            writer.write_all(b"\t")?;
+            writer.write_all(info.alt_allele.as_bytes())?;
             for gt in &info.sample_genotypes {
-                write!(writer, "\t{}", gt).ok();
+                writer.write_all(b"\t")?;
+                writer.write_all(gt.as_bytes())?;
             }
-            writeln!(writer).ok();
-
-            intersection_count += 1;
-        });
+            writer.write_all(b"\n")?;
+        }
     }
 
     writer.flush()?;
@@ -557,10 +673,7 @@ pub fn intersect_bam_with_variants_multi(
     out_path: &str,
     num_samples: usize,
 ) -> Result<usize> {
-    eprintln!(
-        "Building multi-sample variant store from {} ({} samples)...",
-        bed_path, num_samples
-    );
+    eprintln!("Building multi-sample variant store from {bed_path} ({num_samples} samples)...");
     let store = build_variant_store_multi(bed_path, num_samples)?;
     eprintln!(
         "  {} chromosomes, {} total variants",
@@ -570,7 +683,7 @@ pub fn intersect_bam_with_variants_multi(
 
     eprintln!("Intersecting reads with variants (multi-sample)...");
     let count = intersect_bam_with_store_multi(bam_path, &store, out_path)?;
-    eprintln!("  {} intersections found", count);
+    eprintln!("  {count} intersections found");
 
     Ok(count)
 }

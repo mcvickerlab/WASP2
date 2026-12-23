@@ -197,6 +197,21 @@ class TestCyVCF2SourceQueries:
 class TestCyVCF2SourceBED:
     """Tests for BED export functionality."""
 
+    @pytest.mark.parametrize("include_indels", [False, True])
+    def test_common_export_options(self, sample_vcf_gz, tmp_path, include_indels):
+        """The common adapter's options must bind and produce usable BED rows."""
+        with CyVCF2Source(sample_vcf_gz) as source:
+            output = tmp_path / "export.bed"
+            source.to_bed(
+                output,
+                samples=["sample1"],
+                include_indels=include_indels,
+                max_indel_len=10,
+            )
+            rows = [line.split("\t") for line in output.read_text().splitlines()]
+            assert rows
+            assert all(len(row) == 6 for row in rows)
+
     def test_to_bed_basic(self, sample_vcf_gz, tmp_path):
         """Test basic BED export."""
         with CyVCF2Source(sample_vcf_gz) as source:

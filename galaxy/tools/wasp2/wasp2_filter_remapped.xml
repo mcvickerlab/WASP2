@@ -18,7 +18,7 @@
             to_remap.bam
             keep.bam
             --out_bam filtered.bam
-            $use_rust
+            --use-rust
             --threads \${GALAXY_SLOTS:-1}
             #if $advanced.same_locus_slop
                 --same-locus-slop $advanced.same_locus_slop
@@ -41,7 +41,6 @@
                label="keep BAM"
                help="Reads that did not overlap variants (from Make Reads)"/>
 
-        <expand macro="use_rust_param"/>
 
         <section name="advanced" title="Advanced Options" expanded="false">
             <param argument="--same-locus-slop" type="integer" value="0" min="0" max="10"
@@ -67,10 +66,19 @@
     </outputs>
 
     <tests>
-        <test expect_num_outputs="1">
-            <param name="remapped_bam" value="remapped.bam"/>
-            <param name="to_remap_bam" value="test.bam"/>
+        <test expect_num_outputs="3">
+            <param name="remapped_bam" value="mapping_remapped.bam"/>
+            <param name="to_remap_bam" value="mapping.bam"/>
             <param name="keep_bam" value="test.bam"/>
+            <section name="advanced">
+                <param name="output_keep_info" value="true"/>
+            </section>
+            <output name="kept_reads_list" ftype="txt">
+                <assert_contents>
+                    <has_n_lines n="1"/>
+                    <has_text text="pairR"/>
+                </assert_contents>
+            </output>
             <output name="filtered_bam" ftype="bam">
                 <assert_contents>
                     <has_size min="100"/>

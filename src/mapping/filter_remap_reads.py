@@ -23,18 +23,11 @@ def filt_remapped_reads(
     keep_read_file: str | None = None,
     threads: int = 1,
     same_locus_slop: int = 0,
+    is_paired: bool | None = None,
 ) -> None:
     """Filter remapped reads using WASP algorithm.
 
     Uses Rust acceleration.
-
-    Args:
-        to_remap_bam: Original BAM with reads to remap
-        remapped_bam: Remapped BAM with swapped alleles
-        filt_out_bam: Output filtered BAM
-        keep_read_file: Optional file to write kept read names
-        threads: Number of threads for BAM I/O
-        same_locus_slop: Tolerance (bp) for same locus test (for indels)
     """
     filter_bam_wasp(
         to_remap_bam,
@@ -43,6 +36,7 @@ def filt_remapped_reads(
         keep_read_file=keep_read_file,
         threads=threads,
         same_locus_slop=same_locus_slop,
+        is_paired=is_paired,
     )
 
 
@@ -61,13 +55,19 @@ def merge_filt_bam(keep_bam: str, remapped_filt_bam: str, out_bam: str, threads:
     start_time = timeit.default_timer()
 
     # Merge using samtools (faster than pysam, inputs are already sorted)
-    subprocess.run(
-        ["samtools", "merge", "-@", str(threads), "-f", out_bam, keep_bam, remapped_filt_bam],
-        check=True,
-    )
-    logger.info("Merged BAM in %.2f seconds", timeit.default_timer() - start_time)
+    try:
+        subprocess.run(
+            ["samtools", "merge", "-@", str(threads), "-f", out_bam, keep_bam, remapped_filt_bam],
+            check=True,
+        )
+        logger.info("Merged BAM in %.2f seconds", timeit.default_timer() - start_time)
 
-    # Index the merged BAM (no sort needed - inputs were already sorted)
-    start_index = timeit.default_timer()
-    subprocess.run(["samtools", "index", "-@", str(threads), out_bam], check=True)
-    logger.info("Indexed BAM in %.2f seconds", timeit.default_timer() - start_index)
+        # Index the merged BAM (no sort needed - inputs were already sorted)
+        start_index = timeit.default_timer()
+        subprocess.run(["samtools", "index", "-@", str(threads), out_bam], check=True)
+        logger.info("Indexed BAM in %.2f seconds", timeit.default_timer() - start_index)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(
+            "samtools is required for BAM sorting/indexing/merging but was not found on PATH. "
+            "Install samtools (e.g., `mamba install -c bioconda samtools`)."
+        ) from exc

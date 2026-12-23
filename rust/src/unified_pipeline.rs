@@ -14,12 +14,11 @@
 //! - Total: ~1.3GB
 
 use anyhow::{Context, Result};
-use coitrees::{COITreeSortedQuerent, GenericInterval, SortedQuerent};
+use coitrees::{COITreeSortedQuerent, GenericInterval, IntervalTree, SortedQuerent};
 use crossbeam_channel::{bounded, Receiver, Sender};
 use flate2::Compression;
 use gzp::{deflate::Gzip, ZBuilder};
 use itoa::Buffer as ItoaBuffer;
-use rust_htslib::bam::ext::BamRecordExtensions;
 use rust_htslib::{bam, bam::Read as BamRead};
 use rustc_hash::FxHashMap;
 use smallvec::SmallVec;
@@ -39,10 +38,11 @@ fn interval_index(interval: &impl GenericInterval<u32>) -> u32 {
 use crate::bam_intersect::{build_variant_store, VariantStore};
 use crate::bam_remapper::{
     apply_trim_combination, calculate_indel_delta, classify_variant_location,
-    generate_haplotype_seqs_view_with_buffers, generate_trim_combinations, IndelConfig,
-    RemapConfig, VariantLocation, VariantSpanView,
+    generate_haplotype_seqs_view_with_buffers, generate_trim_combinations,
+    genotype_to_alleles_view, IndelConfig, RemapConfig, VariantLocation, VariantSpanView,
 };
 use crate::seq_decode::{copy_qual_into, decode_seq_into};
+use crate::snv_phase::{self, Call, Enumeration};
 
 type Overlaps = SmallVec<[(u32, u32, u32); 4]>;
 
@@ -137,6 +137,7 @@ pub struct UnifiedStats {
     /// Pairs skipped because minimum-position variant is in intron/deletion
     /// This matches baseline behavior where such pairs are discarded
     pub pairs_skipped_unmappable: usize,
+    pub dropped_exceeded_max_seqs: usize,
     /// Pairs where haplotype generation failed (should be rare)
     pub pairs_haplotype_failed: usize,
     /// Orphan reads (mate not found)
@@ -169,6 +170,8 @@ impl UnifiedStats {
             haplotypes_written: self.haplotypes_written + other.haplotypes_written,
             pairs_kept: self.pairs_kept + other.pairs_kept,
             pairs_keep_no_flip: self.pairs_keep_no_flip + other.pairs_keep_no_flip,
+            dropped_exceeded_max_seqs: self.dropped_exceeded_max_seqs
+                + other.dropped_exceeded_max_seqs,
             pairs_skipped_unmappable: self.pairs_skipped_unmappable
                 + other.pairs_skipped_unmappable,
             pairs_haplotype_failed: self.pairs_haplotype_failed + other.pairs_haplotype_failed,
@@ -236,6 +239,7 @@ pub enum ProcessPairResult {
     KeepAsIs,
     /// Pair is unmappable (variant in intron/deletion) - discard
     Unmappable,
+    ExceededMaxSeqs,
 }
 
 // ============================================================================
@@ -311,11 +315,16 @@ fn expected_start_upstream_only(
 fn build_querents_by_tid<'a>(
     header: &bam::HeaderView,
     trees: &'a FxHashMap<String, coitrees::COITree<u32, u32>>,
-) -> Vec<Option<COITreeSortedQuerent<'a, u32, u32>>> {
+) -> Vec<
+    Option<(
+        &'a coitrees::COITree<u32, u32>,
+        COITreeSortedQuerent<'a, u32, u32>,
+    )>,
+> {
     (0..header.target_count())
         .map(|tid| {
             let name = std::str::from_utf8(header.tid2name(tid)).unwrap_or("unknown");
-            trees.get(name).map(SortedQuerent::new)
+            trees.get(name).map(|t| (t, SortedQuerent::new(t)))
         })
         .collect()
 }
@@ -374,7 +383,10 @@ struct BufferedMate {
 /// - Found: All overlapping variants (baseline traversal order)
 fn check_overlaps(
     read: &bam::Record,
-    querents_by_tid: &mut [Option<COITreeSortedQuerent<'_, u32, u32>>],
+    querents_by_tid: &mut [Option<(
+        &coitrees::COITree<u32, u32>,
+        COITreeSortedQuerent<'_, u32, u32>,
+    )>],
     store: &VariantStore,
 ) -> CheckOverlapResult {
     let tid = read.tid();
@@ -382,23 +394,38 @@ fn check_overlaps(
         return CheckOverlapResult::NoOverlaps;
     }
 
-    let querent = match querents_by_tid
+    let (tree, querent) = match querents_by_tid
         .get_mut(tid as usize)
         .and_then(|q| q.as_mut())
     {
-        Some(q) => q,
+        Some(pair) => pair,
         None => return CheckOverlapResult::NoOverlaps,
     };
 
-    let read_start = read.pos() as i32;
-    let read_end = read.reference_end() as i32 - 1;
+    let blocks = crate::cigar_utils::exon_ref_blocks(read);
+    if blocks.is_empty() {
+        return CheckOverlapResult::NoOverlaps;
+    }
 
     let mut overlapping: Overlaps = SmallVec::new();
-    querent.query(read_start, read_end, |node| {
+    let (b0_start, b0_end) = blocks[0];
+    querent.query(b0_start, b0_end, |node| {
         let variant_idx = interval_index(node);
         let variant = &store.variants[variant_idx as usize];
         overlapping.push((variant_idx, variant.start, variant.stop));
     });
+
+    if blocks.len() > 1 {
+        for &(bk_start, bk_end) in &blocks[1..] {
+            tree.query(bk_start, bk_end, |node| {
+                let variant_idx = interval_index(node);
+                if !overlapping.iter().any(|&(idx, _, _)| idx == variant_idx) {
+                    let variant = &store.variants[variant_idx as usize];
+                    overlapping.push((variant_idx, variant.start, variant.stop));
+                }
+            });
+        }
+    }
 
     if overlapping.is_empty() {
         return CheckOverlapResult::NoOverlaps;
@@ -449,23 +476,6 @@ fn increment_overlap_stats(stats: &mut UnifiedStats, mask: u8) {
     }
 }
 
-/// Convert phased genotype to haplotype alleles (borrowed).
-///
-/// Supports both 0/1 indexing (ref/alt) and direct allele strings.
-fn genotype_to_alleles_view<'a>(
-    genotype: &'a str,
-    ref_allele: &'a str,
-    alt_allele: &'a str,
-) -> Option<(&'a str, &'a str)> {
-    let (left, right) = genotype.split_once('|')?;
-    let to_allele = |s: &'a str| match s {
-        "0" => ref_allele,
-        "1" => alt_allele,
-        _ => s,
-    };
-    Some((to_allele(left), to_allele(right)))
-}
-
 /// Generate haplotype sequences for a read with variants
 ///
 /// FIX: Process ALL overlapping variants (not just first) to match Python DEV behavior.
@@ -501,8 +511,14 @@ fn generate_haplotypes_for_read(
 
     for (variant_idx, _, _) in overlaps {
         let variant = &store.variants[*variant_idx as usize];
-        let (hap1, hap2) =
-            genotype_to_alleles_view(&variant.genotype, &variant.ref_allele, &variant.alt_allele)?;
+        let call = Call::parse(
+            variant.start,
+            &variant.genotype,
+            &variant.ref_allele,
+            &variant.alt_allele,
+        )
+        .ok()?;
+        let (hap1, hap2) = (call.first, call.second);
         spans.push(VariantSpanView {
             vcf_start: variant.start,
             vcf_stop: variant.stop,
@@ -515,6 +531,7 @@ fn generate_haplotypes_for_read(
     let remap_config = RemapConfig {
         max_seqs,
         is_phased: true,
+        ..RemapConfig::default()
     };
 
     match generate_haplotype_seqs_view_with_buffers(
@@ -557,30 +574,64 @@ fn process_pair(
     let r1_original = r1_scratch.seq.as_slice();
     let r2_original = r2_scratch.seq.as_slice();
 
-    // Generate haplotypes for each read independently
-    // Returns None if read has variants but ALL are unmappable
-    // Returns exactly 2 haplotypes: either (orig, orig) for no variants, or (hap1, hap2) for variants
-    let r1_haps = match generate_haplotypes_for_read(
-        read1,
-        r1_overlaps,
-        store,
-        config.max_seqs,
-        &r1_scratch.seq,
-        &r1_scratch.qual,
-    ) {
-        Some(h) => h,
-        None => return ProcessPairResult::Unmappable,
+    let tagged = r1_overlaps
+        .iter()
+        .chain(r2_overlaps)
+        .any(|(idx, _, _)| store.variants[*idx as usize].genotype.contains(['/', '@']));
+    let parse = |overlaps: &[(u32, u32, u32)]| -> Result<Vec<Call<'_>>> {
+        overlaps
+            .iter()
+            .map(|(idx, _, _)| {
+                let v = &store.variants[*idx as usize];
+                Call::parse(v.start, &v.genotype, &v.ref_allele, &v.alt_allele)
+            })
+            .collect()
     };
-    let r2_haps = match generate_haplotypes_for_read(
-        read2,
-        r2_overlaps,
-        store,
-        config.max_seqs,
-        &r2_scratch.seq,
-        &r2_scratch.qual,
-    ) {
-        Some(h) => h,
-        None => return ProcessPairResult::Unmappable,
+    let mixed = if tagged {
+        let (Ok(first), Ok(second)) = (parse(r1_overlaps), parse(r2_overlaps)) else {
+            return ProcessPairResult::Unmappable;
+        };
+        let mut union = first.iter().chain(&second);
+        let group = union.next().map(|c| c.group);
+        if union.any(|c| Some(c.group) != group) {
+            Some((first, second))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let (r1_haps, r2_haps) = if let Some((first, second)) = mixed {
+        match snv_phase::enumerate(&[(read1, &first), (read2, &second)], config.max_seqs) {
+            Ok(Enumeration::Copies([r1, r2])) => (r1, r2),
+            Ok(Enumeration::ExceededLimit) => return ProcessPairResult::ExceededMaxSeqs,
+            _ => return ProcessPairResult::Unmappable,
+        }
+    } else {
+        let r1_haps = match generate_haplotypes_for_read(
+            read1,
+            r1_overlaps,
+            store,
+            config.max_seqs,
+            &r1_scratch.seq,
+            &r1_scratch.qual,
+        ) {
+            Some(h) => h,
+            None => return ProcessPairResult::Unmappable,
+        };
+        let r2_haps = match generate_haplotypes_for_read(
+            read2,
+            r2_overlaps,
+            store,
+            config.max_seqs,
+            &r2_scratch.seq,
+            &r2_scratch.qual,
+        ) {
+            Some(h) => h,
+            None => return ProcessPairResult::Unmappable,
+        };
+
+        (r1_haps, r2_haps)
     };
 
     let r1_pos = read1.pos() as u32;
@@ -598,6 +649,9 @@ fn process_pair(
     }
 
     let total_seqs = changed_pairs.len();
+    if total_seqs > config.max_seqs {
+        return ProcessPairResult::ExceededMaxSeqs;
+    }
     if total_seqs == 0 {
         // No sequence changes needed - the read already has reference alleles
         // This is NOT an error - the read should be KEPT, just not remapped
@@ -657,8 +711,7 @@ fn process_pair(
         // Invariant: total_seqs > 0 guarantees at least one output.
         // If violated, log and fall back rather than propagate empty NeedsRemap.
         eprintln!(
-            "[WARN] process_pair: outputs empty despite total_seqs={}; treating as KeepAsIs",
-            total_seqs
+            "[WARN] process_pair: outputs empty despite total_seqs={total_seqs}; treating as KeepAsIs"
         );
         return ProcessPairResult::KeepAsIs;
     }
@@ -1083,7 +1136,7 @@ pub fn unified_make_reads(
 
     // Phase 1: Build variant store
     let t0 = Instant::now();
-    eprintln!("Building variant store from {}...", bed_path);
+    eprintln!("Building variant store from {bed_path}...");
     let store = build_variant_store(bed_path)?;
     stats.tree_build_ms = t0.elapsed().as_millis() as u64;
     eprintln!(
@@ -1104,7 +1157,7 @@ pub fn unified_make_reads(
     // Spawn writer thread (with optional compression)
     let r1_owned = r1_path.to_string();
     let r2_owned = r2_path.to_string();
-    let sidecar_owned = format!("{}.expected_positions.tsv", r1_owned);
+    let sidecar_owned = format!("{r1_owned}.expected_positions.tsv");
     let compression_threads = config.compression_threads;
     let compress = config.compress_output;
     let writer_handle = thread::spawn(move || {
@@ -1156,6 +1209,8 @@ pub fn unified_make_reads(
     // Pair buffer: read_name -> first-seen mate
     let mut pair_buffer: FxHashMap<Vec<u8>, BufferedMate> = FxHashMap::default();
     pair_buffer.reserve(config.pair_buffer_reserve);
+    let mut corrupt_qnames: rustc_hash::FxHashSet<Vec<u8>> = rustc_hash::FxHashSet::default();
+    let mut completed_qnames: rustc_hash::FxHashSet<Vec<u8>> = rustc_hash::FxHashSet::default();
 
     // Pre-allocate a single record for reading - avoids per-read allocation
     let mut record = bam::Record::new();
@@ -1181,13 +1236,20 @@ pub fn unified_make_reads(
                 if record.is_unmapped() || record.is_secondary() || record.is_supplementary() {
                     continue;
                 }
-                // Also check proper_pair like bam_remapper.rs:374 does
-                if !record.is_proper_pair() {
+                // Enforce proper paired records with exactly one of R1/R2 mate bits set
+                if !record.is_paired()
+                    || !record.is_proper_pair()
+                    || (record.is_first_in_template() == record.is_last_in_template())
+                {
                     continue;
                 }
 
                 // Try to complete a pair without allocating the qname
                 let qname = record.qname();
+                if corrupt_qnames.contains(qname) || completed_qnames.contains(qname) {
+                    corrupt_qnames.insert(qname.to_vec());
+                    continue;
+                }
                 let record_variants = if enable_timing {
                     let t_overlap = Instant::now();
                     let v = match check_overlaps(&record, &mut querents_by_tid, &store) {
@@ -1204,6 +1266,11 @@ pub fn unified_make_reads(
                 };
 
                 if let Some(mate) = pair_buffer.remove(qname) {
+                    if record.is_first_in_template() == mate.record.is_first_in_template() {
+                        corrupt_qnames.insert(qname.to_vec());
+                        continue;
+                    }
+                    completed_qnames.insert(qname.to_vec());
                     // Pair complete - process it
                     stats.pairs_processed += 1;
 
@@ -1276,6 +1343,9 @@ pub fn unified_make_reads(
                                         writer.write_all(b"\n").ok();
                                     }
                                 }
+                                ProcessPairResult::ExceededMaxSeqs => {
+                                    stats.dropped_exceeded_max_seqs += 1
+                                }
                                 ProcessPairResult::Unmappable => {
                                     stats.pairs_skipped_unmappable += 1;
                                 }
@@ -1323,6 +1393,9 @@ pub fn unified_make_reads(
                                         writer.write_all(r1.qname()).ok();
                                         writer.write_all(b"\n").ok();
                                     }
+                                }
+                                ProcessPairResult::ExceededMaxSeqs => {
+                                    stats.dropped_exceeded_max_seqs += 1
                                 }
                                 ProcessPairResult::Unmappable => {
                                     // Variant in intron/deletion - discard this pair
@@ -1493,6 +1566,8 @@ fn process_chromosome(
     // Per-chromosome pair buffer
     let mut pair_buffer: FxHashMap<Vec<u8>, BufferedMate> = FxHashMap::default();
     pair_buffer.reserve(100_000); // Smaller per-chromosome
+    let mut corrupt_qnames: rustc_hash::FxHashSet<Vec<u8>> = rustc_hash::FxHashSet::default();
+    let mut completed_qnames: rustc_hash::FxHashSet<Vec<u8>> = rustc_hash::FxHashSet::default();
 
     // Pre-allocated record for reading
     let mut record = bam::Record::new();
@@ -1508,12 +1583,19 @@ fn process_chromosome(
                 if record.is_unmapped() || record.is_secondary() || record.is_supplementary() {
                     continue;
                 }
-                if !record.is_proper_pair() {
+                if !record.is_paired()
+                    || !record.is_proper_pair()
+                    || (record.is_first_in_template() == record.is_last_in_template())
+                {
                     continue;
                 }
 
                 // Try to complete a pair without allocating the qname
                 let qname = record.qname();
+                if corrupt_qnames.contains(qname) || completed_qnames.contains(qname) {
+                    corrupt_qnames.insert(qname.to_vec());
+                    continue;
+                }
                 let record_variants = if enable_timing {
                     let t_overlap = Instant::now();
                     let v = match check_overlaps(&record, &mut querents_by_tid, store) {
@@ -1530,6 +1612,11 @@ fn process_chromosome(
                 };
 
                 if let Some(mate) = pair_buffer.remove(qname) {
+                    if record.is_first_in_template() == mate.record.is_first_in_template() {
+                        corrupt_qnames.insert(qname.to_vec());
+                        continue;
+                    }
+                    completed_qnames.insert(qname.to_vec());
                     // Pair complete
                     stats.pairs_processed += 1;
 
@@ -1586,6 +1673,9 @@ fn process_chromosome(
                                 ProcessPairResult::KeepAsIs => {
                                     stats.pairs_keep_no_flip += 1;
                                 }
+                                ProcessPairResult::ExceededMaxSeqs => {
+                                    stats.dropped_exceeded_max_seqs += 1
+                                }
                                 ProcessPairResult::Unmappable => {
                                     stats.pairs_skipped_unmappable += 1;
                                 }
@@ -1624,6 +1714,9 @@ fn process_chromosome(
                                 ProcessPairResult::KeepAsIs => {
                                     // Pair overlaps variants but no sequence change needed
                                     stats.pairs_keep_no_flip += 1;
+                                }
+                                ProcessPairResult::ExceededMaxSeqs => {
+                                    stats.dropped_exceeded_max_seqs += 1
                                 }
                                 ProcessPairResult::Unmappable => {
                                     stats.pairs_skipped_unmappable += 1;
@@ -1684,12 +1777,9 @@ pub fn unified_make_reads_parallel(
     let enable_timing = std::env::var_os("WASP2_TIMING").is_some();
 
     // Check BAM index exists - fall back to sequential if not
-    let bai_path = format!("{}.bai", bam_path);
+    let bai_path = format!("{bam_path}.bai");
     if !std::path::Path::new(&bai_path).exists() {
-        eprintln!(
-            "BAM index not found ({}), falling back to sequential processing",
-            bai_path
-        );
+        eprintln!("BAM index not found ({bai_path}), falling back to sequential processing");
         return unified_make_reads(bam_path, bed_path, r1_path, r2_path, config);
     }
 
@@ -1702,7 +1792,7 @@ pub fn unified_make_reads_parallel(
 
     // Phase 1: Build variant store (shared, read-only)
     let t0 = Instant::now();
-    eprintln!("Building variant store from {}...", bed_path);
+    eprintln!("Building variant store from {bed_path}...");
     let store = Arc::new(build_variant_store(bed_path)?);
     let tree_build_ms = t0.elapsed().as_millis() as u64;
     eprintln!(
@@ -1735,7 +1825,7 @@ pub fn unified_make_reads_parallel(
 
     let r1_owned = r1_path.to_string();
     let r2_owned = r2_path.to_string();
-    let sidecar_owned = format!("{}.expected_positions.tsv", r1_owned);
+    let sidecar_owned = format!("{r1_owned}.expected_positions.tsv");
     let compression_threads = config.compression_threads;
     let compress = config.compress_output;
     let writer_handle = thread::spawn(move || {
@@ -1784,7 +1874,7 @@ pub fn unified_make_reads_parallel(
                 final_stats = final_stats.merge(stats);
             }
             Err(e) => {
-                eprintln!("Warning: Chromosome processing failed: {}", e);
+                eprintln!("Warning: Chromosome processing failed: {e}");
             }
         }
     }

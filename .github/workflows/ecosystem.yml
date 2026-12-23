@@ -1,6 +1,12 @@
 name: Ecosystem
 
 on:
+  workflow_call:
+    inputs:
+      source_ref:
+        description: Immutable source commit for non-publishing maintenance
+        required: true
+        type: string
   push:
     branches: [master, dev]
   pull_request:
@@ -8,7 +14,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ecosystem-${{ github.ref }}-${{ inputs.source_ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -20,21 +26,22 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405  # v6
+          ref: ${{ inputs.source_ref || github.sha }}
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
         with:
           python-version: "3.12"
       - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7  # stable
-      - uses: astral-sh/setup-uv@7eb50e6e20e1e2009087999ba91242e80253875f  # v7
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884  # v10.3.0
       - name: Install build and Galaxy dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y libhts-dev libbz2-dev liblzma-dev zlib1g-dev libssl-dev pkg-config libclang-dev samtools bcftools bedtools
           uv venv .venv
           source .venv/bin/activate
-          uv pip install "maturin==1.14.1" "planemo==0.75.44"
+          uv pip install "maturin==1.14.1" "planemo==0.75.44" "galaxy-tool-util==26.0.1" "galaxy-tool-util-models==26.0.1"
           maturin develop --release
       - name: Lint Galaxy wrappers
         run: |
@@ -46,9 +53,9 @@ jobs:
           planemo test galaxy/tools/wasp2 --no_dependency_resolution --test_output_json galaxy-test-results.json
       - name: Upload Galaxy results
         if: always()
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: galaxy-test-results
+          name: galaxy-test-results-${{ inputs.source_ref || github.sha }}
           path: galaxy-test-results.json
           if-no-files-found: warn
 
@@ -64,35 +71,115 @@ jobs:
       run:
         working-directory: pipelines/${{ matrix.pipeline }}
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd  # v6.0.2
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           persist-credentials: false
-      - uses: nf-core/setup-nextflow@6c2e22b4d901f0c42ca66c5069f8026df026d165  # v2
+          ref: ${{ inputs.source_ref || github.sha }}
+      - uses: nf-core/setup-nextflow@893c28b667aedeba26e37f296d260ccc5bc4d914  # v3.0.1
         with:
           version: "24.10.4"
-      - uses: nf-core/setup-nf-test@f2db585128ae681918440f6c074dededeceadce1  # v1
+      - uses: nf-core/setup-nf-test@4069fbbaabe94c08faba4ad261bfa88225ba133f  # v2.1.0
         with:
           version: "0.9.2"
+      - name: Set up Python for single-cell H5AD stubs
+        if: matrix.pipeline == 'nf-scatac'
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: "3.11"
+      - name: Install single-cell stub dependencies
+        if: matrix.pipeline == 'nf-scatac'
+        run: python -m pip install "pandas>=1.5,<3.0" "scipy>=1.13.1" "anndata>=0.8,<0.12"
       - name: Run pipeline compatibility test
-        run: nf-test test tests/main.nf.test --tag ci_stub --profile=test_stub --ci --tap=ci-stub.tap --verbose
+        run: |
+          test_file=tests/main.nf.test
+          if [ "${{ matrix.pipeline }}" = "nf-scatac" ]; then
+            test_file=tests/pipeline.nf.test
+          fi
+          nf-test test "$test_file" --tag ci_stub --profile=test_stub --ci --tap=ci-stub.tap --verbose
       - name: Upload nf-test result
         if: always()
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f  # v6
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
         with:
-          name: nf-test-${{ matrix.pipeline }}
+          name: nf-test-${{ matrix.pipeline }}-${{ inputs.source_ref || github.sha }}
           path: pipelines/${{ matrix.pipeline }}/ci-stub.tap
+          if-no-files-found: warn
+
+  nextflow-native:
+    name: Nextflow native process regressions
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.source_ref || github.sha }}
+      - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: "3.11"
+      - uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7  # stable
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884  # v10.3.0
+      - uses: nf-core/setup-nextflow@893c28b667aedeba26e37f296d260ccc5bc4d914  # v3.0.1
+        with:
+          version: "24.10.4"
+      - uses: nf-core/setup-nf-test@4069fbbaabe94c08faba4ad261bfa88225ba133f  # v2.1.0
+        with:
+          version: "0.9.2"
+      - name: Build matching native software
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libhts-dev libbz2-dev liblzma-dev zlib1g-dev libssl-dev pkg-config libclang-dev
+          uv venv .venv
+          source .venv/bin/activate
+          uv pip install "maturin==1.14.1"
+          maturin develop --release --uv
+      - name: Run actual analysis and coverage regressions
+        run: |
+          source .venv/bin/activate
+          cat > "$RUNNER_TEMP/nf-native.config" <<EOF
+          config {
+              testsDir "$GITHUB_WORKSPACE"
+              workDir "$RUNNER_TEMP/nf-native-work"
+              configFile "$RUNNER_TEMP/nextflow-native.config"
+          }
+          EOF
+          cat > "$RUNNER_TEMP/nextflow-native.config" <<'EOF'
+          docker.enabled = false
+          singularity.enabled = false
+          conda.enabled = false
+          process.executor = 'local'
+          process.cpus = 1
+          process.memory = '1.GB'
+          params.min_count = 0
+          params.pseudocount = 0
+          params.min_cells_per_snp = 1
+          EOF
+          nf-test test -c "$RUNNER_TEMP/nf-native.config" --ci --tag correctness_regression --tap=native-process.tap \
+              pipelines/nf-atacseq/tests/modules/local/wasp2_find_imbalance.nf.test \
+              pipelines/nf-rnaseq/tests/modules/local/wasp2_analyze_imbalance.nf.test \
+              pipelines/nf-modules/modules/wasp2/analyze/tests/main.nf.test \
+              pipelines/nf-modules/modules/wasp2/analyze_imbalance/tests/main.nf.test \
+              pipelines/nf-scatac/tests/modules/local/scatac_pseudobulk.nf.test \
+              pipelines/nf-scatac/tests/subworkflows/wasp_allelic_sc.nf.test
+      - name: Upload native process results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: nf-test-native-processes-${{ inputs.source_ref || github.sha }}
+          path: native-process.tap
           if-no-files-found: warn
 
   required:
     name: Required / Ecosystem
     if: always()
-    needs: [galaxy, nextflow]
+    needs: [galaxy, nextflow, nextflow-native]
     runs-on: ubuntu-latest
     steps:
       - name: Verify ecosystem jobs
         env:
           GALAXY_RESULT: ${{ needs.galaxy.result }}
           NEXTFLOW_RESULT: ${{ needs.nextflow.result }}
+          NATIVE_RESULT: ${{ needs.nextflow-native.result }}
         run: |
           test "$GALAXY_RESULT" = success
           test "$NEXTFLOW_RESULT" = success
+          test "$NATIVE_RESULT" = success

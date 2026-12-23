@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-import logging
 import re
 from pathlib import Path
+
+from wasp2.contigs import validate_bam_contigs_against_bed
 
 from .count_alleles_sc import make_count_matrix
 
@@ -51,19 +52,19 @@ class WaspCountSC:
         self.feature_file = feature_file
         self.use_region_names = use_region_names
 
-        # Make sure samples turned into str list
-        # Ideally single sample for single cell
-        normalized_samples: list[str] | None
-        if isinstance(samples, str):
-            # Check if sample file or comma delim string
-            if Path(samples).is_file():
-                with open(samples) as sample_file:
-                    normalized_samples = [l.strip() for l in sample_file]
-            else:
-                normalized_samples = [s.strip() for s in samples.split(",")]
-        else:
-            normalized_samples = samples
-        self.samples: list[str] | None = normalized_samples
+        # Typer supplies repeated options as a list; normalize each value equally.
+        normalized_samples: list[str] | None = None
+        if samples is not None:
+            normalized_samples = []
+            for value in [samples] if isinstance(samples, str) else samples:
+                entries = Path(value).read_text().splitlines() if Path(value).is_file() else [value]
+                normalized_samples.extend(
+                    sample.strip()
+                    for entry in entries
+                    for sample in entry.split(",")
+                    if sample.strip()
+                )
+        self.samples = normalized_samples
 
         # parse output?
         self.out_file: str = (
@@ -117,6 +118,9 @@ def run_count_variants_sc(
     out_file: str | None = None,
     temp_loc: str | None = None,
     biallelic_only: bool = True,
+    variants_mode: str = "snv",
+    include_indels: bool = False,
+    max_indel_len: int = 20,
 ) -> None:
     """Run single-cell ATAC variant counting pipeline.
 
@@ -144,6 +148,16 @@ def run_count_variants_sc(
     None
         Results are written to out_file as AnnData.
     """
+    if not biallelic_only:
+        raise ValueError("Single-cell counting requires biallelic variants")
+
+    effective_mode = variants_mode.strip().lower()
+    if effective_mode not in ("snv", "indel", "joint"):
+        raise ValueError(f"Unsupported single-cell variants_mode: {variants_mode!r}")
+    if include_indels and effective_mode == "snv":
+        effective_mode = "joint"
+    effective_include_indels = effective_mode in ("indel", "joint")
+
     # Stores file names
     count_files = WaspCountSC(
         bam_file,
@@ -162,8 +176,17 @@ def run_count_variants_sc(
         out_bed=count_files.vcf_bed,
         samples=count_files.samples,
         include_gt=True,
+        include_indels=effective_include_indels,
+        max_indel_len=max_indel_len,
         biallelic_only=biallelic_only,
     )
+
+    if Path(count_files.bam_file).is_file() and Path(count_files.vcf_bed).is_file():
+        validate_bam_contigs_against_bed(
+            count_files.bam_file,
+            count_files.vcf_bed,
+            right_label=f"variants ({Path(count_files.variant_file).name})",
+        )
 
     # Optional feature/region file. When provided, intersect variants with the
     # feature regions (bedtools intersect -a vcf_bed -b feature_file -wb), which
@@ -178,25 +201,38 @@ def run_count_variants_sc(
             out_file=count_files.intersect_file,
         )
 
+    if Path(count_files.intersect_file).stat().st_size == 0:
+        raise ValueError(
+            "No variants survived selection/intersection; no count matrix was written."
+        )
+
     df = parse_intersect_region_new(
         intersect_file=count_files.intersect_file,
         samples=count_files.samples,
         use_region_names=use_region_names,
         region_col=None,
     )
+    if effective_mode == "indel" and not df.is_empty():
+        import polars as pl
 
-    # Guard: if no variants survived intersection, warn and write empty output
-    if df.is_empty():
-        logging.getLogger(__name__).warning(
-            "No variants found after intersection — writing empty output file."
+        df = df.filter(
+            (pl.col("ref").cast(pl.Utf8).str.len_bytes() != 1)
+            | (pl.col("alt").cast(pl.Utf8).str.len_bytes() != 1)
         )
-        import anndata as ad
 
-        ad.AnnData().write_h5ad(count_files.out_file)
-        return
+    # An untyped empty AnnData cannot satisfy the downstream analysis contract.
+    if df.is_empty():
+        raise ValueError(
+            "No variants survived selection/intersection; no count matrix was written."
+        )
 
     with open(count_files.barcode_file) as file:
-        bc_dict = {line.rstrip(): i for i, line in enumerate(file)}
+        barcodes = [line.strip() for line in file]
+    if not barcodes or any(not barcode for barcode in barcodes):
+        raise ValueError("Barcode whitelist must contain nonempty barcode lines")
+    if len(set(barcodes)) != len(barcodes):
+        raise ValueError("Barcode whitelist contains duplicate barcodes")
+    bc_dict = {barcode: i for i, barcode in enumerate(barcodes)}
 
     # Generate Output
     adata = make_count_matrix(

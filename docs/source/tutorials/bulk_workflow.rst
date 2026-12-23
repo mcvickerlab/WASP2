@@ -1,172 +1,336 @@
 Bulk Workflow (RNA-seq / ATAC-seq)
-===================================
+==================================
 
-End-to-end walkthrough of WASP2 on bulk sequencing data: WASP mapping filter,
-allele counting at regions, and the beta-binomial LRT for allelic imbalance.
-The same pipeline works for RNA-seq at genes (GTF) and ATAC-seq at peaks
-(BED); data-type differences are called out where they matter.
+End-to-end walkthrough of WASP2 on bulk sequencing data: WASP mapping bias
+correction, allele counting at regions, and beta-binomial likelihood-ratio
+testing (LRT) for allelic imbalance. The same workflow applies to RNA-seq at
+genes (GTF/GFF3) and ATAC-seq or ChIP-seq at peaks (BED/narrowPeak/broadPeak);
+this tutorial covers both the fast **SNV-only workflow** and the **unified
+SNV + Indel workflow** (``--variants joint``).
 
-Inputs:
+.. contents:: Contents
+   :local:
+   :depth: 2
 
-- Aligned BAM (coordinate-sorted, indexed)
-- VCF with the donor's heterozygous variants (phased for RNA-seq haplotypes)
-- Region file: GTF/GFF for RNA-seq genes, BED for ATAC-seq peaks
+Prerequisites and Inputs
+------------------------
 
-Step 1 — WASP mapping filter
-----------------------------
+- Coordinate-sorted, indexed BAM file (``sample.bam`` + ``sample.bam.bai``)
+- Indexed donor variant file (``variants.vcf.gz``, BCF, or PGEN) with
+  heterozygous genotypes (phased ``0|1`` / ``1|0`` recommended for multi-variant
+  regions and required for ``--phased`` inference)
+- Region annotation file: GTF/GFF3 for RNA-seq genes or BED/MACS2 peak file for
+  ATAC-seq/ChIP-seq
+- For unified SNV + Indel mode (``--variants joint``):
 
-Reference alleles map more easily than alternate alleles, biasing ref counts
-upward. The WASP remap-and-filter step removes reads whose mapping position
-depends on which allele they carry. The test is "would this read map to the
-same location if we swapped ref↔alt at the SNP?" — only reads that do are
-kept. After filtering,
+  - Indexed reference FASTA (``genome.fa`` + ``genome.fa.fai``)
+  - Optional GRCh38 ALT projection file (``genome.fa.alt``), auto-discovered
+    when located alongside ``genome.fa``
+  - Original paired-end FASTQ files (``reads_r1.fq.gz``, ``reads_r2.fq.gz``),
+    or ``--bam-unclipped-fallback`` if raw FASTQs are unavailable
+
+.. tip::
+
+   WASP2 internally enforces primary-only alignment filtering (excluding
+   unmapped ``0x4``, secondary ``0x100``, and supplementary ``0x800``; bitmask
+   ``0x904``) across remap filtering (plus proper-pair checks for paired
+   remapping) and counting. Bulk SNV counting admits duplicates (``0x400``),
+   whereas single-cell SNV counting excludes duplicates and direct indel
+   counting excludes both duplicates (``0x400``) and QC-fail (``0x200``)
+   reads. To drop duplicates before bulk SNV counting, pre-filter upstream
+   with ``samtools view -b -F 0x400 sample.bam > sample.dedup.bam`` (or
+   ``samtools view -b -F 0xD04 sample.bam > sample.clean.bam`` to exclude
+   unmapped, secondary, supplementary, and duplicate reads together).
+
+SNV Workflow (Default)
+----------------------
+
+Step 1 — WASP mapping filter (SNV)
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Reference alleles align more easily than alternate alleles, inflating reference
+counts. The WASP remap-and-filter step removes reads whose mapping locus
+depends on the allele they carry so that, under deterministic alignment scoring,
 
 .. math::
 
    P(\text{map} \mid \text{ref}) \approx P(\text{map} \mid \text{alt})
 
-under the usual assumption that the aligner's scoring is deterministic and
-position-dependent (see :doc:`/methods/mapping_filter` and [vandeGeijn2015]_).
+(see :doc:`/methods/mapping_filter` and [vandeGeijn2015]_).
 
 .. code-block:: bash
 
-   # Step 1a: produce allele-swapped FASTQ + BAMs
-   wasp2-map make-reads sample.bam variants.vcf.gz \
+   # Step 1a: generate allele-swapped FASTQs and mapping bundle JSON
+   wasp2-map make-reads \
+     sample.bam \
+     variants.vcf.gz \
      --samples SAMPLE1 \
-     --out_dir wasp_output
+     --out_dir wasp_snv \
+     --threads 4
 
-   # Step 1b: remap with the SAME aligner and parameters used originally
+   # Step 1b: remap swapped reads with the SAME aligner and parameters used originally
    bwa mem -M -t 8 genome.fa \
-     wasp_output/sample_swapped_alleles_r1.fq \
-     wasp_output/sample_swapped_alleles_r2.fq \
-     | samtools sort -o wasp_output/sample_remapped.bam -
-   samtools index wasp_output/sample_remapped.bam
+     wasp_snv/sample_swapped_alleles_r1.fq \
+     wasp_snv/sample_swapped_alleles_r2.fq \
+     | samtools sort -@ 4 -o wasp_snv/sample_remapped.bam -
+   samtools index wasp_snv/sample_remapped.bam
 
-   # Step 1c: drop reads whose swapped version mapped elsewhere
+   # Step 1c: filter biased reads, merge non-overlapping reads, and index output BAM
    wasp2-map filter-remapped \
-     wasp_output/sample_remapped.bam \
-     --wasp_data_json wasp_output/sample_wasp_data_files.json \
-     --out_bam wasp_output/sample_wasp_filtered.bam
-
-   # Step 1d: merge with reads that never overlapped a SNP
-   samtools merge -f wasp_output/sample_final.bam \
-     wasp_output/sample_wasp_filtered.bam \
-     wasp_output/sample_keep.bam
-   samtools index wasp_output/sample_final.bam
+     wasp_snv/sample_remapped.bam \
+     --wasp_data_json wasp_snv/sample_wasp_data_files.json \
+     --out_bam wasp_snv/sample_wasp_filtered.bam \
+     --threads 4
 
 .. important::
 
-   The remap step **must** use the same aligner, version, and parameters as
-   the original alignment. A different scoring function invalidates the
-   filter contract.
+   The remap step **must** use the same aligner, version, and alignment
+   parameters as the original BAM. ``wasp2-map filter-remapped`` automatically
+   merges retained remapped reads with non-overlapping reads (``keep_bam``) and
+   indexes ``--out_bam`` — do not run a second manual ``samtools merge``.
 
-Filter rates are **approximately** 1–10% of SNP-overlapping reads dropped
-(developer experience; varies by sequencing platform, aligner, and variant
-density). Outlier rates should be investigated — they typically signal
-CNVs, aligner-version mismatch, or variant-call errors rather than a WASP
-failure.
+Step 2 — Count alleles (SNV)
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Step 2 — Count alleles
-----------------------
-
-**RNA-seq at genes** (GTF):
+**RNA-seq at genes** (GTF/GFF3):
 
 .. code-block:: bash
 
    wasp2-count count-variants \
-     wasp_output/sample_final.bam \
+     wasp_snv/sample_wasp_filtered.bam \
      variants.vcf.gz \
      --samples SAMPLE1 \
      --region genes.gtf \
-     --out_file allele_counts.tsv
+     --out_file allele_counts_rna.tsv
 
-**ATAC-seq at peaks** (BED):
+**ATAC-seq or ChIP-seq at peaks** (BED):
 
 .. code-block:: bash
 
    wasp2-count count-variants \
-     wasp_output/sample_final.bam \
+     wasp_snv/sample_wasp_filtered.bam \
      variants.vcf.gz \
      --samples SAMPLE1 \
      --region peaks.bed \
-     --out_file allele_counts.tsv
+     --out_file allele_counts_atac.tsv
 
-Output columns: ``chrom``, ``pos``, ``ref``, ``alt``, ``ref_count``,
-``alt_count``, ``other_count``, plus ``region`` (peak name) or
-``gene_id``/``gene_name`` (GTF). See :doc:`/user_guide/counting` for region
-filtering and multi-sample options.
+Output columns include ``chrom``, ``pos``, ``ref``, ``alt``, ``ref_count``,
+``alt_count``, ``other_count``, genotype columns, and the region identifier
+(``region`` for BED or GTF/GFF3 feature/parent columns). See
+:doc:`/user_guide/counting` for ``--use_region_names``, GTF feature/parent
+options, and multi-donor ``count-cohort`` bundles.
 
 Step 3 — Test for allelic imbalance
------------------------------------
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Run the default global beta-binomial dispersion model (``--model single``):
 
 .. code-block:: bash
 
    wasp2-analyze find-imbalance \
-     allele_counts.tsv \
+     allele_counts_atac.tsv \
      --min 10 \
      --pseudocount 1 \
+     --model single \
      --phased \
-     --out_file ai_results.tsv
+     --out_file ai_results_single.tsv
 
-The beta-binomial LRT tests :math:`\mu = 0.5` against :math:`\mu \neq 0.5`
-per region, correcting for overdispersion and multiple testing via
-Benjamini–Hochberg (:doc:`/user_guide/analysis`).
-
-``--phased`` applies only when the VCF GT field uses ``0|1`` / ``1|0``; pass
-it off for unphased data.
-
-Output columns: ``region``, ``num_snps``, aggregated ``ref_count`` /
-``alt_count``, ``pval``, ``fdr_pval``, ``mu``, ``effect_size``
-(:math:`\log_2(\text{ref/alt})`).
-
-Filtering and interpretation
-----------------------------
+To model depth-dependent overdispersion instead, switch to the bounded
+endpoint-logit linear dispersion model (``--model linear``):
 
 .. code-block:: bash
 
-   # FDR < 0.05 and |log2FC| > 1
-   awk -F'\t' 'NR==1 || ($5 < 0.05 && ($6 > 1 || $6 < -1))' \
-     ai_results.tsv > significant_ase.tsv
+   wasp2-analyze find-imbalance \
+     allele_counts_atac.tsv \
+     --min 10 \
+     --pseudocount 1 \
+     --model linear \
+     --phased \
+     --out_file ai_results_linear.tsv
 
-Monoallelic expression (ref fraction > 0.9 or < 0.1) is a common hallmark of
-genomic imprinting on RNA-seq and of strong cis-regulatory variants on ATAC.
+Key analysis options:
 
-eQTL integration (RNA-seq only)
--------------------------------
+- ``--phased``: use phased haplotype inference; requires phased ``0|1`` /
+  ``1|0`` genotypes at every retained observation. Omit ``--phased`` for
+  unphased data.
+- ``--model single`` (default): global beta-binomial dispersion with default
+  ``--numeric-policy centered`` (automatic ``Wide`` fallback if any region
+  exceeds 65,535 adjusted reads or has zero adjusted counts; pass
+  ``--numeric-policy original-csv`` only when replaying legacy CSV precision).
+- ``--model linear``: bounded endpoint-logit depth-dependent dispersion
+  :math:`\rho(N) = \operatorname{expit}(d_1 + d_2 (N - \text{center}) / \text{scale})`.
+- ``--groupby <col>``: for RNA-seq GTF counts, aggregate features by a parent
+  column (such as ``gene_id`` or ``transcript_id``) prior to testing.
+- ``--per-variant``: test each variant independently instead of aggregating by
+  region.
+
+Unified SNV + Indel Workflow (``--variants joint``)
+---------------------------------------------------
+
+To analyze both SNVs and 1–20 bp indels in a single pass without linear-CIGAR
+mapping bias, run ``--variants joint`` (or ``--variants indel`` for indels
+only). In paired-end mode with original FASTQs, ``make-reads`` uses the
+``twin5p`` counterfactual constructor and enables the phasing-free
+``focal-patch-v2`` capture supplement by default to rescue reads missed or
+soft-clipped at 6–20 bp insertions during initial alignment.
+
+Step 1 — Counterfactual read generation, remapping, and certification
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+.. code-block:: bash
+
+   # Step 1a: generate joint SNV + 1-20 bp indel counterfactual FASTQs
+   # (defaults: --indel-constructor twin5p, --indel-capture-supplement focal-patch-v2,
+   #  --indel-background-policy marginalized, --max-indel-len 20)
+   wasp2-map make-reads \
+     sample.bam \
+     variants.vcf.gz \
+     --samples SAMPLE1 \
+     --variants joint \
+     --reference genome.fa \
+     --fastq-r1 reads_r1.fq.gz \
+     --fastq-r2 reads_r2.fq.gz \
+     --out_dir wasp_joint \
+     --threads 4
+
+   # Step 1b: remap with the SAME aligner and parameters used originally
+   bwa mem -M -t 8 genome.fa \
+     wasp_joint/sample_swapped_alleles_r1.fq \
+     wasp_joint/sample_swapped_alleles_r2.fq \
+     | samtools sort -@ 4 -o wasp_joint/sample_remapped.bam -
+   samtools index wasp_joint/sample_remapped.bam
+
+   # Step 1c: certify fragments in Rust and write provenance-stamped BAM
+   # If genome.fa.alt sits next to genome.fa, GRCh38 .alt projection is auto-discovered.
+   # You may also pass --alt-file /path/to/genome.fa.alt explicitly.
+   wasp2-map filter-remapped \
+     wasp_joint/sample_remapped.bam \
+     --wasp_data_json wasp_joint/sample_wasp_data_files.json \
+     --out_bam wasp_joint/sample_joint_filtered.bam \
+     --threads 4
+
+.. note::
+
+   - **GRCh38 ALT auto-discovery**: when ``<reference>.alt`` is present
+     next to ``--reference``, ``filter-remapped`` automatically activates the
+     strict fail-closed ALT-contig projection guard (requiring exact ±25 bp
+     oriented ``A/C/G/T`` identity on a single contiguous ungapped primary
+     block while always preserving repeat-completion competitors). Pass
+     ``--alt-file`` if your ``.alt`` file lives at another path.
+   - **BAM-only fallback**: if original paired FASTQs are unavailable, replace
+     ``--fastq-r1`` / ``--fastq-r2`` with ``--bam-unclipped-fallback``
+     (``focal-patch-v2`` is disabled automatically in fallback or single-end
+     mode; hard-clipped indel templates fail closed).
+   - **Provenance preservation**: ``sample_joint_filtered.bam`` carries an
+     embedded ``@CO wasp2_combinatorics_provenance:...`` header and
+     ``WI``/``WA``/``WC``/``WP``/``WS`` SAM tags on original records. Do not
+     strip BAM headers or custom tags before counting.
+
+Step 2 — Joint allele counting
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+.. code-block:: bash
+
+   wasp2-count count-variants \
+     wasp_joint/sample_joint_filtered.bam \
+     variants.vcf.gz \
+     --samples SAMPLE1 \
+     --variants joint \
+     --reference genome.fa \
+     --region peaks.bed \
+     --out_file joint_counts.tsv
+
+``count-variants`` validates the BAM provenance header against ``genome.fa``
+and ``variants.vcf.gz`` SHA-256 digests and applies ``--dedup-scope auto``
+(which selects ``per-region`` whenever ``--region`` is supplied so each
+original fragment contributes at most one count per peak/gene across
+co-occurring SNVs and indels).
+
+Step 3 — Joint allelic imbalance testing
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+Both ``--model single`` and ``--model linear`` work directly on
+``joint_counts.tsv`` (co-localized SNV and indel records at the same genomic
+position are preserved distinctly by ``(ref, alt)`` during deduplication):
+
+.. code-block:: bash
+
+   # Global single dispersion (default NumericPolicy::Auto centered -> wide fallback)
+   wasp2-analyze find-imbalance \
+     joint_counts.tsv \
+     --min 10 \
+     --pseudocount 1 \
+     --model single \
+     --phased \
+     --out_file joint_ai_single.tsv
+
+   # Bounded endpoint-logit depth-dependent dispersion
+   wasp2-analyze find-imbalance \
+     joint_counts.tsv \
+     --min 10 \
+     --pseudocount 1 \
+     --model linear \
+     --phased \
+     --out_file joint_ai_linear.tsv
+
+Filtering and Interpretation
+----------------------------
+
+Output columns for bulk ``find-imbalance`` include ``region``, ``ref_count``,
+``alt_count``, ``N``, ``snp_count``, ``null_ll``, ``alt_ll``, ``mu``, ``lrt``,
+``pval``, and ``fdr_pval``. Cohort runs add donor and provenance artifacts.
 
 .. code-block:: python
 
    import pandas as pd
 
-   ase = pd.read_csv('ai_results.tsv', sep='\t')
-   eqtl = pd.read_csv('gtex_eqtl.tsv', sep='\t')
+   results = pd.read_csv("ai_results_single.tsv", sep="\t")  # or "joint_ai_single.tsv"
+   significant = results.loc[results["fdr_pval"] < 0.05]
+   significant.to_csv("significant_ai.tsv", sep="\t", index=False)
 
-   merged = ase.merge(eqtl, left_on='region', right_on='gene_id')
+``mu`` is a fitted proportion in the model's regional orientation. In the
+unphased model, the first variant anchors that orientation and subsequent
+variants are averaged over possible orientations; phased orientation depends on
+the selected donor genotypes. Regional ``mu`` does not directly identify the
+``REF`` or ``ALT`` allele of every constituent variant.
 
-   # ASE effect_size > 0 => REF allele more expressed.
-   # eQTL slope > 0      => ALT allele increases expression.
-   # Concordance = opposite signs.
-   merged['concordant'] = (merged['effect_size'] > 0) != (merged['slope'] > 0)
+Inspect coverage, genotypes, mapping-filter audit metrics, and copy-number
+changes before drawing biological conclusions. Integrating eQTL or caQTL
+results requires matching variant identities and explicitly harmonizing effect
+alleles and haplotypes; the sign of ``mu - 0.5`` alone does not establish
+effect concordance.
 
 Troubleshooting
 ---------------
 
-**Few SNPs found.** Confirm the VCF sample column matches ``--samples``, the
-VCF has heterozygous genotypes for this donor, and BAM+VCF use the same
-reference build.
+**Few variants found.** Confirm the VCF sample column matches ``--samples``,
+the VCF contains heterozygous genotypes for this donor, chromosome naming
+(``chr1`` vs. ``1``) matches between BAM, VCF, FASTA, and region BED/GTF, and
+the files share the same reference build.
 
-**Low power / few significant results.** Increase depth, lower ``--min``
-(with caution), or aggregate at a coarser region level.
+**Provenance validation error in joint counting.** Verify that
+``--reference``, ``variants.vcf.gz``, ``--samples``, and ``--variants`` match
+the exact files used in ``wasp2-map make-reads`` and ``filter-remapped``.
 
-**Too many significant results.** Confirm the WASP filter was applied, check
-for batch effects, CNVs, or aligner-version drift, and tighten FDR.
+**Phased flag rejected during analysis.** ``--phased`` requires ``0|1`` or
+``1|0`` at every retained observation. Omit ``--phased`` to run the unphased
+model on mixed or unphased genotypes.
+
+**Low power / few significant results.** Increase sequencing depth, inspect
+filter rates in the mapping audit JSON, lower ``--min`` cautiously, or
+aggregate at a coarser region level (for example, gene level via
+``--groupby``).
+
+**Too many significant results.** Confirm WASP mapping bias correction was
+applied with the exact original aligner and parameters, inspect for CNVs or
+batch effects, and verify FDR thresholds.
 
 See Also
 --------
 
+- :doc:`/methods/mapping_filter` — WASP2 algorithm architecture, indel
+  combinatorics, ``.alt`` projection guard, and statistical models
 - :doc:`/user_guide/mapping` — full mapping CLI reference
-- :doc:`/user_guide/counting` — counting CLI reference
-- :doc:`/user_guide/analysis` — analysis CLI reference
-- :doc:`/methods/mapping_filter` — canonical WASP filter contract
-- :doc:`/user_guide/analysis` — analysis CLI + defaults + contracts
-- :doc:`/tutorials/single_cell_workflow` — single-cell RNA-seq / ATAC-seq
+- :doc:`/user_guide/counting` — bulk and cohort counting CLI reference
+- :doc:`/user_guide/analysis` — analysis CLI reference, donor-local scope, and defaults
+- :doc:`/tutorials/single_cell_workflow` — single-cell workflow tutorial

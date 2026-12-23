@@ -4,6 +4,17 @@ use rust_htslib::bam;
 // See: rust-htslib bam/record.rs `DECODE_BASE`.
 const DECODE_BASE: &[u8; 16] = b"=ACMGRSVTWYHKDBN";
 
+// 256-entry lookup table decoding each packed byte (2 x 4-bit nibbles) in a single load.
+const DECODE_PAIR: [[u8; 2]; 256] = {
+    let mut table = [[0u8; 2]; 256];
+    let mut packed = 0usize;
+    while packed < 256 {
+        table[packed] = [DECODE_BASE[packed >> 4], DECODE_BASE[packed & 0x0F]];
+        packed += 1;
+    }
+    table
+};
+
 /// Decode a BAM record's 4-bit encoded sequence into `out`.
 ///
 /// This avoids the heavy `read.seq().as_bytes()` allocation by reusing `out`.
@@ -15,18 +26,13 @@ pub fn decode_seq_into(read: &bam::Record, out: &mut Vec<u8>) {
     out.clear();
     out.resize(len, 0);
 
-    // Decode two bases per packed byte (high then low nibble).
-    for (i, packed) in encoded.iter().copied().enumerate() {
-        let pos = i * 2;
-        if pos >= len {
-            break;
-        }
-        let hi = (packed >> 4) as usize;
-        out[pos] = DECODE_BASE[hi];
-        let pos2 = pos + 1;
-        if pos2 < len {
-            let lo = (packed & 0x0F) as usize;
-            out[pos2] = DECODE_BASE[lo];
+    let (pairs, rem) = out.as_chunks_mut::<2>();
+    for (dst, &packed) in pairs.iter_mut().zip(encoded.iter()) {
+        *dst = DECODE_PAIR[packed as usize];
+    }
+    if let Some(last) = rem.first_mut() {
+        if let Some(&packed) = encoded.get(pairs.len()) {
+            *last = DECODE_BASE[(packed >> 4) as usize];
         }
     }
 }
@@ -76,5 +82,21 @@ mod tests {
         let mut buf = Vec::new();
         copy_qual_into(&rec, &mut buf);
         assert_eq!(buf, rec.qual().to_vec());
+    }
+
+    #[test]
+    fn decode_seq_into_matches_rust_htslib_even_odd_and_all_iupac_nibbles() {
+        // Exercise all 16 BAM 4-bit base encodings and even/odd lengths from 0 to 151.
+        let alphabet = b"=ACMGRSVTWYHKDBN";
+        let mut buf = Vec::new();
+        for len in [0usize, 1, 2, 3, 15, 16, 17, 63, 64, 150, 151] {
+            let seq: Vec<u8> = (0..len)
+                .map(|i| alphabet[(i * 5 + 1) % alphabet.len()])
+                .collect();
+            let qual = vec![30u8; len];
+            let rec = make_record(&seq, &qual);
+            decode_seq_into(&rec, &mut buf);
+            assert_eq!(buf, rec.seq().as_bytes(), "mismatch at len={len}");
+        }
     }
 }
