@@ -5,9 +5,7 @@ changes may not yet be available from PyPI, Bioconda, or the container registry;
 for published versions and release assets, see
 [GitHub Releases](https://github.com/mcvickerlab/WASP2/releases).
 
-## [Unreleased]
-
-*Release notes prepared for upcoming release v1.5.0.*
+## [1.5.0] - 2026-12-23
 
 ### Upgrading from v1.4.x to v1.5.0
 
