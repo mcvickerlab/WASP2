@@ -13,8 +13,43 @@ import re
 import shutil
 import subprocess
 import sys
+import sysconfig
 import tempfile
 from pathlib import Path
+
+CLI_COMMANDS = ("wasp2-count", "wasp2-map", "wasp2-analyze")
+
+
+def resolve_scripts_dir(executable: str | Path | None = None) -> Path:
+    """Locate the directory containing WASP2 console scripts for this interpreter.
+
+    Checks the active interpreter directory first (virtualenvs/Conda), then
+    ``sysconfig.get_path("scripts")``. For non-virtualenv interpreters
+    (``sys.prefix == sys.base_prefix``), also checks the symlink-resolved
+    interpreter directory to handle Wolfi/system Python where
+    ``/usr/local/bin/python`` symlinks to ``/usr/bin/python3.13`` while console
+    scripts install into ``/usr/bin``. Never falls back to a virtualenv's base
+    interpreter or an unrelated directory on ``PATH``.
+    """
+    exe = Path(sys.executable if executable is None else executable)
+    candidates: list[Path] = [exe.parent]
+    scripts_path = sysconfig.get_path("scripts")
+    if scripts_path:
+        candidates.append(Path(scripts_path))
+    if sys.prefix == sys.base_prefix:
+        try:
+            candidates.append(exe.resolve().parent)
+        except OSError:
+            pass
+
+    seen: set[Path] = set()
+    for candidate in candidates:
+        if candidate in seen:
+            continue
+        seen.add(candidate)
+        if all((candidate / command).is_file() for command in CLI_COMMANDS):
+            return candidate
+    return exe.parent
 
 
 def verify_analysis_output(path: Path, expected: dict[str, tuple[int, int, int]]) -> None:
@@ -370,8 +405,8 @@ def main(argv: list[str] | None = None) -> None:
     if getattr(extension, "__version__", None) != expected:
         raise ValueError(f"Native extension version differs from package {expected}")
     print(f"WASP2 {actual}; native extension: {extension.__file__}")
-    bin_dir = Path(sys.executable).parent
-    for command in ("wasp2-count", "wasp2-map", "wasp2-analyze"):
+    bin_dir = resolve_scripts_dir()
+    for command in CLI_COMMANDS:
         executable = str(bin_dir / command)
         version = subprocess.check_output(
             [executable, "--version"], text=True, timeout=60, stderr=subprocess.STDOUT
