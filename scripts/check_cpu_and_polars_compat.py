@@ -105,8 +105,10 @@ def main() -> int:
         return 2
     if not polars_probe["ok"]:
         print(
-            "ERROR: Polars runtime probe failed. On non-AVX2 CPUs install `polars-lts-cpu` "
-            "(pip install 'wasp2[legacy-cpu]').",
+            "ERROR: Polars runtime probe failed. On non-AVX2 CPUs replace AVX2 `polars` with "
+            "`polars-lts-cpu` using:\n"
+            '  pip install "wasp2[legacy-cpu]" && pip uninstall -y polars && '
+            'pip install --force-reinstall --no-deps "polars-lts-cpu>=1.0.0,<2.0"',
             file=sys.stderr,
         )
         return 3

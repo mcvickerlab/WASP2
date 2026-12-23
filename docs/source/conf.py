@@ -31,6 +31,24 @@ with (Path(__file__).parents[2] / "rust" / "Cargo.toml").open("rb") as cargo_fil
     release = tomllib.load(cargo_file)["package"]["version"]
 version = ".".join(release.split(".")[:2])
 
+
+def _resolve_docs_announcement(release_version: str, repo_root: Path) -> str:
+    """Label documentation as pre-release unless tag v{release_version} exists."""
+    expected_tag = f"v{release_version}"
+    try:
+        tags = subprocess.check_output(
+            ["git", "tag", "-l", expected_tag],
+            cwd=repo_root,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).splitlines()
+    except (OSError, subprocess.CalledProcessError):
+        tags = []
+    if expected_tag in (tag.strip() for tag in tags):
+        return f"WASP2 v{release_version} documentation"
+    return f"WASP2 v{release_version} (pre-release / unreleased)"
+
+
 # -- General configuration ---------------------------------------------------
 
 # Add any Sphinx extension module names here, as strings
@@ -93,7 +111,7 @@ html_theme_options = {
         },
     ],
     "use_edit_page_button": True,
-    "announcement": f"WASP2 v{release} documentation",
+    "announcement": _resolve_docs_announcement(release, Path(__file__).parents[2]),
 }
 
 try:

@@ -55,7 +55,7 @@ echo ""
 # ─────────────────────────────────────────────────────────────────────────────
 # Test 1: CLI binaries exist and print version
 # ─────────────────────────────────────────────────────────────────────────────
-echo "[1/7] Version checks..."
+echo "[1/8] Version checks..."
 
 for cmd in wasp2-count wasp2-map wasp2-analyze; do
     if $cmd --version; then
@@ -91,13 +91,13 @@ echo ""
 # ─────────────────────────────────────────────────────────────────────────────
 # Test 2: Python imports
 # ─────────────────────────────────────────────────────────────────────────────
-echo "[2/7] Python imports..."
+echo "[2/8] Python imports..."
 
-if python -c "import wasp2_rust; print('Rust extension OK')" 2>/dev/null; then
-    echo "  PASS: wasp2_rust import"
+if python -c "import wasp2_rust; assert wasp2_rust.research_linear_enabled() is True, 'research_linear_enabled() is False'; print('Rust extension + research-linear OK')" 2>/dev/null; then
+    echo "  PASS: wasp2_rust import and research_linear_enabled()"
     PASS=$((PASS + 1))
 else
-    echo "  FAIL: wasp2_rust import"
+    echo "  FAIL: wasp2_rust import or research_linear_enabled()"
     FAIL=$((FAIL + 1))
 fi
 
@@ -113,7 +113,7 @@ echo ""
 # ─────────────────────────────────────────────────────────────────────────────
 # Test 3: Count variants with the bundled synthetic BAM/VCF
 # ─────────────────────────────────────────────────────────────────────────────
-echo "[3/7] Count variants with bundled BAM/VCF..."
+echo "[3/8] Count variants with bundled BAM/VCF..."
 
 if [[ -f "$DATA_DIR/sample1.bam" && -f "$DATA_DIR/variants.vcf.gz" ]]; then
     if wasp2-count count-variants \
@@ -169,7 +169,7 @@ echo ""
 # ─────────────────────────────────────────────────────────────────────────────
 # Test 4: External tools (samtools, bcftools, bedtools)
 # ─────────────────────────────────────────────────────────────────────────────
-echo "[4/7] External tool availability..."
+echo "[4/8] External tool availability..."
 
 for tool in samtools bcftools bedtools bwa; do
     if command -v $tool > /dev/null 2>&1; then
@@ -195,7 +195,7 @@ fi
 # Exercise the original ATAC failure: reordered columns, nonnumeric region IDs,
 # and both phase orientations. Compare phased and unphased CLI runs to catch
 # silently ignored --phased as well as positional parsing and ignored grouping.
-echo "[5/7] ATAC region analysis..."
+echo "[5/8] ATAC region analysis..."
 python - "$TMP_DIR/regions.tsv" <<'PY'
 import csv
 import sys
@@ -246,7 +246,7 @@ PASS=$((PASS + 1))
 echo ""
 
 # Mapping must run through the installed CLI, not merely import successfully.
-echo "[6/7] Mapping and remapping..."
+echo "[6/8] Mapping and remapping..."
 # The older shared BAM has no proper-pair flags. Generate a small, uniquely
 # mappable proper-pair fixture so this test actually exercises allele swapping.
 python - "$TMP_DIR" <<'PYFIXTURE'
@@ -397,7 +397,7 @@ print("  PASS: moved and incomplete remap pairs are rejected")
 PYREJECT
 PASS=$((PASS + 1))
 
-echo "[7/7] Single-cell counting..."
+echo "[7/8] Single-cell counting..."
 python - "$TMP_DIR" <<'PYSCINPUT'
 import sys
 from pathlib import Path
@@ -463,6 +463,74 @@ if os.environ.get("WASP2_TEST_EXPORTS") == "1":
     print("  PASS: Zarr and Parquet export round trips")
 print("  PASS: exact single-cell counts, barcodes, axes and feature metadata")
 PYSC
+PASS=$((PASS + 1))
+echo ""
+
+echo "[8/8] Cohort counting (count-cohort)..."
+python - "$TMP_DIR" <<'PYCOHORTINPUT'
+import sys
+from pathlib import Path
+import pysam
+
+root = Path(sys.argv[1]) / "cohort"
+root.mkdir(parents=True, exist_ok=True)
+source_vcf = root / "cohort.vcf"
+source_vcf.write_text(
+    "##fileformat=VCFv4.2\n"
+    "##contig=<ID=chr1,length=1000>\n"
+    '##FORMAT=<ID=GT,Number=1,Type=String,Description="Genotype">\n'
+    "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tvcf_a\tvcf_b\n"
+    "chr1\t10\t.\tA\tG\t.\tPASS\t.\tGT\t0|1\t1|0\n"
+)
+compressed_vcf = root / "cohort.vcf.gz"
+pysam.tabix_compress(str(source_vcf), str(compressed_vcf), force=True)
+pysam.tabix_index(str(compressed_vcf), preset="vcf", force=True)
+(root / "peaks.bed").write_text("chr1\t0\t100\tpeak1\n")
+
+header = {"HD": {"VN": "1.6", "SO": "coordinate"}, "SQ": [{"SN": "chr1", "LN": 1000}]}
+manifest_rows = ["donor_id\tvcf_sample\tbam\n"]
+for donor_id, vcf_sample, seq in [
+    ("donor_a", "vcf_a", "AAAAAAAAAA"),
+    ("donor_b", "vcf_b", "GAAAAAAAAA"),
+]:
+    bam_path = root / f"{donor_id}.bam"
+    with pysam.AlignmentFile(str(bam_path), "wb", header=header) as alignment:
+        read = pysam.AlignedSegment()
+        read.query_name = donor_id
+        read.query_sequence = seq
+        read.flag = 0
+        read.reference_id = 0
+        read.reference_start = 9
+        read.mapping_quality = 60
+        read.cigar = ((0, 10),)
+        read.query_qualities = pysam.qualitystring_to_array("FFFFFFFFFF")
+        alignment.write(read)
+    pysam.index(str(bam_path))
+    manifest_rows.append(f"{donor_id}\t{vcf_sample}\t{bam_path.name}\n")
+(root / "donors.tsv").write_text("".join(manifest_rows))
+PYCOHORTINPUT
+wasp2-count count-cohort "$TMP_DIR/cohort/donors.tsv" "$TMP_DIR/cohort/cohort.vcf.gz" \
+    "$TMP_DIR/cohort/out" --unit snv --regions "$TMP_DIR/cohort/peaks.bed"
+python - "$TMP_DIR/cohort/out" <<'PYCOHORT'
+import csv
+import gzip
+import json
+import sys
+from pathlib import Path
+
+out_dir = Path(sys.argv[1])
+manifest = json.loads((out_dir / "count_manifest.json").read_text())
+assert manifest["schema_version"] == "wasp2.count-bundle.v1", manifest["schema_version"]
+assert manifest["outputs"]["counts"]["donors"] == 2, manifest["outputs"]["counts"]
+with gzip.open(out_dir / "counts.tsv.gz", "rt") as handle:
+    rows = list(csv.DictReader(handle, delimiter="\t"))
+observed = {
+    row["donor_id"]: (int(row["ref_count"]), int(row["alt_count"]))
+    for row in rows
+}
+assert observed == {"donor_a": (1, 0), "donor_b": (0, 1)}, observed
+print("  PASS: count-cohort multi-donor SNV counts and locked manifest")
+PYCOHORT
 PASS=$((PASS + 1))
 
 # ─────────────────────────────────────────────────────────────────────────────

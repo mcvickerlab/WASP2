@@ -16,6 +16,15 @@ The runtime image runs as the unprivileged `wasp2` user (UID/GID `1000`) with
 `tini` as PID 1, `/data` as the default working directory, and temporary build
 compilers stripped from the final layer.
 
+> **Platform & CPU notes:**
+> - **macOS:** Run the Docker image via Docker Desktop, OrbStack, or Colima
+>   (`linux/arm64` runs natively on Apple Silicon). Apptainer/Singularity is
+>   Linux-only and requires a Linux host or VM.
+> - **Older non-AVX2 x86-64 HPC nodes:** The container bundles the standard
+>   `polars` wheel, which requires AVX2/BMI2 on `linux/amd64`. On older
+>   non-AVX2 x86-64 compute nodes (e.g., Intel Ivy Bridge), use the
+>   `wasp2[legacy-cpu]` Python installation path (`polars-lts-cpu`) instead.
+
 | Component | Pinned Version | Notes |
 | --- | --- | --- |
 | Base OS | Wolfi glibc (`cgr.dev/chainguard/wolfi-base`) | Digest-pinned multi-stage build, `linux/amd64` + `linux/arm64` |
@@ -92,7 +101,11 @@ singularity exec wasp2.sif wasp2-count --help
 ```
 
 Release tags also attach a prebuilt, attested `wasp2_<VERSION>.sif` artifact to
-the GitHub Release alongside `SHA256SUMS`.
+the GitHub Release alongside `SHA256SUMS`. Note that the GitHub Release `.sif`
+artifact is built for **`linux/amd64` only**; on `linux/arm64` HPC hosts, pull
+directly from the multi-architecture GHCR image via
+`apptainer pull wasp2.sif docker://ghcr.io/mcvickerlab/wasp2:PUBLISHED_TAG` or
+build locally from `Singularity.def`.
 
 ### Build Locally from `Singularity.def`
 

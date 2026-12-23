@@ -9,6 +9,7 @@ from __future__ import annotations
 import functools
 import json
 import os
+import shutil
 import tempfile
 import warnings
 from collections.abc import Callable
@@ -29,6 +30,18 @@ from .make_remap_reads import write_remap_bam
 
 # Import from local scripts
 from .wasp_data_files import WaspDataFiles
+
+_SAMTOOLS_MISSING_MSG = (
+    "samtools is required for BAM sorting/indexing/merging but was not found on PATH. "
+    "Install samtools (e.g., `mamba install -c bioconda samtools`)."
+)
+
+
+def _require_samtools() -> None:
+    """Fail fast with an actionable message if samtools is absent from PATH."""
+    if shutil.which("samtools") is None:
+        raise FileNotFoundError(_SAMTOOLS_MISSING_MSG)
+
 
 # Unified pipeline - single-pass (3-9x faster than multi-pass)
 try:
@@ -343,6 +356,8 @@ def run_make_remap_reads(
     if wasp_files.samples is None:
         raise ValueError("SNV mapping requires --samples to select at least one donor")
 
+    _require_samtools()
+
     assert isinstance(wasp_files.samples, list), "samples should be normalized to list"
     if wasp_files.is_paired:
         assert wasp_files.remap_fq2 is not None, "remap_fq2 should be set when is_paired is True"
@@ -604,6 +619,7 @@ def run_wasp_filt(
         raise ValueError(
             "use_rust=False (--no-rust) is no longer supported; remapping filtering always requires Rust."
         )
+    _require_samtools()
     # Handle temp
     if remap_keep_bam is None:
         with tempfile.TemporaryDirectory() as tmpdir:

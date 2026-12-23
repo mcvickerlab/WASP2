@@ -4,10 +4,15 @@ This module provides high-performance implementations of bottleneck functions
 for allele-specific analysis in WASP2.
 """
 
+from typing import Any, TypedDict
+
 __version__: str
 __htslib_version__: str
+RESEARCH_LINEAR: bool
 
-from typing import TypedDict
+def research_linear_enabled() -> bool:
+    """Return True when the bounded linear dispersion optimizer is compiled in."""
+    ...
 
 def stable_betabinom(k: list[float], n: list[float], a: list[float], b: list[float]) -> list[float]:
     """Internal stable beta-binomial log probabilities."""
@@ -29,6 +34,7 @@ class UnifiedStats(TypedDict):
     haplotypes_written: int
     pairs_kept: int
     pairs_keep_no_flip: int
+    dropped_exceeded_max_seqs: int
     pairs_skipped_unmappable: int
     pairs_haplotype_failed: int
     orphan_reads: int
@@ -54,6 +60,14 @@ class ImbalanceResult(TypedDict):
     pval: float
     fdr_pval: float
 
+class OffsetImbalanceResult(ImbalanceResult):
+    """Result from capture-offset allelic imbalance analysis."""
+
+    pval_marg: float
+    fdr_pval_marg: float
+    pval_sup: float
+    fdr_pval_sup: float
+
 class _DispersionFitDiagnostics(TypedDict, total=False):
     """Optional optimizer diagnostics supplied by the Rust backend."""
 
@@ -76,25 +90,6 @@ class DispersionFit(_DispersionFitDiagnostics):
     linear_depth_scale: float | None
     n_observations: int
     numeric_policy: str
-
-class BamCounterSC:
-    """Native per-cell counts and chromosome-level QC diagnostics."""
-
-    def __init__(self, bam_path: str) -> None: ...
-    def count_bc_alleles(
-        self,
-        regions: list[tuple[int, str, int, str, str]],
-        bc_dict: dict[str, int],
-        min_qual: int = 0,
-        threads: int = 1,
-    ) -> list[tuple[int, int, int, int, int]]: ...
-    def count_bc_alleles_with_stats(
-        self,
-        regions: list[tuple[int, str, int, str, str]],
-        bc_dict: dict[str, int],
-        min_qual: int = 0,
-        threads: int = 1,
-    ) -> tuple[list[tuple[int, int, int, int, int]], dict[str, dict[str, int]]]: ...
 
 class ImbalanceRun(TypedDict):
     """One independent analysis run with fitted or fixed nuisance parameters."""
@@ -140,58 +135,46 @@ class MultiSampleVariantSpan(TypedDict):
     sample_alleles: list[tuple[str, str]]
 
 class BamCounter:
-    """Fast BAM allele counter using Rust/htslib.
-
-    Parameters
-    ----------
-    bam_path : str
-        Path to BAM file (must be indexed).
-
-    Examples
-    --------
-    >>> counter = BamCounter("sample.bam")
-    >>> regions = [("chr1", 12345, "A", "G"), ("chr1", 12400, "C", "T")]
-    >>> counts = counter.count_alleles(regions, min_qual=0, threads=4)
-    >>> for ref, alt, other in counts:
-    ...     print(f"ref={ref}, alt={alt}, other={other}")
-    """
+    """Fast BAM allele counter using Rust/htslib."""
 
     def __init__(self, bam_path: str) -> None: ...
-    def count_indels_context(
+    def count_alleles(
         self,
-        sites: list[tuple[str, int, str, str, list[tuple[str, str]]]],
+        regions: list[tuple[str, int, str, str]],
         min_qual: int = 0,
-        trace: bool = False,
-    ) -> tuple[list[list[int]], list[tuple[int, str, str, str, str]]]: ...
+        threads: int = 1,
+    ) -> list[tuple[int, int, int]]: ...
     def count_direct_fragments(
         self,
         sites: list[tuple[str, int, str, str, list[tuple[str, str]]]],
         barcodes: list[str] | None = None,
         min_qual: int = 0,
     ) -> list[tuple[int, int, str, str, str, str]]: ...
-    def count_alleles(
+    def count_indels_context(
         self,
-        regions: list[tuple[str, int, str, str]],
+        sites: list[tuple[str, int, str, str, list[tuple[str, str]]]],
+        min_qual: int = 0,
+        trace: bool = False,
+    ) -> tuple[list[list[int]], list[tuple[int, str, str, str, str]]]: ...
+
+class BamCounterSC:
+    """Native per-cell counts and chromosome-level QC diagnostics."""
+
+    def __init__(self, bam_path: str) -> None: ...
+    def count_bc_alleles(
+        self,
+        regions: list[tuple[int, str, int, str, str]],
+        bc_dict: dict[str, int],
         min_qual: int = 0,
         threads: int = 1,
-    ) -> list[tuple[int, int, int]]:
-        """Count alleles at specified positions.
-
-        Parameters
-        ----------
-        regions : list[tuple[str, int, str, str]]
-            List of (chrom, pos, ref, alt) tuples.
-        min_qual : int, optional
-            Minimum base quality threshold, by default 0.
-        threads : int, optional
-            Number of threads to use, by default 1.
-
-        Returns
-        -------
-        list[tuple[int, int, int]]
-            List of (ref_count, alt_count, other_count) tuples.
-        """
-        ...
+    ) -> list[tuple[int, int, int, int, int]]: ...
+    def count_bc_alleles_with_stats(
+        self,
+        regions: list[tuple[int, str, int, str, str]],
+        bc_dict: dict[str, int],
+        min_qual: int = 0,
+        threads: int = 1,
+    ) -> tuple[list[tuple[int, int, int, int, int]], dict[str, dict[str, int]]]: ...
 
 # Test function
 def sum_as_string(a: int, b: int) -> str:
@@ -200,22 +183,7 @@ def sum_as_string(a: int, b: int) -> str:
 
 # BAM-BED intersection functions
 def intersect_bam_bed(bam_path: str, bed_path: str, out_path: str) -> int:
-    """Intersect BAM reads with variant BED file using coitrees.
-
-    Parameters
-    ----------
-    bam_path : str
-        Path to sorted BAM file.
-    bed_path : str
-        Path to variant BED file (chrom, start, stop, ref, alt, GT).
-    out_path : str
-        Output path for intersections.
-
-    Returns
-    -------
-    int
-        Number of intersections found.
-    """
+    """Intersect BAM reads with variant BED file using coitrees."""
     ...
 
 def intersect_bam_bed_multi(
@@ -224,24 +192,7 @@ def intersect_bam_bed_multi(
     out_path: str,
     num_samples: int,
 ) -> int:
-    """Intersect BAM reads with multi-sample variant BED file.
-
-    Parameters
-    ----------
-    bam_path : str
-        Path to sorted BAM file.
-    bed_path : str
-        Path to variant BED file with multiple GT columns.
-    out_path : str
-        Output path for intersections.
-    num_samples : int
-        Number of sample genotype columns in BED.
-
-    Returns
-    -------
-    int
-        Number of intersections found.
-    """
+    """Intersect BAM reads with multi-sample variant BED file."""
     ...
 
 # Mapping-only SNV genotypes with phase sets
@@ -253,11 +204,14 @@ def single_sample_snv_bed(
     biallelic_only: bool = True,
 ) -> tuple[int, int]: ...
 def multi_sample_snv_bed(
-    vcf_path: str, bed_path: str, samples: list[str], biallelic_only: bool
+    vcf_path: str,
+    bed_path: str,
+    samples: list[str],
+    biallelic_only: bool,
 ) -> None: ...
 
 # VCF/BCF to BED conversion
-def vcf_to_bed(
+def vcf_to_bed_py(
     vcf_path: str,
     bed_path: str,
     samples: list[str] | None = None,
@@ -265,67 +219,21 @@ def vcf_to_bed(
     include_indels: bool = False,
     max_indel_len: int = 10,
     include_genotypes: bool = True,
+    biallelic_only: bool = True,
 ) -> int:
-    """Convert VCF/BCF to BED format using noodles.
-
-    Parameters
-    ----------
-    vcf_path : str
-        Path to VCF/BCF file.
-    bed_path : str
-        Output BED file path.
-    samples : list[str] | None, optional
-        List of sample names to extract (None = all), by default None.
-    het_only : bool, optional
-        Only output heterozygous sites, by default True.
-    include_indels : bool, optional
-        Include indels, not just SNPs, by default False.
-    max_indel_len : int, optional
-        Maximum indel length to include, by default 10.
-    include_genotypes : bool, optional
-        Include genotype column in output, by default True.
-
-    Returns
-    -------
-    int
-        Number of variants written to BED file.
-    """
+    """Convert VCF/BCF to BED format using noodles."""
     ...
 
 # Intersection parsing functions
 def parse_intersect_bed(intersect_bed: str) -> dict[bytes, list[VariantSpan]]:
-    """Parse intersection BED file.
-
-    Parameters
-    ----------
-    intersect_bed : str
-        Path to bedtools intersect output.
-
-    Returns
-    -------
-    dict[bytes, list[VariantSpan]]
-        Dictionary mapping read names (bytes) to list of variant spans.
-    """
+    """Parse intersection BED file."""
     ...
 
 def parse_intersect_bed_multi(
     intersect_bed: str,
     num_samples: int,
 ) -> dict[bytes, list[MultiSampleVariantSpan]]:
-    """Parse multi-sample intersection BED file.
-
-    Parameters
-    ----------
-    intersect_bed : str
-        Path to intersection BED file.
-    num_samples : int
-        Number of sample genotype columns.
-
-    Returns
-    -------
-    dict[bytes, list[MultiSampleVariantSpan]]
-        Dictionary mapping read names to variant spans with all sample genotypes.
-    """
+    """Parse multi-sample intersection BED file."""
     ...
 
 # Remapping functions
@@ -338,28 +246,7 @@ def remap_chromosome(
     max_seqs: int = 64,
     insert_qual: int = 30,
 ) -> tuple[int, int]:
-    """Remap reads for a single chromosome.
-
-    Parameters
-    ----------
-    bam_path : str
-        Path to BAM file with reads to remap.
-    intersect_bed : str
-        Path to bedtools intersect output.
-    chrom : str
-        Chromosome to process (e.g., "chr10").
-    out_r1 : str
-        Output path for read 1 FASTQ.
-    out_r2 : str
-        Output path for read 2 FASTQ.
-    max_seqs : int, optional
-        Maximum haplotype sequences per read pair, by default 64.
-
-    Returns
-    -------
-    tuple[int, int]
-        (pairs_processed, haplotypes_generated).
-    """
+    """Remap paired-end reads for a single chromosome."""
     ...
 
 def remap_chromosome_multi(
@@ -371,30 +258,18 @@ def remap_chromosome_multi(
     num_samples: int,
     max_seqs: int = 64,
 ) -> tuple[int, int]:
-    """Remap reads for a single chromosome - multi-sample version.
+    """Remap paired-end reads for a single chromosome (multi-sample)."""
+    ...
 
-    Parameters
-    ----------
-    bam_path : str
-        Path to BAM file with reads to remap.
-    intersect_bed : str
-        Path to bedtools intersect output (multi-sample format).
-    chrom : str
-        Chromosome to process (e.g., "chr10").
-    out_r1 : str
-        Output path for read 1 FASTQ.
-    out_r2 : str
-        Output path for read 2 FASTQ.
-    num_samples : int
-        Number of samples in the intersection BED.
-    max_seqs : int, optional
-        Maximum haplotype sequences per read pair, by default 64.
-
-    Returns
-    -------
-    tuple[int, int]
-        (pairs_processed, haplotypes_generated).
-    """
+def remap_chromosome_multi_single(
+    bam_path: str,
+    intersect_bed: str,
+    chrom: str,
+    out_fq: str,
+    num_samples: int,
+    max_seqs: int = 64,
+) -> tuple[int, int]:
+    """Remap single-end reads for a single chromosome (multi-sample)."""
     ...
 
 def remap_all_chromosomes(
@@ -406,31 +281,22 @@ def remap_all_chromosomes(
     parallel: bool = True,
     num_threads: int = 0,
     insert_qual: int = 30,
+    telemetry: dict[str, int] | None = None,
 ) -> tuple[int, int]:
-    """Remap all chromosomes in parallel.
+    """Remap paired-end reads across all chromosomes."""
+    ...
 
-    Parameters
-    ----------
-    bam_path : str
-        Path to BAM file.
-    intersect_bed : str
-        Path to bedtools intersect output.
-    out_r1 : str
-        Output path for read 1 FASTQ.
-    out_r2 : str
-        Output path for read 2 FASTQ.
-    max_seqs : int, optional
-        Maximum haplotype sequences per read pair, by default 64.
-    parallel : bool, optional
-        Use parallel processing, by default True.
-    num_threads : int, optional
-        Number of threads (0 = auto-detect), by default 0.
-
-    Returns
-    -------
-    tuple[int, int]
-        (pairs_processed, haplotypes_generated).
-    """
+def remap_all_chromosomes_single(
+    bam_path: str,
+    intersect_bed: str,
+    out_fq: str,
+    max_seqs: int = 64,
+    parallel: bool = True,
+    num_threads: int = 0,
+    insert_qual: int = 30,
+    telemetry: dict[str, int] | None = None,
+) -> tuple[int, int]:
+    """Remap single-end reads across all chromosomes."""
     ...
 
 # BAM filtering functions
@@ -442,31 +308,9 @@ def filter_bam_wasp(
     threads: int = 1,
     same_locus_slop: int = 0,
     expected_sidecar: str | None = None,
+    is_paired: bool | None = None,
 ) -> tuple[int, int, int]:
-    """Filter BAM reads using WASP mapping filter.
-
-    Parameters
-    ----------
-    to_remap_bam : str
-        Path to BAM file with reads to remap.
-    remapped_bam : str
-        Path to remapped BAM file.
-    remap_keep_bam : str
-        Output path for kept reads.
-    keep_read_file : str | None, optional
-        Output path for read names, by default None.
-    threads : int, optional
-        Number of threads, by default 1.
-    same_locus_slop : int, optional
-        Slop for same-locus detection, by default 0.
-    expected_sidecar : str | None, optional
-        Path to expected positions sidecar file, by default None.
-
-    Returns
-    -------
-    tuple[int, int, int]
-        (kept_count, filtered_count, total_count).
-    """
+    """Filter BAM reads using WASP mapping filter."""
     ...
 
 def filter_bam_wasp_with_sidecar(
@@ -477,34 +321,12 @@ def filter_bam_wasp_with_sidecar(
     threads: int = 1,
     same_locus_slop: int = 0,
     expected_sidecar: str | None = None,
+    is_paired: bool | None = None,
 ) -> tuple[int, int, int]:
-    """Filter BAM reads using WASP mapping filter with explicit sidecar argument.
-
-    Parameters
-    ----------
-    to_remap_bam : str
-        Path to BAM file with reads to remap.
-    remapped_bam : str
-        Path to remapped BAM file.
-    remap_keep_bam : str
-        Output path for kept reads.
-    keep_read_file : str | None, optional
-        Output path for read names, by default None.
-    threads : int, optional
-        Number of threads, by default 1.
-    same_locus_slop : int, optional
-        Slop for same-locus detection, by default 0.
-    expected_sidecar : str | None, optional
-        Path to expected positions sidecar file (CIGAR-aware), by default None.
-
-    Returns
-    -------
-    tuple[int, int, int]
-        (kept_count, filtered_count, total_count).
-    """
+    """Filter BAM reads using WASP mapping filter with explicit sidecar argument."""
     ...
 
-def filter_bam_by_variants(
+def filter_bam_by_variants_py(
     bam_path: str,
     bed_path: str,
     remap_bam_path: str,
@@ -512,32 +334,11 @@ def filter_bam_by_variants(
     is_paired: bool = True,
     threads: int = 4,
 ) -> tuple[int, int, int]:
-    """Filter BAM by variant overlap.
-
-    Parameters
-    ----------
-    bam_path : str
-        Input BAM file (should be coordinate-sorted).
-    bed_path : str
-        Variant BED file (chrom, start, stop, ref, alt, GT).
-    remap_bam_path : str
-        Output BAM for reads needing remapping.
-    keep_bam_path : str
-        Output BAM for reads not needing remapping.
-    is_paired : bool, optional
-        Whether reads are paired-end, by default True.
-    threads : int, optional
-        Number of threads to use, by default 4.
-
-    Returns
-    -------
-    tuple[int, int, int]
-        (remap_count, keep_count, unique_names).
-    """
+    """Filter BAM by variant overlap."""
     ...
 
 # Unified pipeline functions
-def unified_make_reads(
+def unified_make_reads_py(
     bam_path: str,
     bed_path: str,
     out_r1: str,
@@ -553,47 +354,10 @@ def unified_make_reads(
     remap_names_path: str | None = None,
     pair_buffer_reserve: int = 100000,
 ) -> UnifiedStats:
-    """Unified single-pass make-reads pipeline.
-
-    Parameters
-    ----------
-    bam_path : str
-        Input BAM file (should be coordinate-sorted).
-    bed_path : str
-        Variant BED file (chrom, start, stop, ref, alt, GT).
-    out_r1 : str
-        Output path for read 1 FASTQ.
-    out_r2 : str
-        Output path for read 2 FASTQ.
-    max_seqs : int, optional
-        Maximum haplotype sequences per read pair, by default 64.
-    threads : int, optional
-        Number of threads to use, by default 8.
-    channel_buffer : int, optional
-        Channel buffer size for streaming, by default 50000.
-    compression_threads : int, optional
-        Threads per FASTQ file for gzip, by default 1.
-    compress_output : bool, optional
-        Whether to gzip output, by default True.
-    indel_mode : bool, optional
-        Enable indel processing, by default False.
-    max_indel_size : int, optional
-        Maximum indel size to process, by default 50.
-    keep_no_flip_names_path : str | None, optional
-        Path to write names of kept reads without flip, by default None.
-    remap_names_path : str | None, optional
-        Path to write names of remapped reads, by default None.
-    pair_buffer_reserve : int, optional
-        Pair buffer reserve size, by default 100000.
-
-    Returns
-    -------
-    UnifiedStats
-        Dictionary with processing statistics.
-    """
+    """Unified single-pass make-reads pipeline."""
     ...
 
-def unified_make_reads_parallel(
+def unified_make_reads_parallel_py(
     bam_path: str,
     bed_path: str,
     out_r1: str,
@@ -609,53 +373,26 @@ def unified_make_reads_parallel(
     remap_names_path: str | None = None,
     pair_buffer_reserve: int = 100000,
 ) -> UnifiedStats:
-    """Parallel unified pipeline - processes chromosomes in parallel.
-
-    Requires BAM to be coordinate-sorted and indexed (.bai file must exist).
-    Falls back to sequential if BAM index is missing.
-
-    Parameters
-    ----------
-    bam_path : str
-        Input BAM file (must be coordinate-sorted and indexed).
-    bed_path : str
-        Variant BED file (chrom, start, stop, ref, alt, GT).
-    out_r1 : str
-        Output path for read 1 FASTQ.
-    out_r2 : str
-        Output path for read 2 FASTQ.
-    max_seqs : int, optional
-        Maximum haplotype sequences per read pair, by default 64.
-    threads : int, optional
-        Number of threads to use, by default 8.
-    channel_buffer : int, optional
-        Channel buffer size for streaming, by default 50000.
-    compression_threads : int, optional
-        Threads per FASTQ file for gzip, by default 1.
-    compress_output : bool, optional
-        Whether to gzip output, by default True.
-    indel_mode : bool, optional
-        Enable indel processing, by default False.
-    max_indel_size : int, optional
-        Maximum indel size to process, by default 50.
-    keep_no_flip_names_path : str | None, optional
-        Path to write names of kept reads without flip, by default None.
-    remap_names_path : str | None, optional
-        Path to write names of remapped reads, by default None.
-    pair_buffer_reserve : int, optional
-        Pair buffer reserve size, by default 100000.
-
-    Returns
-    -------
-    UnifiedStats
-        Dictionary with processing statistics.
-    """
+    """Parallel unified pipeline - processes chromosomes in parallel."""
     ...
 
-RESEARCH_LINEAR: bool
-
-def research_linear_enabled() -> bool:
-    """Return True when the bounded linear dispersion optimizer is compiled in."""
+def _internal_legacy_unified_make_reads_test_only_py(
+    bam_path: str,
+    bed_path: str,
+    out_r1: str,
+    out_r2: str,
+    max_seqs: int = 64,
+    threads: int = 8,
+    channel_buffer: int = 50000,
+    compression_threads: int = 1,
+    compress_output: bool = True,
+    indel_mode: bool = False,
+    max_indel_size: int = 50,
+    keep_no_flip_names_path: str | None = None,
+    remap_names_path: str | None = None,
+    pair_buffer_reserve: int = 100000,
+) -> UnifiedStats:
+    """Internal test-only binding for legacy unified make-reads trim invariants."""
     ...
 
 # Analysis functions
@@ -668,24 +405,31 @@ def analyze_imbalance(
     region_col: str | None = None,
     numeric_policy: str | None = None,
 ) -> list[ImbalanceResult]:
-    """Analyze allelic imbalance using beta-binomial model.
+    """Analyze allelic imbalance using beta-binomial model."""
+    ...
 
-    Parameters
-    ----------
-    tsv_path : str
-        Path to TSV file with allele counts.
-    min_count : int, optional
-        Minimum total count threshold, by default 10.
-    pseudocount : int, optional
-        Pseudocount to add to allele counts, by default 1.
-    method : str, optional
-        Analysis method ("single" or "linear"), by default "single".
+def analyze_imbalance_with_offset_py(
+    tsv_path: str,
+    offset_rows: list[tuple[str, int, str, str, float, float]],
+    min_count: int = 10,
+    pseudocount: int = 1,
+    method: str = "single",
+    phased: bool = False,
+    region_col: str | None = None,
+) -> list[OffsetImbalanceResult]:
+    """Experimental opt-in offset Beta-Binomial imbalance analyzer."""
+    ...
 
-    Returns
-    -------
-    list[ImbalanceResult]
-        List of imbalance results per region.
-    """
+def evaluate_offset_betabinom_batch_py(
+    batch: list[tuple[int, int, float, float]],
+    rho: float = 0.02,
+    pseudocount: float = 1.0,
+) -> list[tuple[float, float, float, float]]:
+    """Parallel batch evaluator for capture-offset beta-binomial tests."""
+    ...
+
+def bh_fdr_adjust_py(pvals: list[float]) -> list[float]:
+    """Benjamini-Hochberg FDR p-value adjustment."""
     ...
 
 def analyze_imbalance_run(
@@ -703,10 +447,7 @@ def analyze_imbalance_run(
     exact_snv: bool | None = None,
     numeric_policy: str | None = None,
 ) -> ImbalanceRun:
-    """Analyze with optional fixed dispersion and archived chi-square LRT p-values.
-
-    exact_snv=True is rejected; None/False preserve the archived method.
-    """
+    """Analyze with optional fixed dispersion and archived chi-square LRT p-values."""
     ...
 
 def fit_imbalance_dispersion(
@@ -719,4 +460,148 @@ def fit_imbalance_dispersion(
     numeric_policy: str | None = None,
 ) -> DispersionFit:
     """Fit reusable nuisance parameters from independent SNV observations."""
+    ...
+
+# Production indel combinatorics, focal-patch supplement, and repeat-completion bindings
+def fast_extract_fastq_subset_py(
+    fastq_r1: str,
+    fastq_r2: str,
+    wanted_qnames: list[str],
+    out_tsv_path: str,
+    compute_overlap: bool,
+    out_k2_r1: str | None = None,
+    out_k2_r2: str | None = None,
+) -> dict[str, Any]:
+    """Extract a subset of paired FASTQ records matching wanted query names."""
+    ...
+
+def prepare_combinatorics_queries_batch_py(
+    clusters: list[dict[str, Any]],
+    fragments: list[dict[str, Any]],
+    constructor: str = "twin5p",
+    insert_qual: int = 20,
+    num_threads: int = 4,
+    engine_config: dict[str, Any] | None = None,
+) -> Any:
+    """Prepare counterfactual combinatorics remap queries in batch."""
+    ...
+
+def evaluate_combinatorics_remap_batch_py(
+    clusters: list[dict[str, Any]],
+    fragments: list[dict[str, Any]],
+    constructor: str = "twin5p",
+    background_policy: str = "marginalized",
+    insert_qual: int = 20,
+    num_threads: int = 4,
+    decoy_windows_are_unidirectional: bool = False,
+    engine_config: dict[str, Any] | None = None,
+) -> Any:
+    """Evaluate remapped counterfactual combinatorics fragments in batch."""
+    ...
+
+def merge_and_clamp_decoy_intervals_py(
+    raw_hits: list[tuple[str, int, int]],
+    contig_lengths: dict[str, int],
+    decoy_pad_bp: int = 180,
+    max_windows: int = 64,
+) -> tuple[bool, list[tuple[str, int, int]]]:
+    """Merge, pad, clamp, and cap decoy alignment intervals."""
+    ...
+
+def fast_extract_uncaptured_fastq_for_supplement_py(
+    fq1_path: str,
+    fq2_path: str,
+    skip_qnames: list[str],
+    out_r1: str,
+    out_r2: str,
+) -> int:
+    """Extract uncaptured FASTQ pairs for capture-supplement alignment."""
+    ...
+
+def harvest_combinatorics_bam_tags_py(
+    bam_path: str,
+    valid_target_lids: list[str],
+    pure_snvs: list[tuple[str, int, str, str, str]],
+    is_joint: bool = False,
+    threads: int = 1,
+) -> tuple[list[tuple[str, str, str, bool]], list[tuple[str, str, str]]]:
+    """Harvest certified WASP2 combinatorics SAM tags and joint SNV votes."""
+    ...
+
+def fit_shrunk_empirical_isize_log_pmf_py(
+    isizes: list[int],
+    sigma0: float = 7.5,
+    beta: float = 0.03,
+) -> list[float]:
+    """Fit shrunk empirical insert-size log PMF table."""
+    ...
+
+def match_focal_patch_v2_csr_batch_py(
+    contigs_py: list[Any],
+    pairs_py: list[tuple[str, str, str, int | None]],
+    num_threads: int = 6,
+) -> dict[str, Any]:
+    """Match paired-end reads against focal-patch-v2 CSR syncmer index."""
+    ...
+
+def fetch_fasta_windows_batch_py(
+    fasta_path: str,
+    intervals: list[tuple[str, int, int]],
+) -> list[str]:
+    """Fetch uppercase FASTA sequences for a batch of intervals."""
+    ...
+
+def merge_and_fetch_decoy_windows_py(
+    fasta_path: str,
+    raw_intervals: list[tuple[str, int, int]],
+    pad_bp: int = 180,
+    max_windows: int = 64,
+) -> tuple[bool, list[str], list[str]]:
+    """Merge, clamp, cap, and fetch FASTA decoy windows and labels."""
+    ...
+
+def merge_sorted_bams_and_index_py(
+    keep_bam_path: str,
+    extra_bam_paths: list[str],
+    out_bam_path: str,
+    prov_comment: str,
+    supp_fallback_bam_path: str | None = None,
+    accepted_qnames: list[str] = ...,
+    build_index: bool = True,
+    threads: int = 1,
+) -> None:
+    """Merge coordinate-sorted BAMs, stamp provenance header, and optionally index."""
+    ...
+
+def sort_and_merge_small_bams_py(
+    in_bam_paths: list[str],
+    out_bam_path: str,
+    build_index: bool = False,
+    threads: int = 1,
+) -> None:
+    """Sort and merge small BAM files natively."""
+    ...
+
+def fast_single_pass_patch_v2_and_candidates_py(
+    fq1_path: str,
+    fq2_path: str,
+    s0_wanted_qnames: list[str],
+    skip_for_patch_qnames: list[str],
+    s0_proper_pair_as_map: dict[str, int],
+    csr_contigs: list[Any],
+    candidate_tsv_out: str,
+    bam_spliced_qnames: list[str],
+    threads: int,
+) -> tuple[int, float, list[Any], list[str]]:
+    """Single-pass focal-patch-v2 rescue and candidate FASTQ extraction."""
+    ...
+
+def certify_repeat_incomplete_batch_py(
+    fasta_path: str,
+    reqs: list[tuple[dict[str, Any], dict[str, Any], str]],
+    insert_qual: int = 20,
+    num_threads: int = 4,
+    engine_config: dict[str, Any] | None = None,
+) -> tuple[list[tuple[bool, list[str]]], dict[str, Any]]:
+    """Certify repeat-incomplete candidate placements against FASTA."""
     ...

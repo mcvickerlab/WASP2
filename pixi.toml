@@ -73,15 +73,15 @@ dev = { features = ["dev"], solve-group = "default" }
 
 [tasks]
 # Quick verification
-verify = "wasp2-count --help && wasp2-map --help && wasp2-analyze --help && python -c 'import wasp2_rust; print(\"OK\")'"
+verify = "wasp2-count --help && wasp2-map --help && wasp2-analyze --help && python -c 'import wasp2, wasp2_rust; assert wasp2.__version__ == wasp2_rust.__version__, (wasp2.__version__, wasp2_rust.__version__); assert wasp2_rust.research_linear_enabled() is True; print(\"OK\", wasp2.__version__)'"
 # Build Rust extension
 build = "maturin develop --release -m rust/Cargo.toml"
 
 [feature.dev.tasks]
 # Run tests
-test = "pytest tests/ -v --tb=short --ignore=tests/benchmarks -m 'not benchmark'"
+test = "pytest tests/ -v --tb=short --ignore=tests/benchmarks --ignore=tests/sanity -m 'not benchmark and not sanity'"
 test-mapping-parity = "pytest tests/mapping/ tests/regression/test_quickbench*.py -v --tb=short"
 # Run benchmarks
 bench = "pytest tests/benchmarks/ -v --tb=short"
 # Lint
-lint = "ruff check src/ tests/"
+lint = "ruff check src/ tests/ scripts/"

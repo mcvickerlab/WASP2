@@ -160,12 +160,17 @@ def process_bam(
 
     # Sort the remap BAM (Rust outputs unsorted)
     remap_bam_tmp = remap_bam + ".sorting.tmp"
-    subprocess.run(
-        ["samtools", "sort", "-@", str(threads), "-o", remap_bam_tmp, remap_bam], check=True
-    )
-    os.rename(remap_bam_tmp, remap_bam)
-
-    subprocess.run(["samtools", "index", "-@", str(threads), str(remap_bam)], check=True)
+    try:
+        subprocess.run(
+            ["samtools", "sort", "-@", str(threads), "-o", remap_bam_tmp, remap_bam], check=True
+        )
+        os.rename(remap_bam_tmp, remap_bam)
+        subprocess.run(["samtools", "index", "-@", str(threads), str(remap_bam)], check=True)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(
+            "samtools is required for BAM sorting/indexing/merging but was not found on PATH. "
+            "Install samtools (e.g., `mamba install -c bioconda samtools`)."
+        ) from exc
 
     return remap_bam
 

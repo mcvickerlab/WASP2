@@ -1,0 +1,760 @@
+{
+  "mapping.run_mapping:run_make_remap_reads": [
+    {
+      "name": "bam_file",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": false
+    },
+    {
+      "name": "variant_file",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": false
+    },
+    {
+      "name": "is_paired",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "samples",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "is_phased",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "out_dir",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "temp_loc",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "out_json",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "include_indels",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": false
+    },
+    {
+      "name": "max_indel_len",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": 10
+    },
+    {
+      "name": "biallelic_only",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": true
+    },
+    {
+      "name": "insert_qual",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": 30
+    },
+    {
+      "name": "max_seqs",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": 64
+    },
+    {
+      "name": "threads",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": 1
+    }
+  ],
+  "mapping.run_mapping:run_wasp_filt": [
+    {
+      "name": "remapped_bam",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": false
+    },
+    {
+      "name": "to_remap_bam",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": false
+    },
+    {
+      "name": "keep_bam",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": false
+    },
+    {
+      "name": "wasp_out_bam",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": false
+    },
+    {
+      "name": "remap_keep_bam",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "remap_keep_file",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "threads",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": 1
+    },
+    {
+      "name": "use_rust",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": true
+    },
+    {
+      "name": "same_locus_slop",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": 0
+    },
+    {
+      "name": "is_paired",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "_wasp_data_json_path",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    }
+  ],
+  "counting.count_alleles:make_count_df": [
+    {
+      "name": "bam_file",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": false
+    },
+    {
+      "name": "df",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": false
+    },
+    {
+      "name": "use_rust",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": true
+    }
+  ],
+  "counting.run_counting:run_count_variants": [
+    {
+      "name": "bam_file",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": false
+    },
+    {
+      "name": "variant_file",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": false
+    },
+    {
+      "name": "region_file",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "samples",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "use_region_names",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": false
+    },
+    {
+      "name": "out_file",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "temp_loc",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "gene_feature",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "gene_attribute",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "gene_parent",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "use_rust",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": true
+    },
+    {
+      "name": "precomputed_vcf_bed",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "precomputed_intersect",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "include_indels",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": false
+    },
+    {
+      "name": "biallelic_only",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": true
+    }
+  ],
+  "counting.run_counting_cohort:run_count_cohort": [
+    {
+      "name": "donor_manifest",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": false
+    },
+    {
+      "name": "variant_file",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": false
+    },
+    {
+      "name": "output_dir",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": false
+    },
+    {
+      "name": "unit",
+      "kind": "KEYWORD_ONLY",
+      "has_default": false
+    },
+    {
+      "name": "region_file",
+      "kind": "KEYWORD_ONLY",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "use_region_names",
+      "kind": "KEYWORD_ONLY",
+      "has_default": true,
+      "default": true
+    }
+  ],
+  "counting.run_counting_sc:run_count_variants_sc": [
+    {
+      "name": "bam_file",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": false
+    },
+    {
+      "name": "variant_file",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": false
+    },
+    {
+      "name": "barcode_file",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": false
+    },
+    {
+      "name": "feature_file",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "samples",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "use_region_names",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": false
+    },
+    {
+      "name": "out_file",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "temp_loc",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "biallelic_only",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": true
+    },
+    {
+      "name": "variants_mode",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": "snv"
+    },
+    {
+      "name": "include_indels",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": false
+    },
+    {
+      "name": "max_indel_len",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": 20
+    }
+  ],
+  "analysis.run_analysis:run_ai_analysis": [
+    {
+      "name": "count_file",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": false
+    },
+    {
+      "name": "min_count",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "pseudocount",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "phased",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "model",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "out_file",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "region_col",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "groupby",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "per_variant",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": false
+    },
+    {
+      "name": "scope",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "unit",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "dispersion_scope",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": "per-donor"
+    },
+    {
+      "name": "min_donor_observations",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": 50
+    },
+    {
+      "name": "expected_manifest_sha256",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "capture_offset_mode",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": "none"
+    },
+    {
+      "name": "capture_offset_file",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "capture_offset_value",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "experimental_context_calibration",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": false
+    },
+    {
+      "name": "reference",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "calibration_mode",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "matched_control_counts",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "anchor_dispersion_counts",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "fixed_family_fdr",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": false
+    },
+    {
+      "name": "numeric_policy",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    }
+  ],
+  "analysis.run_analysis_sc:run_ai_analysis_sc": [
+    {
+      "name": "count_file",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": false
+    },
+    {
+      "name": "bc_map",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": false
+    },
+    {
+      "name": "min_count",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "pseudocount",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "phase",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "sample",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "groups",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "out_file",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "z_cutoff",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    }
+  ],
+  "analysis.run_compare_ai:run_ai_comparison": [
+    {
+      "name": "count_file",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": false
+    },
+    {
+      "name": "bc_map",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": false
+    },
+    {
+      "name": "min_count",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "pseudocount",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "phase",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "sample",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "groups",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "out_file",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "z_cutoff",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "numeric_policy",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": true,
+      "default": null
+    }
+  ],
+  "wasp2.alt_projection:AltProjectionIndex.from_alt_file": [
+    {
+      "name": "alt_path",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": false
+    },
+    {
+      "name": "contig_lengths",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": false
+    }
+  ],
+  "wasp2.alt_projection:AltProjectionIndex.project": [
+    {
+      "name": "self",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": false
+    },
+    {
+      "name": "chrom",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": false
+    },
+    {
+      "name": "start0",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": false
+    },
+    {
+      "name": "end0",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": false
+    }
+  ],
+  "wasp2.alt_projection:AltProjectionIndex.verify_competitor_set": [
+    {
+      "name": "self",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": false
+    },
+    {
+      "name": "decoy_labels",
+      "kind": "KEYWORD_ONLY",
+      "has_default": false
+    },
+    {
+      "name": "decoy_seqs",
+      "kind": "KEYWORD_ONLY",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "raw_hits",
+      "kind": "KEYWORD_ONLY",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "focal_chrom",
+      "kind": "KEYWORD_ONLY",
+      "has_default": false
+    },
+    {
+      "name": "focal_pos0",
+      "kind": "KEYWORD_ONLY",
+      "has_default": false
+    },
+    {
+      "name": "focal_ref",
+      "kind": "KEYWORD_ONLY",
+      "has_default": false
+    },
+    {
+      "name": "fasta",
+      "kind": "KEYWORD_ONLY",
+      "has_default": false
+    },
+    {
+      "name": "flank_bp",
+      "kind": "KEYWORD_ONLY",
+      "has_default": true,
+      "default": 25
+    }
+  ],
+  "wasp2.alt_projection:AltProjectionIndex.verify_window": [
+    {
+      "name": "self",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": false
+    },
+    {
+      "name": "chrom",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": false
+    },
+    {
+      "name": "start0",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": false
+    },
+    {
+      "name": "end0",
+      "kind": "POSITIONAL_OR_KEYWORD",
+      "has_default": false
+    },
+    {
+      "name": "focal_chrom",
+      "kind": "KEYWORD_ONLY",
+      "has_default": false
+    },
+    {
+      "name": "focal_pos0",
+      "kind": "KEYWORD_ONLY",
+      "has_default": false
+    },
+    {
+      "name": "focal_ref",
+      "kind": "KEYWORD_ONLY",
+      "has_default": false
+    },
+    {
+      "name": "fasta",
+      "kind": "KEYWORD_ONLY",
+      "has_default": false
+    },
+    {
+      "name": "alt_seq",
+      "kind": "KEYWORD_ONLY",
+      "has_default": true,
+      "default": null
+    },
+    {
+      "name": "flank_bp",
+      "kind": "KEYWORD_ONLY",
+      "has_default": true,
+      "default": 25
+    }
+  ]
+}

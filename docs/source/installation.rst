@@ -36,7 +36,9 @@ Via Bioconda
 
 Bioconda installs WASP2 together with the external command-line tools required
 by mapping and counting workflows, including ``samtools``, ``bcftools``, and
-``bedtools``.
+``bedtools``. Bioconda builds currently target **Python 3.11 and 3.12** across
+``linux-64``, ``linux-aarch64``, ``osx-64``, and ``osx-arm64``; use PyPI or a
+container image if you require Python 3.10 or 3.13.
 
 Via PyPI
 --------
@@ -88,6 +90,10 @@ command below so ``import polars`` loads the non-AVX2 runtime cleanly:
    pip install "wasp2[legacy-cpu]" && \
      pip uninstall -y polars && \
      pip install --force-reinstall --no-deps "polars-lts-cpu>=1.0.0,<2.0"
+
+Avoid running subsequent ``pip install`` commands without ``--no-deps`` in that
+environment, as dependency resolution may reinstall the standard AVX2
+``polars`` wheel alongside ``polars-lts-cpu``.
 
 If compiling WASP2 from source for a heterogeneous HPC cluster, do **not** set
 ``RUSTFLAGS="-C target-cpu=native"``. From a WASP2 source checkout, you can run
@@ -146,9 +152,10 @@ Or with Singularity:
 
 You can also build a SIF locally from ``Singularity.def`` in the repository
 (``apptainer build wasp2.sif Singularity.def``) or download the attested
-``wasp2_<VERSION>.sif`` artifact attached to each GitHub Release. See
-``docs/CONTAINER_USAGE.md`` in the repository for full container and
-supply-chain verification details.
+``wasp2_<VERSION>.sif`` artifact (``linux/amd64``) attached to each GitHub
+Release. See
+`docs/CONTAINER_USAGE.md <https://github.com/mcvickerlab/WASP2/blob/master/docs/CONTAINER_USAGE.md>`_
+for full container, platform, and supply-chain verification details.
 
 Development Installation
 ------------------------
@@ -157,7 +164,10 @@ Building from source requires:
 
 * Rust ``1.88`` or newer (``rustc`` and ``cargo``)
 * A C/C++ compiler, ``cmake`` (``>=3.14``), ``libclang``, and ``pkg-config``
-* ``maturin`` (``>=1.6,<2.0``)
+  (on macOS, install ``brew install llvm@19`` and set
+  ``export LIBCLANG_PATH="$(brew --prefix llvm@19)/lib"`` if ``bindgen`` cannot
+  locate ``libclang`` automatically)
+* ``maturin`` (``>=1.9,<2.0``)
 
 In ``rust/Cargo.toml``, the ``research-linear`` feature (bounded endpoint-logit
 linear dispersion optimizer) is enabled in **default Cargo features**, so

@@ -19,8 +19,8 @@ authors:
     affiliation: "UC San Diego"
 
   # Institutional author - add individual contributors to authors list above if needed
-  - name: "McVicker Lab"
-    affiliation: "Salk Institute for Biological Studies"
+  - name: "McVicker Lab, Salk Institute for Biological Studies"
+    website: "https://mcvicker.salk.edu/"
 
 version: "1.5.0"
 license: MIT

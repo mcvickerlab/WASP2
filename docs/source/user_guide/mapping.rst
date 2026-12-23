@@ -411,7 +411,9 @@ Command Reference
 **Legacy compatibility flags:**
 
 * ``--use-rust`` / ``--no-rust`` (hidden): deprecated compatibility flag;
-  remapping filtering always requires the native Rust extension.
+  remapping filtering always requires the native Rust extension, so passing
+  ``--no-rust`` fails closed immediately with exit code **2** (and
+  ``use_rust=False`` in the Python API raises ``ValueError``).
 
 Interpreting Outputs
 --------------------
