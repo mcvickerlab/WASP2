@@ -1288,3 +1288,62 @@ def test_container_smoke_test_checks_research_linear_and_count_cohort():
     script = (ROOT / "scripts/container_smoke_test.sh").read_text()
     assert "research_linear_enabled()" in script
     assert "wasp2-count count-cohort" in script
+
+
+def test_public_install_check_resolves_wolfi_symlinked_python_scripts(tmp_path, monkeypatch):
+    """Wolfi symlinks /usr/local/bin/python -> /usr/bin/python3.13 while scripts live in /usr/bin."""
+    checker = load_script("public_install_check")
+    usr_bin = tmp_path / "usr" / "bin"
+    local_bin = tmp_path / "usr" / "local" / "bin"
+    usr_bin.mkdir(parents=True)
+    local_bin.mkdir(parents=True)
+
+    real_py = usr_bin / "python3.13"
+    real_py.write_text("#!/bin/sh\n")
+    symlink_py = local_bin / "python"
+    symlink_py.symlink_to(real_py)
+    for cmd in checker.CLI_COMMANDS:
+        (usr_bin / cmd).write_text("#!/bin/sh\n")
+
+    # Simulate system/Wolfi Python (not a virtualenv: sys.prefix == sys.base_prefix)
+    monkeypatch.setattr(checker.sys, "prefix", "/usr")
+    monkeypatch.setattr(checker.sys, "base_prefix", "/usr")
+
+    # Even if sysconfig points elsewhere, resolved symlink parent (/usr/bin) locates all 3 scripts
+    monkeypatch.setattr(checker.sysconfig, "get_path", lambda name: str(tmp_path / "other"))
+    assert checker.resolve_scripts_dir(symlink_py) == usr_bin.resolve()
+
+    # When sysconfig.get_path("scripts") points to /usr/bin, it also resolves cleanly
+    monkeypatch.setattr(checker.sysconfig, "get_path", lambda name: str(usr_bin))
+    assert checker.resolve_scripts_dir(symlink_py) == usr_bin
+
+
+def test_public_install_check_prefers_venv_bin_and_fails_closed(tmp_path, monkeypatch):
+    checker = load_script("public_install_check")
+    venv_bin = tmp_path / "venv" / "bin"
+    sys_bin = tmp_path / "sys" / "bin"
+    venv_bin.mkdir(parents=True)
+    sys_bin.mkdir(parents=True)
+
+    sys_py = sys_bin / "python3.13"
+    sys_py.write_text("#!/bin/sh\n")
+    venv_py = venv_bin / "python"
+    venv_py.symlink_to(sys_py)
+    for cmd in checker.CLI_COMMANDS:
+        (venv_bin / cmd).write_text("#!/bin/sh\n")
+        (sys_bin / cmd).write_text("#!/bin/sh\n")
+
+    monkeypatch.setattr(checker.sys, "prefix", str(tmp_path / "venv"))
+    monkeypatch.setattr(checker.sys, "base_prefix", str(tmp_path / "sys"))
+    monkeypatch.setattr(checker.sysconfig, "get_path", lambda name: str(venv_bin))
+    # Active virtualenv takes precedence over base/system scripts dir
+    assert checker.resolve_scripts_dir(venv_py) == venv_bin
+
+    # A broken virtualenv must NOT leak to base_prefix scripts via symlink resolution
+    broken_venv_bin = tmp_path / "broken_venv" / "bin"
+    broken_venv_bin.mkdir(parents=True)
+    broken_py = broken_venv_bin / "python"
+    broken_py.symlink_to(sys_py)
+    monkeypatch.setattr(checker.sys, "prefix", str(tmp_path / "broken_venv"))
+    monkeypatch.setattr(checker.sysconfig, "get_path", lambda name: str(broken_venv_bin))
+    assert checker.resolve_scripts_dir(broken_py) == broken_venv_bin
