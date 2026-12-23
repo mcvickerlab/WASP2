@@ -44,7 +44,19 @@ def test_citation_cff_valid_schema_and_no_entity_affiliation() -> None:
     assert re.search(
         rf'^version:\s*"{re.escape(cargo["package"]["version"])}"\s*$', text, re.MULTILINE
     )
-    assert not re.search(r"^date-released:", text, re.MULTILINE)
+    date_match = re.search(r'^date-released:\s*"([^"]+)"\s*$', text, re.MULTILINE)
+    if date_match is not None:
+        release_date = date_match.group(1)
+        assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", release_date), release_date
+        changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+        assert (
+            re.search(
+                rf"^## \[{re.escape(cargo['package']['version'])}\] - {re.escape(release_date)}\s*$",
+                changelog,
+                re.MULTILINE,
+            )
+            is not None
+        ), "CITATION.cff date-released must match CHANGELOG.md release heading"
 
     # Parse authors block to ensure no entity author (`- name:`) carries illegal `affiliation:`
     authors_match = re.search(r"^authors:\s*\n((?:[ \t]+.*\n|#.*\n|\s*\n)*)", text, re.MULTILINE)

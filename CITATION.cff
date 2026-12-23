@@ -23,6 +23,7 @@ authors:
     website: "https://mcvicker.salk.edu/"
 
 version: "1.5.0"
+date-released: "2026-12-23"
 license: MIT
 
 repository-code: "https://github.com/mcvickerlab/WASP2"
