@@ -1,0 +1,207 @@
+# WASP2 CI Extended workflow (CI-C)
+# Runs scheduled stress, numerical extremes, extended Hypothesis properties,
+# and targeted mutation checks without slowing down routine pull-request CI.
+
+name: CI Extended
+
+on:
+  schedule:
+    # Weekly Sunday 05:23 UTC
+    - cron: "23 5 * * 0"
+  workflow_dispatch:
+    inputs:
+      stress_scale:
+        description: "Stress workload scale ('extended' or 'default')"
+        required: false
+        default: "extended"
+        type: choice
+        options:
+          - extended
+          - default
+
+concurrency:
+  group: ci-extended-${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  # ===========================================================================
+  # Extended stress, numerical extremes & Hypothesis scientific properties
+  # ===========================================================================
+  stress-and-extremes:
+    name: Stress & Numerical Extremes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libhts-dev \
+            libbz2-dev \
+            liblzma-dev \
+            zlib1g-dev \
+            libssl-dev \
+            pkg-config \
+            libclang-dev \
+            samtools \
+            bcftools
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7  # stable
+
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba  # v0.0.11
+
+      - name: Configure sccache
+        run: |
+          echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884  # v10.3.0
+
+      - name: Build and install release wheel with maturin
+        run: |
+          uv venv --python "$(command -v python)" .venv
+          source .venv/bin/activate
+          uv pip install maturin
+          export PYO3_PYTHON="$(command -v python)"
+          maturin build --locked --release -i "$PYO3_PYTHON" -o "$RUNNER_TEMP/wheels"
+          uv pip install "$RUNNER_TEMP"/wheels/*.whl pytest hypothesis==6.138.15
+          uv pip check
+
+      - name: Verify Rust extension and research-linear support
+        run: |
+          source .venv/bin/activate
+          python -c "import wasp2_rust; assert getattr(wasp2_rust, 'RESEARCH_LINEAR', False) is True; assert wasp2_rust.research_linear_enabled() is True; print('wasp2_rust loaded:', wasp2_rust.__file__)"
+
+      - name: Run extended stress and numerical extremes suite
+        env:
+          WASP2_STRESS_SCALE: ${{ inputs.stress_scale || 'extended' }}
+        run: |
+          source .venv/bin/activate
+          pytest tests/test_stress_and_extremes.py -v --tb=short \
+            --junitxml=stress-results.xml -o junit_family=xunit1
+
+      - name: Run extended Hypothesis scientific properties profile
+        run: |
+          source .venv/bin/activate
+          python - <<'PY'
+          import pytest
+          from hypothesis import settings
+
+          settings.register_profile(
+              "ci-extended",
+              max_examples=2000,
+              deadline=None,
+              database=None,
+              print_blob=True,
+          )
+          settings.load_profile("ci-extended")
+          rc = pytest.main(
+              [
+                  "tests/test_scientific_properties.py",
+                  "-v",
+                  "--tb=short",
+                  "--hypothesis-profile=ci-extended",
+                  "--hypothesis-show-statistics",
+                  "--junitxml=hypothesis-results.xml",
+                  "-o",
+                  "junit_family=xunit1",
+              ]
+          )
+          if rc:
+              raise SystemExit(rc)
+          PY
+
+      - name: Upload extended stress test results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: ci-extended-stress-results
+          path: |
+            stress-results.xml
+            hypothesis-results.xml
+          retention-days: 14
+          if-no-files-found: warn
+
+  # ===========================================================================
+  # Targeted mutation testing of scientific guard predicates
+  # ===========================================================================
+  mutation-checks:
+    name: Mutation Checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libhts-dev \
+            libbz2-dev \
+            liblzma-dev \
+            zlib1g-dev \
+            libssl-dev \
+            pkg-config \
+            libclang-dev
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
+        with:
+          python-version: "3.12"
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@4be9e76fd7c4901c61fb841f559994984270fce7  # stable
+
+      - name: Set up sccache
+        uses: mozilla-actions/sccache-action@fc920bf0ec8de6ee65d409111f7ec508035751ba  # v0.0.11
+
+      - name: Configure sccache
+        run: |
+          echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884  # v10.3.0
+
+      - name: Build and install release wheel with maturin
+        run: |
+          uv venv --python "$(command -v python)" .venv
+          source .venv/bin/activate
+          uv pip install maturin
+          export PYO3_PYTHON="$(command -v python)"
+          maturin build --locked --release -i "$PYO3_PYTHON" -o "$RUNNER_TEMP/wheels"
+          uv pip install "$RUNNER_TEMP"/wheels/*.whl pytest
+          uv pip check
+
+      - name: Run targeted mutation checks
+        run: |
+          source .venv/bin/activate
+          python3 scripts/run_mutation_checks.py \
+            --fail-on-survivor \
+            --json-out mutation-report.json
+
+      - name: Upload mutation report artifact
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with:
+          name: ci-extended-mutation-report
+          path: mutation-report.json
+          retention-days: 14
+          if-no-files-found: error

@@ -1,0 +1,28 @@
+# Lychee external link checker configuration for WASP2 documentation.
+# Run weekly via .github/workflows/maintenance.yml (external-links job).
+
+no_progress = true
+max_retries = 3
+retry_wait_time = 2
+timeout = 20
+max_concurrency = 8
+scheme = ["http", "https"]
+include_verbatim = false
+include_mail = false
+
+exclude = [
+  '^https?://fonts\.googleapis\.com/?$',
+  '^https?://fonts\.gstatic\.com/?$',
+  '^https?://doi\.org/10\.1038/nmeth\.3582$',
+  '^https?://zenodo\.org/records/XXXXXXX$',
+  '\.git$',
+  '^https?://www\.w3\.org/2000/svg$',
+  '^https?://(localhost|127\.0\.0\.1)(:\d+)?(/.*)?$',
+]
+
+exclude_path = [
+  ".git",
+  "docs/build",
+  "rust/target",
+  "tests",
+]

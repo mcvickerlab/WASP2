@@ -13,11 +13,13 @@ Galaxy tool wrappers for WASP2 allele-specific analysis.
 
 ## Installation
 
-### From Galaxy Tool Shed
+### Distribution status
 
-```
-Search for "wasp2" in the Galaxy Tool Shed
-```
+These wrappers are maintained in this repository. Publication of the matching
+version in the Galaxy Tool Shed has not been verified; use the manual setup
+below when evaluating a candidate. The WASP2 package version requested by the
+wrappers must also be available in Bioconda before ordinary Galaxy dependency
+resolution can install it. Source version pins do not establish publication.
 
 ### Manual Installation
 
@@ -35,8 +37,13 @@ Search for "wasp2" in the Galaxy Tool Shed
 
 3. Install the wasp2 conda package:
 ```bash
-conda install -c bioconda wasp2
+conda install --strict-channel-priority -c conda-forge -c bioconda wasp2
 ```
+
+Counting and remapping filtering always use the required Rust backend. The
+wrappers do not offer a Python-backend checkbox. Bulk and single-cell counting
+require biallelic variants; the repository currently supplies only bulk Galaxy
+counting and analysis wrappers.
 
 ## Testing with Planemo
 

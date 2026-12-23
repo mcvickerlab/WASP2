@@ -2,6 +2,7 @@
 # WASP2 Documentation
 
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -29,6 +30,24 @@ author = "Aaron Ho, Jeff Jaureguy, McVicker Lab"
 with (Path(__file__).parents[2] / "rust" / "Cargo.toml").open("rb") as cargo_file:
     release = tomllib.load(cargo_file)["package"]["version"]
 version = ".".join(release.split(".")[:2])
+
+
+def _resolve_docs_announcement(release_version: str, repo_root: Path) -> str:
+    """Label documentation as pre-release unless tag v{release_version} exists."""
+    expected_tag = f"v{release_version}"
+    try:
+        tags = subprocess.check_output(
+            ["git", "tag", "-l", expected_tag],
+            cwd=repo_root,
+            stderr=subprocess.DEVNULL,
+            text=True,
+        ).splitlines()
+    except (OSError, subprocess.CalledProcessError):
+        tags = []
+    if expected_tag in (tag.strip() for tag in tags):
+        return f"WASP2 v{release_version} documentation"
+    return f"WASP2 v{release_version} (pre-release / unreleased)"
+
 
 # -- General configuration ---------------------------------------------------
 
@@ -92,13 +111,25 @@ html_theme_options = {
         },
     ],
     "use_edit_page_button": True,
-    "announcement": f"WASP2 v{release} documentation",
+    "announcement": _resolve_docs_announcement(release, Path(__file__).parents[2]),
 }
 
+try:
+    source_ref = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"],
+        cwd=Path(__file__).parents[2],
+        stderr=subprocess.DEVNULL,
+        text=True,
+    ).strip()
+except (OSError, subprocess.CalledProcessError):
+    source_ref = os.environ.get("READTHEDOCS_GIT_COMMIT_HASH") or os.environ.get("WASP2_DOCS_REF")
+
+# A source archive without verified provenance must not link to unrelated code.
+html_theme_options["use_edit_page_button"] = bool(source_ref)
 html_context = {
     "github_user": "mcvickerlab",
     "github_repo": "WASP2",
-    "github_version": "master",
+    "github_version": source_ref,
     "doc_path": "docs/source",
 }
 

@@ -209,6 +209,10 @@ def pytest_configure(config):
     config.addinivalue_line("markers", "integration: marks tests as integration tests")
     config.addinivalue_line("markers", "requires_plink2: marks tests that require plink2")
     config.addinivalue_line("markers", "requires_bcftools: marks tests that require bcftools")
+    config.addinivalue_line(
+        "markers",
+        "historical_reference: executes archived inference in NumPy 1.26.4 / SciPy 1.13.1",
+    )
 
 
 # ============================================================================
@@ -239,3 +243,19 @@ def skip_without_pgenlib():
 
     if importlib.util.find_spec("pgenlib") is None:
         pytest.skip("pgenlib not available")
+
+
+@pytest.fixture(autouse=True)
+def historical_reference_environment(request):
+    """The archived source alone does not identify its numerical runtime."""
+    if request.node.get_closest_marker("historical_reference") is None:
+        return
+    import numpy as np
+    import scipy
+
+    if (np.__version__, scipy.__version__) != ("1.26.4", "1.13.1"):
+        pytest.skip(
+            "Live archived inference requires NumPy 1.26.4 / SciPy 1.13.1; "
+            f"observed NumPy {np.__version__} / SciPy {scipy.__version__}. "
+            "Frozen-reference and independent production kernel checks remain enabled."
+        )

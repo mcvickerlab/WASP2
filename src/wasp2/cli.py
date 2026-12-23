@@ -10,10 +10,12 @@ This module provides centralized CLI output functions with:
 from __future__ import annotations
 
 import sys
+import textwrap
 from enum import IntEnum
 from typing import TYPE_CHECKING, Any
 
 from rich.console import Console
+from typer.core import TyperCommand
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -309,6 +311,39 @@ def print_version_info(
     table.add_row("Rust backend", rust_status_str)
 
     console.print(table)
+
+
+class GroupedHelpCommand(TyperCommand):
+    """Keep long option names intact while retaining Typer's help sections."""
+
+    def format_help(self, ctx: Any, formatter: Any) -> None:
+        # Rich tables truncate aliases at common terminal widths. Use the
+        # built-in definition list, which puts long flags on their own line.
+        self.format_usage(ctx, formatter)
+        self.format_help_text(ctx, formatter)
+        sections: dict[str, list[tuple[str, str]]] = {}
+        for param in self.get_params(ctx):
+            record = param.get_help_record(ctx)
+            if record is None:
+                continue
+            default = "Arguments" if param.param_type_name == "argument" else "Options"
+            section = getattr(param, "rich_help_panel", None) or default
+            sections.setdefault(section, []).append(record)
+        for title, records in sections.items():
+            with formatter.section(title):
+                # A list of aliases may exceed even a full terminal line.
+                indent = formatter.current_indent
+                wrapper = textwrap.TextWrapper(
+                    width=formatter.width,
+                    initial_indent=" " * indent,
+                    subsequent_indent=" " * indent,
+                    break_on_hyphens=False,
+                    break_long_words=False,
+                )
+                formatter.write_dl(
+                    [(wrapper.fill(label).lstrip(), help_) for label, help_ in records]
+                )
+        self.format_epilog(ctx, formatter)
 
 
 # CLI callbacks for Typer apps

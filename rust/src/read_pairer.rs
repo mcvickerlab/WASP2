@@ -9,7 +9,7 @@
 //! - Single-pass filtering (vs multiple if statements in Python)
 
 use rust_htslib::bam;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 // ============================================================================
 // Data Structures
@@ -53,7 +53,7 @@ pub struct ReadPairer {
     /// Key: read name (as bytes), Value: read record
     unpaired: FxHashMap<Vec<u8>, bam::Record>,
     /// Set of read names to discard (failed filters)
-    discard_set: std::collections::HashSet<Vec<u8>>,
+    discard_set: FxHashSet<Vec<u8>>,
     /// Statistics tracking
     stats: PairingStats,
     /// Whether to collect statistics
@@ -71,7 +71,7 @@ impl ReadPairer {
         Ok(Self {
             reader,
             unpaired: FxHashMap::default(),
-            discard_set: std::collections::HashSet::new(),
+            discard_set: FxHashSet::default(),
             stats: PairingStats::default(),
             track_stats: false,
             chrom: None,
@@ -144,15 +144,16 @@ impl ReadPairer {
         // Check filters
         if !self.passes_filters(&read) {
             if self.track_stats {
-                self.discard_set.insert(read.qname().to_vec());
+                let qname = read.qname();
+                if !self.discard_set.contains(qname) {
+                    self.discard_set.insert(qname.to_vec());
+                }
             }
             return None;
         }
 
-        let read_name = read.qname().to_vec();
-
-        // Check if mate already seen
-        if let Some(mate) = self.unpaired.remove(&read_name) {
+        // Check if mate already seen (lookup by slice before allocating key)
+        if let Some(mate) = self.unpaired.remove(read.qname()) {
             // Found mate! Yield pair in correct order (R1, R2)
             if self.track_stats {
                 self.stats.pairs_yielded += 1;
@@ -165,6 +166,7 @@ impl ReadPairer {
             }
         } else {
             // No mate yet, store for later
+            let read_name = read.qname().to_vec();
             self.unpaired.insert(read_name, read);
             None
         }
@@ -224,34 +226,57 @@ pub fn pair_reads_from_chromosome(
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    #[ignore] // Remove when implemented
-    fn test_read_pairer_basic() {
-        // TODO: Create test BAM file
-        // TODO: Pair reads
-        // TODO: Verify pairs are correct
-    }
+    use super::*;
+    use rust_htslib::bam::record::{Cigar, CigarString};
 
     #[test]
-    #[ignore]
-    fn test_read_pairer_stats() {
-        // TODO: Create test BAM with various read types
-        // TODO: Pair with statistics enabled
-        // TODO: Verify stats are accurate
-    }
+    fn test_read_pairer_orders_mates_and_tracks_stats() {
+        let dir = tempfile::tempdir().unwrap();
+        let bam_p = dir.path().join("dummy.bam");
+        let mut hdr = bam::Header::new();
+        hdr.push_record(
+            bam::header::HeaderRecord::new(b"SQ")
+                .push_tag(b"SN", "chr1")
+                .push_tag(b"LN", 1000),
+        );
+        {
+            let _w = bam::Writer::from_path(&bam_p, &hdr, bam::Format::Bam).unwrap();
+        }
 
-    #[test]
-    #[ignore]
-    fn test_filters() {
-        // TODO: Test each filter individually
-        // TODO: Verify discarded reads are counted correctly
-    }
+        let make = |name: &[u8], flag: u16, pos: i64| {
+            let mut r = bam::Record::new();
+            r.set(
+                name,
+                Some(&CigarString(vec![Cigar::Match(10)])),
+                b"ACGTACGTAC",
+                &[30; 10],
+            );
+            r.set_flags(flag);
+            r.set_tid(0);
+            r.set_pos(pos);
+            r
+        };
 
-    #[test]
-    #[ignore]
-    fn test_chromosome_specific() {
-        // TODO: Create BAM with multiple chromosomes
-        // TODO: Pair only chr10
-        // TODO: Verify only chr10 pairs returned
+        let mut pairer = ReadPairer::new(bam_p.to_str().unwrap())
+            .unwrap()
+            .with_stats();
+        // Arrive R2 first, then R1 -> must yield (R1, R2)
+        assert!(pairer.process_read(make(b"p1", 147, 200)).is_none());
+        let (r1, r2) = pairer.process_read(make(b"p1", 99, 100)).unwrap();
+        assert!(r1.is_first_in_template());
+        assert!(r2.is_last_in_template());
+        assert_eq!(r1.pos(), 100);
+        assert_eq!(r2.pos(), 200);
+
+        // Unmapped mate discarded, orphan mate not counted as missing if mate was discarded
+        assert!(pairer.process_read(make(b"p2", 4, 100)).is_none());
+        assert!(pairer.process_read(make(b"p2", 99, 100)).is_none());
+        // True orphan with no discarded mate
+        assert!(pairer.process_read(make(b"p3", 99, 300)).is_none());
+
+        pairer.finalize();
+        assert_eq!(pairer.stats().pairs_yielded, 1);
+        assert_eq!(pairer.stats().discard_unmapped, 1);
+        assert_eq!(pairer.stats().discard_missing_pair, 1);
     }
 }

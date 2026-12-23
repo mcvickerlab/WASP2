@@ -107,6 +107,8 @@ celerybeat.pid
 # Environments
 .env
 .venv*
+.pixi/
+pixi.lock
 env/
 venv/
 ENV/

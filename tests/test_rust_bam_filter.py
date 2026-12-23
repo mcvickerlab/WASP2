@@ -5,15 +5,11 @@ that Rust filter_bam_by_variants produces identical read sets to samtools.
 """
 
 import os
-import sys
 import tempfile
 from pathlib import Path
 
 import pysam
 import pytest
-
-# Add src to path for wasp2_rust import
-sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
 # Test data paths (existing validation benchmark)
 BENCHMARK_DIR = (

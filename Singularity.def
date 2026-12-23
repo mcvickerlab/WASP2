@@ -4,8 +4,8 @@
 # Version: keep in sync with rust/Cargo.toml (single source of truth)
 # Run scripts/check-version-consistency.sh to verify
 #
-# Build: singularity build wasp2.sif Singularity.def
-# Or pull directly: singularity pull docker://ghcr.io/mcvickerlab/wasp2:latest
+# Build: apptainer build wasp2.sif Singularity.def
+# Or pull directly: apptainer pull docker://ghcr.io/mcvickerlab/wasp2:PUBLISHED_TAG
 
 Bootstrap: docker
 From: ghcr.io/mcvickerlab/wasp2:1.5.0
@@ -13,7 +13,10 @@ From: ghcr.io/mcvickerlab/wasp2:1.5.0
 %labels
     Author Jeff Jaureguy <jeffpjaureguy@gmail.com>
     Version 1.5.0
+    License MIT
     Description WASP2: Allele-specific analysis of NGS data with Rust acceleration
+    org.opencontainers.image.source https://github.com/mcvickerlab/WASP2
+    org.opencontainers.image.licenses MIT
 
 %help
     WASP2 - Allele-Specific Analysis Pipeline
@@ -21,13 +24,13 @@ From: ghcr.io/mcvickerlab/wasp2:1.5.0
     This container provides tools for allele-specific analysis of NGS data:
 
     CLI Tools (each has subcommands - use --help for details):
-      wasp2-count    - Allele counting (count-variants, count-variants-sc)
+      wasp2-count    - Allele counting (count-variants, count-cohort, count-variants-sc)
       wasp2-map      - WASP mapping filter (make-reads, filter-remapped)
       wasp2-analyze  - Statistical analysis (find-imbalance, find-imbalance-sc, compare-imbalance)
 
     Usage Examples:
       singularity exec wasp2.sif wasp2-count --help
-      singularity exec wasp2.sif wasp2-map make-reads input.bam variants.vcf.gz
+      singularity exec wasp2.sif wasp2-map make-reads input.bam variants.vcf.gz --samples sample1
       singularity exec wasp2.sif wasp2-analyze find-imbalance counts.tsv -o results.tsv
 
     Nextflow Integration:
@@ -36,33 +39,13 @@ From: ghcr.io/mcvickerlab/wasp2:1.5.0
     Documentation: https://github.com/mcvickerlab/WASP2
 
 %environment
-    export LC_ALL=C
-    export PATH="/app/.venv/bin:/usr/local/bin:$PATH"
+    export LC_ALL=C.UTF-8
+    export LANG=C.UTF-8
 
 %runscript
+    if [ "$#" -eq 0 ]; then set -- wasp2-count --help; fi
     exec "$@"
 
 %test
-    wasp2-count --version
-    wasp2-map --version
-    wasp2-analyze --version
-    python -c "import wasp2_rust; print('Rust extension OK')"
-
-    # Data smoke test (if test data bundled in container)
-    if [ -f /opt/wasp2/test-data/sample1.bam ]; then
-        echo "Running data smoke test..."
-        wasp2-count count-variants \
-            /opt/wasp2/test-data/sample1.bam \
-            /opt/wasp2/test-data/variants.vcf.gz \
-            --samples SAMPLE1 \
-            --out /tmp/test_counts.tsv
-        if [ -s /tmp/test_counts.tsv ]; then
-            echo "Data smoke test PASSED"
-        else
-            echo "Data smoke test FAILED"
-            exit 1
-        fi
-        rm -f /tmp/test_counts.tsv
-    fi
-
-    echo "All tests passed!"
+    set -eu
+    /opt/wasp2/scripts/container_smoke_test.sh

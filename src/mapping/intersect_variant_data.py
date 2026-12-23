@@ -53,6 +53,24 @@ def vcf_to_bed(
     Returns:
         Path to output BED file as string
     """
+    if (
+        samples
+        and len(samples) > 1
+        and not include_indels
+        and Path(vcf_file).suffix.lower() == ".pgen"
+    ):
+        from wasp2.io.pgen_source import PGENSource
+
+        with PGENSource(str(vcf_file)) as source:
+            return str(
+                source.to_bed(
+                    Path(out_bed),
+                    samples=samples,
+                    biallelic_only=biallelic_only,
+                    multisample_mapping=True,
+                )
+            )
+
     # Use new unified interface with Rust VCF parser (5-6x faster than bcftools)
     # include_gt=True for mapping (needs genotypes for allele assignment)
     result = _variants_to_bed(
@@ -67,6 +85,34 @@ def vcf_to_bed(
         use_legacy=False,  # Use Rust VCF parser (5-6x faster than bcftools)
     )
     return str(result)
+
+
+def single_sample_snv_to_bed(
+    variants: str,
+    output: str,
+    sample: str,
+    is_phased: bool | None,
+    biallelic_only: bool,
+) -> dict[str, int]:
+    """Write the mapping BED with per-site genotype and phase-set information."""
+    if Path(variants).suffix.lower() == ".pgen":
+        from wasp2.io.pgen_source import PGENSource
+
+        counts = {"phased_hets": 0, "unphased_hets": 0}
+        with PGENSource(variants) as source:
+            source.to_bed(
+                Path(output),
+                samples=[sample],
+                biallelic_only=biallelic_only,
+                mapping_phase=is_phased,
+                mapping_counts=counts,
+            )
+        return counts
+
+    from wasp2_rust import single_sample_snv_bed
+
+    phased, unphased = single_sample_snv_bed(variants, output, sample, is_phased, biallelic_only)
+    return {"phased_hets": phased, "unphased_hets": unphased}
 
 
 def process_bam(
@@ -114,12 +160,17 @@ def process_bam(
 
     # Sort the remap BAM (Rust outputs unsorted)
     remap_bam_tmp = remap_bam + ".sorting.tmp"
-    subprocess.run(
-        ["samtools", "sort", "-@", str(threads), "-o", remap_bam_tmp, remap_bam], check=True
-    )
-    os.rename(remap_bam_tmp, remap_bam)
-
-    subprocess.run(["samtools", "index", "-@", str(threads), str(remap_bam)], check=True)
+    try:
+        subprocess.run(
+            ["samtools", "sort", "-@", str(threads), "-o", remap_bam_tmp, remap_bam], check=True
+        )
+        os.rename(remap_bam_tmp, remap_bam)
+        subprocess.run(["samtools", "index", "-@", str(threads), str(remap_bam)], check=True)
+    except FileNotFoundError as exc:
+        raise FileNotFoundError(
+            "samtools is required for BAM sorting/indexing/merging but was not found on PATH. "
+            "Install samtools (e.g., `mamba install -c bioconda samtools`)."
+        ) from exc
 
     return remap_bam
 

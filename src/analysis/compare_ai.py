@@ -1,4 +1,5 @@
 import logging
+import math
 from collections import namedtuple
 from collections.abc import Callable
 from itertools import combinations
@@ -10,11 +11,19 @@ import pandas as pd
 # AnnData for single-cell analysis
 from anndata import AnnData
 from numpy.typing import NDArray
-from scipy.optimize import OptimizeResult, minimize_scalar
-from scipy.stats import betabinom, chi2, false_discovery_control
+from scipy.optimize import OptimizeResult, brentq, minimize_scalar
+from scipy.stats import chi2, false_discovery_control
 
 # Local imports
-from .as_analysis import clamp_rho, opt_phased_new, opt_prob, opt_unphased_dp
+from .as_analysis import (
+    beta_binomial_logpmf,
+    clamp_rho,
+    opt_phased_new,
+    opt_prob,
+    opt_unphased_dp,
+    prepare_inference_counts,
+)
+from .as_analysis_sc import _assert_obs_cells_var_snps, _feature_counts
 
 logger = logging.getLogger(__name__)
 
@@ -88,6 +97,7 @@ def get_compared_imbalance(
     phased: bool = False,
     sample: str | None = None,
     groups: list[str] | None = None,
+    numeric_policy: str | None = None,
 ) -> dict[tuple[str, str], pd.DataFrame]:
     """
     Compare allelic imbalance between groups using shared SNPs.
@@ -100,33 +110,36 @@ def get_compared_imbalance(
     :param groups: List of groups to compare (if None, compare all)
     :return: Dict mapping (group1, group2) tuples to comparison DataFrames
     """
+    if numeric_policy is not None and numeric_policy not in {"original-csv", "centered"}:
+        raise ValueError("Unknown differential numeric policy")
+    _assert_obs_cells_var_snps(adata)
+
     # Failsafe in case preparse somehow misses these
     if sample is None:
         phased = False
 
     if groups is None:
-        groups = list(adata.var["group"].dropna().unique())
+        groups = list(adata.obs["group"].dropna().unique())
         logger.info("Comparing all combinations of available groups")
     elif len(groups) == 1:
         raise ValueError("Please provide 2 or more groups to compare.")
 
     # Process initial minimums for whole data dispersion
-    snp_cutoff: int = min_count + (2 * pseudocount)
+    # SNP eligibility removes zero-count observations; min_count applies per region.
+    snp_cutoff: int = 2 * pseudocount
 
-    ref_counts: NDArray[np.uint16] = (
-        adata.layers["ref"].sum(axis=1, dtype=np.uint16).T.A1 + pseudocount
+    ref_counts, n_counts = prepare_inference_counts(
+        adata.layers["ref"].sum(axis=0, dtype=np.uint64).T.A1,
+        adata.layers["alt"].sum(axis=0, dtype=np.uint64).T.A1,
+        pseudocount,
     )
-    alt_counts: NDArray[np.uint16] = (
-        adata.layers["alt"].sum(axis=1, dtype=np.uint16).T.A1 + pseudocount
-    )
-    n_counts: NDArray[np.uint16] = ref_counts + alt_counts
 
     # Calculate dispersion across dataset
-    def opt_disp(rho: float, ref_data: NDArray[np.uint16], n_data: NDArray[np.uint16]) -> float:
+    def opt_disp(rho: float, ref_data: NDArray[np.uint64], n_data: NDArray[np.uint64]) -> float:
         rho_safe = float(clamp_rho(rho))  # Prevent division by zero (Issue #228)
         return float(
             -np.sum(
-                betabinom.logpmf(
+                beta_binomial_logpmf(
                     ref_data,
                     n_data,
                     (0.5 * (1 - rho_safe) / rho_safe),
@@ -143,9 +156,10 @@ def get_compared_imbalance(
         )
     )
 
+    adata = _feature_counts(adata)
     if phased:
         gt_array: NDArray[np.uint8] | None = (
-            adata.obs[sample].str.split("|", n=1).str[0].to_numpy(dtype=np.uint8)
+            adata.var[sample].str.split("|", n=1).str[0].to_numpy(dtype=np.uint8)
         )
     else:
         gt_array = None
@@ -156,11 +170,13 @@ def get_compared_imbalance(
 
     for group_name in groups:
         # Subset by group
-        adata_sub = adata[:, adata.var["group"] == group_name]
+        adata_sub = adata[adata.obs["group"] == group_name, :]
 
-        ref_counts_group = adata_sub.layers["ref"].sum(axis=1, dtype=np.uint16).T.A1 + pseudocount
-        alt_counts_group = adata_sub.layers["alt"].sum(axis=1, dtype=np.uint16).T.A1 + pseudocount
-        n_counts_group = ref_counts_group + alt_counts_group
+        ref_counts_group, n_counts_group = prepare_inference_counts(
+            adata_sub.layers["ref"].sum(axis=0, dtype=np.uint64).T.A1,
+            adata_sub.layers["alt"].sum(axis=0, dtype=np.uint64).T.A1,
+            pseudocount,
+        )
 
         nonzero_idx = np.where(
             n_counts_group > snp_cutoff
@@ -194,7 +210,10 @@ def get_compared_imbalance(
 
         # Get shared snps -> get regions that meet cutoff
         shared_df = region_snp_df1[["region", "index", "N"]].merge(
-            region_snp_df2[["index", "N"]], on="index", suffixes=("1", "2")
+            region_snp_df2[["region", "index", "N"]],
+            on=["region", "index"],
+            suffixes=("1", "2"),
+            validate="one_to_one",
         )
 
         # Take into account pseudocounts added to total N
@@ -236,7 +255,14 @@ def get_compared_imbalance(
             continue
 
         df = compare_imbalance_between_groups(
-            disp, ref_counts1, n_counts1, ref_counts2, n_counts2, region_snp_dict, gt_array
+            disp,
+            ref_counts1,
+            n_counts1,
+            ref_counts2,
+            n_counts2,
+            region_snp_dict,
+            gt_array,
+            **({"numeric_policy": numeric_policy} if numeric_policy is not None else {}),
         )
 
         # Using a tuple as key
@@ -245,14 +271,76 @@ def get_compared_imbalance(
     return df_dict
 
 
+def _balanced_pair_log_likelihood(
+    disp: float,
+    ref1: NDArray[np.uint64],
+    n1: NDArray[np.uint64],
+    ref2: NDArray[np.uint64],
+    n2: NDArray[np.uint64],
+) -> float | None:
+    """Return the exact common optimum for two balanced single-marker groups."""
+    if len(ref1) != 1 or len(ref2) != 1:
+        return None
+    if 2 * int(ref1[0]) != int(n1[0]) or 2 * int(ref2[0]) != int(n2[0]):
+        return None
+    # Symmetry and concavity give mu = 1/2 for each group and their joint
+    # fit. Separate optimizer roundoff can create a spurious likelihood gain.
+    return -float(opt_prob(0.5, disp, ref1[0], n1[0]) + opt_prob(0.5, disp, ref2[0], n2[0]))
+
+
+def _centered_group_test(
+    disp: float, k1: int, n1: int, k2: int, n2: int
+) -> tuple[float, float, float, float, float, float]:
+    """Fit the common and separate means at one shared marker.
+
+    With positive adjusted counts the beta-binomial log likelihood is strictly
+    concave in the mean. Evaluate each gain relative to the common optimum
+    using rising factors so nearly equal log masses never have to be subtracted.
+    """
+    if not (0 < k1 < n1 and 0 < k2 < n2 and n1 + n2 <= 65535):
+        raise ValueError(
+            "Centered comparison requires positive adjusted counts and at most 65,535 combined votes"
+        )
+    rho = float(clamp_rho(disp))
+    step = rho / (1.0 - rho)
+    groups = ((k1, n1 - k1), (k2, n2 - k2))
+
+    def fit(observations: tuple[tuple[int, int], ...]) -> float:
+        def score(mu: float) -> float:
+            return math.fsum(
+                sign / (base + j * step)
+                for ref, alt in observations
+                for sign, base, count in ((1, mu, ref), (-1, 1 - mu, alt))
+                for j in range(count)
+            )
+
+        # The j=0 terms force opposite signs at these endpoints.
+        return float(brentq(score, 1e-15, 1.0 - 1e-15, xtol=1e-15))
+
+    common = fit(groups)
+    first, second = (fit((g,)) for g in groups)
+    gain = math.fsum(
+        math.log1p(sign * (mu - common) / (base + j * step))
+        for mu, (ref, alt) in zip((first, second), groups, strict=True)
+        for sign, base, count in ((1, common, ref), (-1, 1 - common, alt))
+        for j in range(count)
+    )
+    if not math.isfinite(gain) or gain < -1e-10:
+        raise ArithmeticError("Invalid centered differential likelihood gain")
+    gain = max(0.0, gain)
+    null = -float(opt_prob(common, rho, k1, n1) + opt_prob(common, rho, k2, n2))
+    return common, first, second, null, null + gain, math.erfc(math.sqrt(gain))
+
+
 def compare_imbalance_between_groups(
     disp: float,
-    ref_counts1: NDArray[np.uint16],
-    n_counts1: NDArray[np.uint16],
-    ref_counts2: NDArray[np.uint16],
-    n_counts2: NDArray[np.uint16],
+    ref_counts1: NDArray[np.uint64],
+    n_counts1: NDArray[np.uint64],
+    ref_counts2: NDArray[np.uint64],
+    n_counts2: NDArray[np.uint64],
     region_snp_dict: dict[str, tuple[int, ...]],
     gt_array: NDArray[np.uint8] | None = None,
+    numeric_policy: str | None = None,
 ) -> pd.DataFrame:
     """
     Compare allelic imbalance between two groups for shared regions.
@@ -272,14 +360,43 @@ def compare_imbalance_between_groups(
         tuple[str, int, float, float, float, float, float, float]
     ] = []  # Store imbalance results
 
-    # Compare allelic imbalance difference per region
+    if numeric_policy is not None and numeric_policy not in {"original-csv", "centered"}:
+        raise ValueError("Unknown differential numeric policy")
     for region, snp_list in region_snp_dict.items():
+        if numeric_policy == "centered":
+            if len(snp_list) != 1:
+                raise ValueError("Centered comparison requires one shared marker per region")
+            i = snp_list[0]
+            fit = _centered_group_test(
+                disp, int(ref_counts1[i]), int(n_counts1[i]), int(ref_counts2[i]), int(n_counts2[i])
+            )
+            group_results.append((region, 1, *fit))
+            continue
+        if numeric_policy is None and len(snp_list) == 1:
+            i = snp_list[0]
+            k1, n1, k2, n2 = (
+                int(ref_counts1[i]),
+                int(n_counts1[i]),
+                int(ref_counts2[i]),
+                int(n_counts2[i]),
+            )
+            if 0 < k1 < n1 and 0 < k2 < n2 and n1 + n2 <= 65535:
+                fit = _centered_group_test(disp, k1, n1, k2, n2)
+                group_results.append((region, 1, *fit))
+                continue
         # Get per region snps and counts
         region_ref1 = ref_counts1[snp_list,]
         region_n1 = n_counts1[snp_list,]
 
         region_ref2 = ref_counts2[snp_list,]
         region_n2 = n_counts2[snp_list,]
+
+        balanced = _balanced_pair_log_likelihood(
+            disp, region_ref1, region_n1, region_ref2, region_n2
+        )
+        if balanced is not None:
+            group_results.append((region, 1, 0.5, 0.5, 0.5, balanced, balanced, 1.0))
+            continue
 
         # Process which model we'll use to process likelihood per group
         like_func: Callable[..., Any]
@@ -402,12 +519,14 @@ def get_compared_imbalance_diff_snps(
     :param groups: List of groups to compare (if None, compare all)
     :return: Dict mapping (group1, group2) tuples to comparison DataFrames
     """
+    _assert_obs_cells_var_snps(adata)
+
     # Failsafe in case preparse somehow misses these
     if sample is None:
         phased = False
 
     if groups is None:
-        groups = list(adata.var["group"].dropna().unique())
+        groups = list(adata.obs["group"].dropna().unique())
         logger.info("Comparing all combinations of available groups")
     elif len(groups) == 1:
         raise ValueError("Please provide 2 or more groups to compare.")
@@ -415,30 +534,27 @@ def get_compared_imbalance_diff_snps(
     # Process initial minimums for whole data dispersion
     cutoff: int = min_count + (2 * pseudocount)
 
-    ref_counts: NDArray[np.uint16] = (
-        adata.layers["ref"].sum(axis=1, dtype=np.uint16).T.A1 + pseudocount
+    ref_counts, n_counts = prepare_inference_counts(
+        adata.layers["ref"].sum(axis=0, dtype=np.uint64).T.A1,
+        adata.layers["alt"].sum(axis=0, dtype=np.uint64).T.A1,
+        pseudocount,
     )
-    alt_counts: NDArray[np.uint16] = (
-        adata.layers["alt"].sum(axis=1, dtype=np.uint16).T.A1 + pseudocount
-    )
-
-    n_counts: NDArray[np.uint16] = ref_counts + alt_counts
     min_idx: tuple[NDArray[np.intp], ...] = np.where(
         n_counts >= cutoff
     )  # Get indices for min_count
 
-    ref_counts_filt: NDArray[np.uint16]
-    n_counts_filt: NDArray[np.uint16]
+    ref_counts_filt: NDArray[np.uint64]
+    n_counts_filt: NDArray[np.uint64]
     ref_counts_filt, n_counts_filt = ref_counts[min_idx], n_counts[min_idx]
 
     # Calculate dispersion across dataset
     def opt_disp_filt(
-        rho: float, ref_data: NDArray[np.uint16], n_data: NDArray[np.uint16]
+        rho: float, ref_data: NDArray[np.uint64], n_data: NDArray[np.uint64]
     ) -> float:
         rho_safe = float(clamp_rho(rho))  # Prevent division by zero (Issue #228)
         return float(
             -np.sum(
-                betabinom.logpmf(
+                beta_binomial_logpmf(
                     ref_data,
                     n_data,
                     (0.5 * (1 - rho_safe) / rho_safe),
@@ -458,6 +574,7 @@ def get_compared_imbalance_diff_snps(
         )
     )
 
+    adata = _feature_counts(adata)
     # process counts on a per group basis to avoid recalculating
     group_dict: dict[str, Any] = {}
     group_data = namedtuple(
@@ -466,11 +583,13 @@ def get_compared_imbalance_diff_snps(
 
     for group_name in groups:
         # Subset by group
-        adata_sub = adata[:, adata.var["group"] == group_name]
+        adata_sub = adata[adata.obs["group"] == group_name, :]
 
-        ref_counts_group = adata_sub.layers["ref"].sum(axis=1, dtype=np.uint16).T.A1 + pseudocount
-        alt_counts_group = adata_sub.layers["alt"].sum(axis=1, dtype=np.uint16).T.A1 + pseudocount
-        n_counts_group = ref_counts_group + alt_counts_group
+        ref_counts_group, n_counts_group = prepare_inference_counts(
+            adata_sub.layers["ref"].sum(axis=0, dtype=np.uint64).T.A1,
+            adata_sub.layers["alt"].sum(axis=0, dtype=np.uint64).T.A1,
+            pseudocount,
+        )
 
         min_idx_group = np.where(n_counts_group >= cutoff)  # Get indices for min_count
 
@@ -481,7 +600,7 @@ def get_compared_imbalance_diff_snps(
 
         if phased:
             phase_array = (
-                adata.obs.iloc[min_idx_group][sample]
+                adata.var.iloc[min_idx_group][sample]
                 .str.split("|", n=1)
                 .str[0]
                 .to_numpy(dtype=np.uint8)
@@ -526,12 +645,12 @@ def get_compared_imbalance_diff_snps(
 
 def compare_imbalance_between_groups_diff_snps(
     disp: float,
-    ref_counts1: NDArray[np.uint16],
-    n_counts1: NDArray[np.uint16],
+    ref_counts1: NDArray[np.uint64],
+    n_counts1: NDArray[np.uint64],
     phase_array1: NDArray[np.uint8] | None,
     region_snp_dict1: dict[str, tuple[int, ...]],
-    ref_counts2: NDArray[np.uint16],
-    n_counts2: NDArray[np.uint16],
+    ref_counts2: NDArray[np.uint64],
+    n_counts2: NDArray[np.uint64],
     phase_array2: NDArray[np.uint8] | None,
     region_snp_dict2: dict[str, tuple[int, ...]],
 ) -> pd.DataFrame:
@@ -572,6 +691,13 @@ def compare_imbalance_between_groups_diff_snps(
         snp_list2 = region_snp_dict2[region]
         region_ref2 = ref_counts2[snp_list2,]
         region_n2 = n_counts2[snp_list2,]
+
+        balanced = _balanced_pair_log_likelihood(
+            disp, region_ref1, region_n1, region_ref2, region_n2
+        )
+        if balanced is not None:
+            group_results.append((region, 1, 1, 0.5, 0.5, 0.5, balanced, balanced, 1.0))
+            continue
 
         if phased:
             assert phase_array1 is not None and phase_array2 is not None

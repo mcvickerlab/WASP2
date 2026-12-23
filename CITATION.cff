@@ -2,7 +2,7 @@
 # CITATION.cff - Citation File Format metadata for WASP2
 # Specification: https://citation-file-format.github.io/
 # Validates with: cffconvert --validate
-# Update when: version changes in pyproject.toml, authors change, or paper is published
+# Update when: version changes in rust/Cargo.toml, authors change, or paper is published
 cff-version: 1.2.0
 
 title: "WASP2"
@@ -19,11 +19,11 @@ authors:
     affiliation: "UC San Diego"
 
   # Institutional author - add individual contributors to authors list above if needed
-  - name: "McVicker Lab"
-    affiliation: "Salk Institute for Biological Studies"
+  - name: "McVicker Lab, Salk Institute for Biological Studies"
+    website: "https://mcvicker.salk.edu/"
 
 version: "1.5.0"
-date-released: "2026-07-14"
+date-released: "2026-12-23"
 license: MIT
 
 repository-code: "https://github.com/mcvickerlab/WASP2"
@@ -74,7 +74,7 @@ abstract: >-
 #   doi: "10.XXXX/XXXXX"
 
 # Zenodo Software DOI - uncomment when a versioned software release is archived
-# (Note: .zenodo.json in this repo is for the test dataset, not the software itself)
+# Root .zenodo.json describes the software release.
 # identifiers:
 #   - type: doi
 #     value: "10.5281/zenodo.XXXXXXX"

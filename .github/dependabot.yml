@@ -1,10 +1,10 @@
 version: 2
 updates:
-  # GitHub Actions SHA pinning — monthly grouped updates.
+  # GitHub Actions SHA pinning — weekly grouped updates.
   - package-ecosystem: "github-actions"
     directory: "/"
     schedule:
-      interval: "monthly"
+      interval: "weekly"
     cooldown:
       default-days: 7
       semver-major-days: 30
@@ -24,7 +24,7 @@ updates:
   - package-ecosystem: "pip"
     directory: "/"
     schedule:
-      interval: "monthly"
+      interval: "weekly"
     cooldown:
       default-days: 7
       semver-major-days: 30
@@ -44,7 +44,7 @@ updates:
   - package-ecosystem: "cargo"
     directory: "/rust"
     schedule:
-      interval: "monthly"
+      interval: "weekly"
     cooldown:
       default-days: 7
       semver-major-days: 30
@@ -59,3 +59,15 @@ updates:
       - "rust"
     commit-message:
       prefix: "deps(rust)"
+
+  # Keep the tested base-image digests current through normal review.
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      containers:
+        patterns: ["*"]
+    labels: ["dependencies", "containers"]
+    commit-message:
+      prefix: "deps(docker)"

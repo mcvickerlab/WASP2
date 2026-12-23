@@ -157,16 +157,7 @@ fn vcf_to_bed_from_reader<R: BufRead>(
         .read_header()
         .context("Failed to read VCF header")?;
 
-    // Get sample indices
-    // When include_genotypes=False, we only need to check one sample to determine
-    // if a variant passes filters (het_only, etc.) - no need to output duplicates
-    let all_sample_indices = get_sample_indices_from_header(&header, &config.samples)?;
-    let sample_indices = if !config.include_genotypes && all_sample_indices.len() > 1 {
-        // Only use first sample when not outputting genotypes to avoid duplicates
-        vec![all_sample_indices[0]]
-    } else {
-        all_sample_indices
-    };
+    let sample_indices = get_sample_indices_from_header(&header, &config.samples)?;
 
     eprintln!(
         "  Processing {} samples: {:?}",
@@ -180,22 +171,36 @@ fn vcf_to_bed_from_reader<R: BufRead>(
     let mut variant_count = 0;
     let mut total_records = 0;
 
-    for result in vcf_reader.records() {
-        let record = result.context("Failed to read VCF record")?;
+    let is_identity_samples = sample_indices.iter().enumerate().all(|(i, &idx)| i == idx);
+    let max_sample_idx = sample_indices.iter().copied().max();
+    let mut record = vcf::Record::default();
+    let mut genotypes: Vec<(smallvec::SmallVec<[Option<usize>; 2]>, bool)> =
+        Vec::with_capacity(sample_indices.len());
+    let mut int_buf = itoa::Buffer::new();
+
+    while vcf_reader
+        .read_record(&mut record)
+        .context("Failed to read VCF record")?
+        != 0
+    {
         total_records += 1;
 
-        if let Some(count) =
-            process_vcf_record(&record, &header, &sample_indices, config, &mut writer)?
-        {
+        if let Some(count) = process_vcf_record(
+            &record,
+            &sample_indices,
+            is_identity_samples,
+            max_sample_idx,
+            config,
+            &mut genotypes,
+            &mut int_buf,
+            &mut writer,
+        )? {
             variant_count += count;
         }
     }
 
     writer.flush()?;
-    eprintln!(
-        "  Processed {} records, wrote {} variants to BED",
-        total_records, variant_count
-    );
+    eprintln!("  Processed {total_records} records, wrote {variant_count} variants to BED");
 
     Ok(variant_count)
 }
@@ -204,37 +209,87 @@ fn vcf_to_bed_from_reader<R: BufRead>(
 // Record Processing (VCF)
 // ============================================================================
 
+#[inline]
+fn parse_raw_gt_field(
+    sample_src: &str,
+    gt_col_idx: usize,
+) -> (smallvec::SmallVec<[Option<usize>; 2]>, bool) {
+    if sample_src.is_empty() {
+        return (smallvec::SmallVec::new(), false);
+    }
+    let gt_raw = if gt_col_idx == 0 {
+        sample_src.split(':').next()
+    } else {
+        sample_src.split(':').nth(gt_col_idx)
+    };
+    let Some(gt_clean) = gt_raw else {
+        return (smallvec::SmallVec::new(), false);
+    };
+    if gt_clean == "." {
+        return (smallvec::SmallVec::new(), false);
+    }
+    // Fast path for the common 3-byte diploid VCF genotypes.
+    match gt_clean.as_bytes() {
+        [b'0', b'|', b'1'] => (smallvec::smallvec![Some(0), Some(1)], true),
+        [b'1', b'|', b'0'] => (smallvec::smallvec![Some(1), Some(0)], true),
+        [b'0', b'|', b'0'] => (smallvec::smallvec![Some(0), Some(0)], true),
+        [b'1', b'|', b'1'] => (smallvec::smallvec![Some(1), Some(1)], true),
+        [b'0', b'/', b'1'] => (smallvec::smallvec![Some(0), Some(1)], false),
+        [b'1', b'/', b'0'] => (smallvec::smallvec![Some(1), Some(0)], false),
+        [b'0', b'/', b'0'] => (smallvec::smallvec![Some(0), Some(0)], false),
+        [b'1', b'/', b'1'] => (smallvec::smallvec![Some(1), Some(1)], false),
+        [b'.', b'/', b'.'] => (smallvec::smallvec![None, None], false),
+        [b'.', b'|', b'.'] => (smallvec::smallvec![None, None], true),
+        _ => {
+            let is_phased = gt_clean.contains('|');
+            let alleles: smallvec::SmallVec<[Option<usize>; 2]> =
+                gt_clean.split(['|', '/']).map(|s| s.parse().ok()).collect();
+            (alleles, is_phased)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn process_vcf_record<W: Write>(
     record: &vcf::Record,
-    header: &vcf::Header,
     sample_indices: &[usize],
+    is_identity_samples: bool,
+    max_sample_idx: Option<usize>,
     config: &VcfToBedConfig,
+    genotypes: &mut Vec<(smallvec::SmallVec<[Option<usize>; 2]>, bool)>,
+    int_buf: &mut itoa::Buffer,
     writer: &mut W,
 ) -> Result<Option<usize>> {
+    use vcf::variant::record::samples::keys::key::GENOTYPE as GT_KEY;
     use vcf::variant::record::AlternateBases;
 
-    // Get reference bases - vcf::Record returns &str directly
-    let ref_allele = record.reference_bases().to_string();
+    // Borrow reference bases directly (&str, zero allocation)
+    let ref_allele = record.reference_bases();
 
-    // Get alternate bases
+    // Borrow ALT alleles into SmallVec (zero heap allocation for <= 4 ALTs)
     let alt_bases = record.alternate_bases();
-
-    // Collect all ALT alleles
-    let alt_alleles: Vec<String> = alt_bases
-        .iter()
-        .filter_map(|r| r.ok().map(|a| a.to_string()))
-        .collect();
+    let mut alt_alleles: smallvec::SmallVec<[&str; 4]> = smallvec::SmallVec::new();
+    for alt in alt_bases.iter().flatten() {
+        alt_alleles.push(alt);
+    }
 
     if alt_alleles.is_empty() {
         return Ok(None); // No valid ALT alleles
     }
 
     // Biallelic-only filter (equivalent to bcftools -m2 -M2): drop multi-allelic sites.
-    // The reference/alternate allelic-imbalance model is biallelic, and emitting each ALT
-    // of a multi-allelic site as a separate SNV yields near-duplicate sites that lose reads
-    // to the global per-chromosome read deduplication, undercounting their neighbors.
-    // Gated; default off retains the multi-allelic behavior.
     if config.biallelic_only && alt_alleles.len() > 1 {
+        return Ok(None);
+    }
+
+    // Early filter: skip records where no ALT allele meets SNP/indel length criteria
+    // BEFORE parsing any sample genotypes.
+    let ref_len = ref_allele.len();
+    let any_eligible_alt = alt_alleles.iter().any(|alt| {
+        let is_snp = ref_len == 1 && alt.len() == 1;
+        is_snp || (config.include_indels && ref_len.abs_diff(alt.len()) <= config.max_indel_len)
+    });
+    if !any_eligible_alt {
         return Ok(None);
     }
 
@@ -245,201 +300,136 @@ fn process_vcf_record<W: Write>(
         _ => return Ok(None),
     };
     let pos0 = pos - 1; // 0-based for BED
-
-    // Calculate end position (BED end is exclusive)
-    let end = pos0 + ref_allele.len();
+    let end = pos0 + ref_len;
 
     // Special case: when not filtering by het and not including genotypes,
     // output all variants regardless of sample genotypes (like bcftools --drop-genotypes)
     if !config.het_only && !config.include_genotypes {
         let mut written = 0;
-        for alt_allele in alt_alleles.iter() {
-            // Check SNP vs indel
-            let is_snp = ref_allele.len() == 1 && alt_allele.len() == 1;
-            if !is_snp && !config.include_indels {
+        for &alt_allele in &alt_alleles {
+            let is_snp = ref_len == 1 && alt_allele.len() == 1;
+            if !is_snp
+                && (!config.include_indels
+                    || ref_len.abs_diff(alt_allele.len()) > config.max_indel_len)
+            {
                 continue;
             }
-
-            // Check indel length
-            if !is_snp {
-                let len_diff =
-                    (ref_allele.len() as i32 - alt_allele.len() as i32).unsigned_abs() as usize;
-                if len_diff > config.max_indel_len {
-                    continue;
-                }
-            }
-
-            writeln!(
-                writer,
-                "{}\t{}\t{}\t{}\t{}",
-                chrom, pos0, end, ref_allele, alt_allele
-            )?;
+            writer.write_all(chrom.as_bytes())?;
+            writer.write_all(b"\t")?;
+            writer.write_all(int_buf.format(pos0).as_bytes())?;
+            writer.write_all(b"\t")?;
+            writer.write_all(int_buf.format(end).as_bytes())?;
+            writer.write_all(b"\t")?;
+            writer.write_all(ref_allele.as_bytes())?;
+            writer.write_all(b"\t")?;
+            writer.write_all(alt_allele.as_bytes())?;
+            writer.write_all(b"\n")?;
             written += 1;
         }
         return Ok(Some(written));
     }
 
-    // Process each sample for het filtering or genotype output
+    // Single-pass sample genotype extraction directly from raw FORMAT/sample slices
+    // (eliminates O(N^2) `samples.iter().nth(idx)` and `format!("{gt:?}")` allocations).
+    genotypes.clear();
     let samples = record.samples();
-    let mut written = 0;
-
-    for &sample_idx in sample_indices {
-        // Get genotype indices for this sample
-        let (gt_indices, is_phased) = get_genotype_indices(&samples, header, sample_idx)?;
-
-        if gt_indices.is_empty() || gt_indices.iter().any(|&i| i.is_none()) {
-            continue; // Skip missing genotypes
-        }
-
-        let gt_indices: Vec<usize> = gt_indices.iter().filter_map(|&i| i).collect();
-
-        // For multi-allelic sites, we output each heterozygous ALT allele separately
-        // This matches bcftools -g het behavior
-        for (alt_idx, alt_allele) in alt_alleles.iter().enumerate() {
-            let alt_index = alt_idx + 1; // ALT indices are 1-based (0 = REF)
-
-            // Check if this sample is heterozygous for this specific ALT
-            // Het means one allele is REF (0) and one is this ALT
-            let has_ref = gt_indices.contains(&0);
-            let has_this_alt = gt_indices.contains(&alt_index);
-            let is_het_for_this_alt = has_ref && has_this_alt;
-
-            // Also handle het between two different ALTs (e.g., 1/2)
-            // In this case, we should still output each ALT allele
-            let num_different_alleles = gt_indices
-                .iter()
-                .collect::<std::collections::HashSet<_>>()
-                .len();
-            let is_het_multi_alt = num_different_alleles > 1 && has_this_alt;
-
-            let is_het = is_het_for_this_alt || is_het_multi_alt;
-
-            // Filter het-only
-            if config.het_only && !is_het {
-                continue;
+    let gt_col_idx = samples.keys().iter().position(|k| k == GT_KEY);
+    if let Some(gt_col) = gt_col_idx {
+        if is_identity_samples {
+            for sample in samples.iter().take(sample_indices.len()) {
+                genotypes.push(parse_raw_gt_field(sample.as_ref(), gt_col));
             }
-
-            // Check SNP vs indel for this specific ALT
-            let is_snp = ref_allele.len() == 1 && alt_allele.len() == 1;
-            if !is_snp && !config.include_indels {
-                continue; // Skip indels if not requested
+            while genotypes.len() < sample_indices.len() {
+                genotypes.push((smallvec::SmallVec::new(), false));
             }
-
-            // Check indel length
-            if !is_snp {
-                let len_diff =
-                    (ref_allele.len() as i32 - alt_allele.len() as i32).unsigned_abs() as usize;
-                if len_diff > config.max_indel_len {
-                    continue;
+        } else if let Some(max_idx) = max_sample_idx {
+            let raw_samples: smallvec::SmallVec<[_; 16]> =
+                samples.iter().take(max_idx + 1).collect();
+            for &idx in sample_indices {
+                if let Some(sample) = raw_samples.get(idx) {
+                    genotypes.push(parse_raw_gt_field(sample.as_ref(), gt_col));
+                } else {
+                    genotypes.push((smallvec::SmallVec::new(), false));
                 }
             }
-
-            // Build genotype string (e.g., "A|G")
-            let gt_string =
-                build_genotype_string(&ref_allele, &alt_alleles, &gt_indices, is_phased);
-
-            // Write BED line
-            if config.include_genotypes {
-                writeln!(
-                    writer,
-                    "{}\t{}\t{}\t{}\t{}\t{}",
-                    chrom, pos0, end, ref_allele, alt_allele, gt_string
-                )?;
-            } else {
-                writeln!(
-                    writer,
-                    "{}\t{}\t{}\t{}\t{}",
-                    chrom, pos0, end, ref_allele, alt_allele
-                )?;
-            }
-
-            written += 1;
         }
+    } else {
+        for _ in 0..sample_indices.len() {
+            genotypes.push((smallvec::SmallVec::new(), false));
+        }
+    }
+
+    // Match archive bcftools selection: a single sample must be heterozygous;
+    // multiple selected samples use AC in 1..=2N-1, including opposite homozygotes.
+    if config.het_only {
+        let selected = if genotypes.len() == 1 {
+            let alleles = &genotypes[0].0;
+            !alleles.is_empty()
+                && alleles.iter().all(Option::is_some)
+                && alleles[1..].iter().any(|a| a != &alleles[0])
+        } else {
+            let alternate_count = genotypes
+                .iter()
+                .flat_map(|(alleles, _)| alleles.iter().flatten())
+                .filter(|&&allele| allele > 0)
+                .count();
+            alternate_count > 0 && alternate_count < 2 * genotypes.len()
+        };
+        if !selected {
+            return Ok(None);
+        }
+    }
+
+    let mut written = 0;
+    for (alt_idx, &alt_allele) in alt_alleles.iter().enumerate() {
+        if config.het_only && alt_alleles.len() > 1 {
+            let alt_index = alt_idx + 1;
+            if !genotypes
+                .iter()
+                .any(|(alleles, _)| alleles.contains(&Some(alt_index)))
+            {
+                continue;
+            }
+        }
+        let is_snp = ref_len == 1 && alt_allele.len() == 1;
+        if !is_snp
+            && (!config.include_indels || ref_len.abs_diff(alt_allele.len()) > config.max_indel_len)
+        {
+            continue;
+        }
+        writer.write_all(chrom.as_bytes())?;
+        writer.write_all(b"\t")?;
+        writer.write_all(int_buf.format(pos0).as_bytes())?;
+        writer.write_all(b"\t")?;
+        writer.write_all(int_buf.format(end).as_bytes())?;
+        writer.write_all(b"\t")?;
+        writer.write_all(ref_allele.as_bytes())?;
+        writer.write_all(b"\t")?;
+        writer.write_all(alt_allele.as_bytes())?;
+        if config.include_genotypes {
+            for (alleles, phased) in genotypes.iter() {
+                writer.write_all(b"\t")?;
+                if alleles.is_empty() {
+                    writer.write_all(b".")?;
+                } else {
+                    let sep = if *phased { b"|" } else { b"/" };
+                    for (j, allele) in alleles.iter().enumerate() {
+                        if j > 0 {
+                            writer.write_all(sep)?;
+                        }
+                        match allele {
+                            Some(v) => writer.write_all(int_buf.format(*v).as_bytes())?,
+                            None => writer.write_all(b".")?,
+                        }
+                    }
+                }
+            }
+        }
+        writer.write_all(b"\n")?;
+        written += 1;
     }
 
     Ok(Some(written))
-}
-
-/// Get genotype indices from sample (returns allele indices like [0, 1] for 0/1)
-fn get_genotype_indices(
-    samples: &vcf::record::Samples,
-    header: &vcf::Header,
-    sample_idx: usize,
-) -> Result<(Vec<Option<usize>>, bool)> {
-    use vcf::variant::record::samples::keys::key::GENOTYPE as GT_KEY;
-    use vcf::variant::record::samples::Sample as SampleTrait;
-
-    // Get sample at index
-    let sample = match samples.iter().nth(sample_idx) {
-        Some(s) => s,
-        None => return Ok((vec![], false)),
-    };
-
-    // Try to get GT field from sample
-    let gt_value = match sample.get(header, GT_KEY) {
-        Some(Ok(Some(v))) => v,
-        _ => return Ok((vec![], false)),
-    };
-
-    // Convert value to string via Debug format and extract genotype
-    // Note: noodles Value doesn't implement Display; Debug gives e.g. String("0|1")
-    let gt_string = format!("{:?}", gt_value);
-    let gt_clean = extract_genotype_string(&gt_string);
-
-    // Check for missing genotype
-    if gt_clean.contains('.') {
-        return Ok((vec![None], false));
-    }
-
-    // Parse genotype - format is "0|1", "0/1", etc.
-    let is_phased = gt_clean.contains('|');
-
-    let indices: Vec<Option<usize>> = gt_clean.split(['|', '/']).map(|s| s.parse().ok()).collect();
-
-    Ok((indices, is_phased))
-}
-
-/// Build genotype string from allele indices (e.g., [0, 1] -> "0|1")
-fn build_genotype_string(
-    _ref_allele: &str,
-    _alt_alleles: &[String],
-    gt_indices: &[usize],
-    is_phased: bool,
-) -> String {
-    // FIX #7 (scATAC phased-ASE): emit ALLELE-INDEX genotypes (e.g. "0|1" / "1|0" / "1|2") to
-    // match the analyzer's het-filter (run_analysis_sc expects 0|1 / 1|0) and the pre-v1.3.0
-    // format. Previously emitted nucleotide alleles (e.g. "A|G"), which made find-imbalance-sc
-    // detect zero het sites and crash. The ref/alt allele args are retained for call-site
-    // compatibility but no longer used.
-    let allele_strs: Vec<String> = gt_indices.iter().map(|&idx| idx.to_string()).collect();
-
-    allele_strs.join(if is_phased { "|" } else { "/" })
-}
-
-// ============================================================================
-// Genotype String Extraction
-// ============================================================================
-
-/// Extract genotype string from Debug format
-/// Handles formats like: Genotype(Genotype("0|1")), String("0|1"), "0|1"
-fn extract_genotype_string(debug_str: &str) -> String {
-    // Find the innermost quoted string
-    if let Some(start) = debug_str.rfind('"') {
-        if let Some(end) = debug_str[..start].rfind('"') {
-            return debug_str[end + 1..start].to_string();
-        }
-    }
-
-    // Fallback: try to find pattern like 0|1 or 0/1
-    for part in debug_str.split(|c: char| !c.is_ascii_digit() && c != '|' && c != '/' && c != '.') {
-        let trimmed = part.trim();
-        if !trimmed.is_empty() && (trimmed.contains('|') || trimmed.contains('/')) {
-            return trimmed.to_string();
-        }
-    }
-
-    // If all else fails, return as-is
-    debug_str.to_string()
 }
 
 // ============================================================================
@@ -501,6 +491,54 @@ mod tests {
         writeln!(vcf, "chr1\t400\t.\tAT\tA\t.\t.\t.\tGT\t0|1").unwrap(); // Deletion - skipped by default
         vcf.flush().unwrap();
         vcf
+    }
+
+    #[test]
+    fn test_selected_sample_site_filter_and_ordered_genotypes() {
+        let mut vcf = NamedTempFile::new().unwrap();
+        writeln!(vcf, "##fileformat=VCFv4.2\n##contig=<ID=chr1,length=1000>\n##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">\n#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tA\tB").unwrap();
+        let calls = [
+            ("0/0", "0|1"),
+            ("0|1", "0/0"),
+            ("0/0", "1|1"),
+            ("1/1", "1|1"),
+            ("0/.", "./1"),
+            ("1", "1"),
+            ("0/0", "0/0"),
+            ("./.", "0|1"),
+            ("1/1", "./."),
+        ];
+        for (i, (a, b)) in calls.iter().enumerate() {
+            writeln!(vcf, "chr1\t{}\t.\tA\tG\t.\tPASS\t.\tGT\t{a}\t{b}", i + 1).unwrap();
+        }
+        vcf.flush().unwrap();
+        // Archive uses --min-ac 1 --max-ac (2 * selected_samples - 1).
+        let expected_positions = [1, 2, 3, 5, 6, 8, 9];
+        for names in [["A", "B"], ["B", "A"]] {
+            for include_genotypes in [false, true] {
+                let output = NamedTempFile::new().unwrap();
+                let config = VcfToBedConfig {
+                    samples: Some(names.iter().map(|s| s.to_string()).collect()),
+                    include_genotypes,
+                    ..Default::default()
+                };
+                assert_eq!(
+                    vcf_to_bed(vcf.path(), output.path(), &config).unwrap(),
+                    expected_positions.len()
+                );
+                let text = std::fs::read_to_string(output.path()).unwrap();
+                for (line, &position) in text.lines().zip(&expected_positions) {
+                    let columns: Vec<_> = line.split('\t').collect();
+                    assert_eq!(columns[2], position.to_string());
+                    assert_eq!(columns.len(), if include_genotypes { 7 } else { 5 });
+                    if include_genotypes {
+                        let (a, b) = calls[position - 1];
+                        let expected = if names[0] == "A" { [a, b] } else { [b, a] };
+                        assert_eq!(&columns[5..], &expected);
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -687,5 +725,63 @@ mod tests {
             lines.iter().any(|l| l.contains("chr1\t299\t300\tG\tC")),
             "Missing multi-allelic het 0|2 for C"
         );
+    }
+
+    #[test]
+    fn test_vcf_to_bed_non_first_gt_column_and_missing_genotypes() {
+        let mut vcf = NamedTempFile::new().unwrap();
+        writeln!(vcf, "##fileformat=VCFv4.2").unwrap();
+        writeln!(vcf, "##contig=<ID=chr1,length=1000>").unwrap();
+        writeln!(
+            vcf,
+            "##FORMAT=<ID=DP,Number=1,Type=Integer,Description=\"Depth\">"
+        )
+        .unwrap();
+        writeln!(
+            vcf,
+            "##FORMAT=<ID=GT,Number=1,Type=String,Description=\"Genotype\">"
+        )
+        .unwrap();
+        writeln!(
+            vcf,
+            "##FORMAT=<ID=GQ,Number=1,Type=Integer,Description=\"GQ\">"
+        )
+        .unwrap();
+        writeln!(
+            vcf,
+            "#CHROM\tPOS\tID\tREF\tALT\tQUAL\tFILTER\tINFO\tFORMAT\tS1\tS2\tS3"
+        )
+        .unwrap();
+        // GT is second column (index 1)
+        writeln!(
+            vcf,
+            "chr1\t10\t.\tA\tG\t.\tPASS\t.\tDP:GT:GQ\t20:0|1:99\t15:.:0\t30:0/0:80"
+        )
+        .unwrap();
+        writeln!(
+            vcf,
+            "chr1\t20\t.\tC\tT\t.\tPASS\t.\tDP:GT:GQ\t20:1|1:99\t15:1|1:99\t30:1|1:99"
+        )
+        .unwrap();
+        writeln!(
+            vcf,
+            "chr1\t30\t.\tG\tA\t.\tPASS\t.\tDP:GQ\t20:99\t15:99\t30:99"
+        )
+        .unwrap();
+        vcf.flush().unwrap();
+
+        let bed = NamedTempFile::new().unwrap();
+        let config = VcfToBedConfig {
+            samples: Some(vec!["S3".into(), "S2".into(), "S1".into()]),
+            het_only: true,
+            include_indels: false,
+            max_indel_len: 10,
+            include_genotypes: true,
+            biallelic_only: true,
+        };
+        let count = vcf_to_bed(vcf.path(), bed.path(), &config).unwrap();
+        assert_eq!(count, 1);
+        let content = std::fs::read_to_string(bed.path()).unwrap();
+        assert_eq!(content, "chr1\t9\t10\tA\tG\t0/0\t.\t0|1\n");
     }
 }

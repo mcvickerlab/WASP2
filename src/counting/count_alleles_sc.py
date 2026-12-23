@@ -7,6 +7,8 @@ import os
 import timeit
 from collections import defaultdict
 from collections.abc import Iterator
+from dataclasses import dataclass
+from pathlib import Path
 
 import anndata as ad
 import numpy as np
@@ -15,12 +17,14 @@ import polars as pl
 from pysam.libcalignmentfile import AlignmentFile
 from scipy.sparse import csr_matrix
 
+from wasp2.contigs import validate_bam_contigs_against_names
+
 # Local imports
 from .count_alleles import find_read_aln_pos
 
 logger = logging.getLogger(__name__)
 
-# Try to import the Rust single-cell counter (optional; Python fallback always available)
+# The normal counting path requires Rust; Python is an explicit reference path.
 try:
     from wasp2_rust import BamCounterSC as _RustSC
 
@@ -34,12 +38,13 @@ def _sparse_from_counts(
     shape: tuple[int, int],
 ) -> csr_matrix:
     if not counts:
-        return csr_matrix(shape, dtype=np.uint16)
-    return csr_matrix(
-        (list(counts.values()), list(zip(*counts.keys()))),
-        shape=shape,
-        dtype=np.uint16,
-    )
+        return csr_matrix(shape, dtype=np.uint64)
+    n = len(counts)
+    keys = counts.keys()
+    rows = np.fromiter((k[0] for k in keys), dtype=np.int32, count=n)
+    cols = np.fromiter((k[1] for k in keys), dtype=np.int32, count=n)
+    data = np.fromiter(counts.values(), dtype=np.uint64, count=n)
+    return csr_matrix((data, (rows, cols)), shape=shape, dtype=np.uint64)
 
 
 class CountStatsSC:
@@ -112,14 +117,23 @@ def make_count_matrix(
     include_features : list[str] | None, optional
         Feature columns to include, by default None.
     use_rust : bool, optional
-        Use the Rust per-cell counter when available, by default True. Falls back
-        to the pure-Python ``count_bc_snp_alleles`` if the extension is missing.
+        Use the Rust per-cell counter, by default True. Raises ImportError when
+        the native extension is unavailable. Set False explicitly to use the
+        Python reference counter.
 
     Returns
     -------
     ad.AnnData
         AnnData object with count matrices in layers (ref, alt, other).
     """
+    if use_rust and not RUST_SC_AVAILABLE:
+        raise ImportError(
+            "Single-cell counting requires the wasp2_rust native extension. "
+            "Reinstall WASP2 using a compatible wheel or build the extension with "
+            "`maturin develop --release` from the source checkout. "
+            "The Python reference counter requires explicit use_rust=False."
+        )
+
     chrom_list = df.get_column("chrom").unique(maintain_order=True)
 
     # Add genotypes annotations
@@ -134,11 +148,16 @@ def make_count_matrix(
 
     snp_df = df.select(snp_df_cols).unique(maintain_order=True).with_row_index()
 
+    if not snp_df.is_empty() and Path(bam_file).is_file():
+        validate_bam_contigs_against_names(
+            bam_file,
+            chrom_list.to_list(),
+            right_label="variants",
+        )
+
     sc_counts = CountStatsSC()  # Class that holds total count data
 
-    rust_path = use_rust and RUST_SC_AVAILABLE
-
-    if rust_path:
+    if use_rust:
         start = timeit.default_timer()
         count_bc_snp_alleles_rust(
             bam_file=bam_file,
@@ -189,7 +208,7 @@ def make_count_matrix(
         layers={"ref": sparse_ref, "alt": sparse_alt, "other": sparse_other},
     )
 
-    adata.obs = snp_df.to_pandas()
+    adata.obs = pd.DataFrame(snp_df.to_dict(as_series=False))
     adata.obs["ref_count"] = adata.layers["ref"].sum(axis=1).T.A1
     adata.obs["alt_count"] = adata.layers["alt"].sum(axis=1).T.A1
 
@@ -212,7 +231,7 @@ def make_count_matrix(
         )
         if "region" not in feature_df.columns:
             feature_df = feature_df.with_columns(pl.col(feature_cols[0]).alias("region"))
-        adata.uns["feature"] = feature_df.to_pandas()
+        adata.uns["feature"] = pd.DataFrame(feature_df.to_dict(as_series=False))
 
         # region_snp_dict = dict(
         #     df.join(snp_df, on=["chrom", "pos", "ref", "alt"], how="left"
@@ -325,7 +344,7 @@ def count_bc_snp_alleles_rust(
 
     # Call Rust counter; min_qual=0 matches WASP2 behavior (no quality filtering)
     counter = _RustSC(bam_file)
-    coo = counter.count_bc_alleles(regions, bc_dict, 0, rust_threads)
+    coo, native_stats = counter.count_bc_alleles_with_stats(regions, bc_dict, 0, rust_threads)
 
     # Fill the COO results into the shared accumulators keyed by (snp_idx, bc_idx)
     for snp_idx, bc_idx, ref_count, alt_count, other_count in coo:
@@ -337,9 +356,19 @@ def count_bc_snp_alleles_rust(
         if other_count:
             sc_counts.other_count[key] += other_count
 
-    # Bookkeeping consistent with count_bc_snp_alleles (per-chrom num_snps).
-    for chrom, n in snp_df.group_by("chrom").len().iter_rows():
-        sc_counts.num_snps[chrom] += n
+    # Native diagnostics follow the same SNP-major encounter order as counting.
+    # No second BAM pass or Python reference recount is needed.
+    for chrom in snp_df.get_column("chrom").unique(maintain_order=True):
+        stats = native_stats[chrom]
+        for name, value in stats.items():
+            getattr(sc_counts, name)[chrom] += value
+
+
+@dataclass
+class _FragmentVote:
+    barcode: str
+    base: str
+    conflict: bool = False
 
 
 def count_bc_snp_alleles(
@@ -368,12 +397,13 @@ def count_bc_snp_alleles(
     bc_set = set()
 
     for idx, pos, ref, alt in snp_list:
+        # Defer each first call until both ends can be checked at this site.
+        votes: dict[tuple[int, str, str | None], _FragmentVote] = {}
+        invalid_mates = set()
+        is_snv = len(ref) == len(alt) == 1
         for read in bam.fetch(chrom, pos - 1, pos):
-            # If already counted allele or pair in read
-            if read.query_name in read_set:
-                sc_counts.reads_skipped_prev_counted[chrom] += 1
+            if read.is_unmapped or read.is_secondary or read.is_supplementary or read.is_duplicate:
                 continue
-
             # Check if there is a read barcode
             try:
                 read_bc = str(read.get_tag("CB"))
@@ -386,28 +416,39 @@ def count_bc_snp_alleles(
                 sc_counts.reads_skipped_barcode_no_index[chrom] += 1
                 continue
 
+            group = read.get_tag("RG") if read.has_tag("RG") else ""
+            fragment = (bc_dict[read_bc], group, read.query_name)
+            if fragment in read_set:
+                sc_counts.reads_skipped_prev_counted[chrom] += 1
+                continue
+
+            if is_snv and read.is_paired and read.is_read1 == read.is_read2:
+                invalid_mates.add(fragment)
+                continue
+            vote = votes.get(fragment)
+            if vote is not None:
+                sc_counts.reads_skipped_prev_counted[chrom] += 1
+                if not is_snv:
+                    continue
+
             seq = read.query_sequence
             if seq is None:
-                sc_counts.reads_skipped_no_sequence[chrom] += 1
+                if vote is None:
+                    sc_counts.reads_skipped_no_sequence[chrom] += 1
                 continue
 
             # Binary search for alignment position
             qpos = find_read_aln_pos(read, pos - 1)
             if qpos is None:
-                sc_counts.reads_skipped_no_aln_pos[chrom] += 1
+                if vote is None:
+                    sc_counts.reads_skipped_no_aln_pos[chrom] += 1
                 continue
 
             try:
-                if seq[qpos] == ref:
-                    sc_counts.ref_count[(idx, bc_dict[read_bc])] += 1
-                elif seq[qpos] == alt:
-                    sc_counts.alt_count[(idx, bc_dict[read_bc])] += 1
-                else:
-                    sc_counts.other_count[(idx, bc_dict[read_bc])] += 1
-
+                base = seq[qpos]
             except (TypeError, IndexError) as e:
-                # Narrow exception handling: only catch sequence access errors
-                # Log the actual exception for debugging unexpected errors
+                if vote is not None:
+                    continue
                 sc_counts.reads_skipped_seq_error[chrom] += 1
                 logger.debug(
                     "Skipping read %s: sequence access error at %s:%d (qpos=%s): %s",
@@ -418,10 +459,30 @@ def count_bc_snp_alleles(
                     e,
                 )
                 continue
+
+            if vote is None:
+                vote = votes[fragment] = _FragmentVote(read_bc, base)
+            elif base in (ref, alt):
+                if vote.base in (ref, alt) and base != vote.base:
+                    vote.conflict = True
+                vote.base = base
+
+        for fragment, vote in votes.items():
+            if fragment in invalid_mates:
+                continue
+            # A REF/ALT conflict consumes the fragment even without a count.
+            read_set.add(fragment)
+            if vote.conflict:
+                continue
+            key = (idx, fragment[0])
+            if vote.base == ref:
+                sc_counts.ref_count[key] += 1
+            elif vote.base == alt:
+                sc_counts.alt_count[key] += 1
             else:
-                read_set.add(read.query_name)
-                bc_set.add(read_bc)
-                sc_counts.reads_counted[chrom] += 1
+                sc_counts.other_count[key] += 1
+            bc_set.add(vote.barcode)
+            sc_counts.reads_counted[chrom] += 1
 
         sc_counts.num_snps[chrom] += 1  # Put here in case of error
     sc_counts.num_barcodes[chrom] = len(bc_set)  # Add unique barcodes

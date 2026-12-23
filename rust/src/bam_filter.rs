@@ -13,10 +13,9 @@
 //! 3. Stream BAM again, split to remap/keep based on name membership
 
 use anyhow::{Context, Result};
-use coitrees::{COITreeSortedQuerent, SortedQuerent};
-use rust_htslib::bam::ext::BamRecordExtensions;
+use coitrees::{COITree, COITreeSortedQuerent, IntervalTree, SortedQuerent};
 use rust_htslib::{bam, bam::Read as BamRead};
-use rustc_hash::{FxHashMap, FxHashSet};
+use rustc_hash::FxHashSet;
 use std::time::Instant;
 
 use crate::bam_intersect::{build_variant_store, VariantStore};
@@ -103,17 +102,17 @@ fn phase2_collect_remap_names(
     let header = bam.header().clone();
     let tid_to_name = build_tid_lookup(&header);
 
-    // Pre-allocate for expected ~10% overlap rate
-    // For 56M reads with ~10% overlap, ~5.6M unique names
+    // Reserve moderate initial capacity so small/medium BAMs stay cache-resident
+    // while large BAMs still grow in amortized O(1).
     let mut remap_names: FxHashSet<Vec<u8>> = FxHashSet::default();
-    remap_names.reserve(2_000_000);
+    remap_names.reserve(65_536);
 
-    // Create SortedQuerent per chromosome (2-5x faster for sorted BAM)
-    let mut querents: FxHashMap<String, COITreeSortedQuerent<u32, u32>> = store
-        .trees
-        .iter()
-        .map(|(k, v)| (k.clone(), SortedQuerent::new(v)))
-        .collect();
+    // Direct tid-indexed SortedQuerent + tree references avoid per-read String hashing.
+    let mut tid_querents: Vec<Option<(COITreeSortedQuerent<u32, u32>, &COITree<u32, u32>)>> =
+        tid_to_name
+            .iter()
+            .map(|chrom| store.trees.get(chrom).map(|t| (SortedQuerent::new(t), t)))
+            .collect();
 
     let mut processed = 0usize;
     let mut overlapping = 0usize;
@@ -124,32 +123,88 @@ fn phase2_collect_remap_names(
         result?;
         processed += 1;
 
-        if read.flags() & 0x4 != 0 {
+        if read.is_unmapped() || read.is_secondary() || read.is_supplementary() {
             continue;
         }
 
         let tid = read.tid();
-        if tid < 0 || tid as usize >= tid_to_name.len() {
+        if tid < 0 {
             continue;
         }
-
-        let chrom = &tid_to_name[tid as usize];
-
-        // Skip if no variants on this chromosome
-        let querent = match querents.get_mut(chrom) {
-            Some(q) => q,
-            None => continue,
+        let Some(Some((querent, tree))) = tid_querents.get_mut(tid as usize) else {
+            continue;
         };
 
-        // Read coordinates (0-based, half-open)
-        let read_start = read.pos();
-        let read_end = read.reference_end();
-
-        // Check for overlap with any variant
+        // Query contiguous non-RefSkip (non-'N') exon blocks directly from raw_cigar()
+        // without allocating a Vec<Cigar> per read. Block 0 uses SortedQuerent (monotonic
+        // with coordinate-sorted read.pos()); downstream spliced blocks query COITree
+        // directly so SortedQuerent's cursor never jumps ahead of subsequent reads.
+        let mut cur_ref: i64 = read.pos();
+        if cur_ref < 0 {
+            continue;
+        }
+        let mut block_start: Option<i64> = None;
+        let mut queried_first_block = false;
         let mut has_overlap = false;
-        querent.query(read_start as i32, read_end as i32 - 1, |_| {
-            has_overlap = true;
-        });
+
+        for &raw in read.raw_cigar() {
+            let op = raw & 0xF;
+            let len = (raw >> 4) as i64;
+            match op {
+                // M (0), D (2), = (7), X (8): consume reference within current exon block.
+                0 | 2 | 7 | 8 => {
+                    if len > 0 {
+                        if block_start.is_none() {
+                            block_start = Some(cur_ref);
+                        }
+                        cur_ref += len;
+                    }
+                }
+                // N (3, RefSkip): close current exon block and skip intron.
+                3 => {
+                    if let Some(bs) = block_start.take() {
+                        if cur_ref > bs {
+                            let s = bs as i32;
+                            let e = (cur_ref - 1) as i32;
+                            if !queried_first_block {
+                                queried_first_block = true;
+                                querent.query(s, e, |_| {
+                                    has_overlap = true;
+                                });
+                            } else {
+                                tree.query(s, e, |_| {
+                                    has_overlap = true;
+                                });
+                            }
+                            if has_overlap {
+                                break;
+                            }
+                        }
+                    }
+                    cur_ref += len;
+                }
+                // I (1), S (4), H (5), P (6): consume 0 reference bases.
+                _ => {}
+            }
+        }
+
+        if !has_overlap {
+            if let Some(bs) = block_start {
+                if cur_ref > bs {
+                    let s = bs as i32;
+                    let e = (cur_ref - 1) as i32;
+                    if !queried_first_block {
+                        querent.query(s, e, |_| {
+                            has_overlap = true;
+                        });
+                    } else {
+                        tree.query(s, e, |_| {
+                            has_overlap = true;
+                        });
+                    }
+                }
+            }
+        }
 
         if has_overlap {
             // Store read name (as bytes, no String allocation)
@@ -217,6 +272,12 @@ fn phase3_split_bam(
     while let Some(result) = bam.read(&mut record) {
         result?;
 
+        if !config.is_paired
+            && (record.is_unmapped() || record.is_secondary() || record.is_supplementary())
+        {
+            continue;
+        }
+
         // For paired-end: if THIS read's name is in the set, BOTH mates go to remap
         // This ensures pairs stay together
         if remap_names.contains(record.qname()) {
@@ -270,7 +331,7 @@ pub fn filter_bam_by_variants(
 
     // Phase 1: Build variant store (reuse from bam_intersect)
     let t0 = Instant::now();
-    eprintln!("Phase 1: Building variant store from {}...", bed_path);
+    eprintln!("Phase 1: Building variant store from {bed_path}...");
     let store = build_variant_store(bed_path)?;
     stats.phase1_ms = t0.elapsed().as_millis() as u64;
     eprintln!(
@@ -351,5 +412,140 @@ mod tests {
         assert_eq!(stats.remap_reads, 0);
         assert_eq!(stats.keep_reads, 0);
         assert_eq!(stats.unique_remap_names, 0);
+    }
+
+    #[test]
+    fn test_filter_bam_by_variants_raw_cigar_matches_spliced_exon_blocks() {
+        use rust_htslib::bam::{
+            record::{Cigar, CigarString},
+            Read as _,
+        };
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut header = bam::Header::new();
+        for ch in ["chr1", "chr2"] {
+            header.push_record(
+                bam::header::HeaderRecord::new(b"SQ")
+                    .push_tag(b"SN", ch)
+                    .push_tag(b"LN", 10_000),
+            );
+        }
+        let bam_p = dir.path().join("in.bam");
+        let bed_p = dir.path().join("vars.bed");
+        let remap_p = dir.path().join("remap.bam");
+        let keep_p = dir.path().join("keep.bam");
+
+        // Variants at chr1:120 and chr1:720; no variants on chr2
+        {
+            let mut bf = std::fs::File::create(&bed_p).unwrap();
+            writeln!(bf, "chr1\t120\t121\tA\tG\t0|1").unwrap();
+            writeln!(bf, "chr1\t720\t721\tC\tT\t0|1").unwrap();
+        }
+        {
+            let mut w = bam::Writer::from_path(&bam_p, &header, bam::Format::Bam).unwrap();
+            let make = |qn: &[u8], tid: i32, pos: i64, cigar: CigarString, flag: u16| {
+                let qlen: usize = cigar
+                    .iter()
+                    .map(|op| match op {
+                        Cigar::Match(l)
+                        | Cigar::Ins(l)
+                        | Cigar::SoftClip(l)
+                        | Cigar::Equal(l)
+                        | Cigar::Diff(l) => *l as usize,
+                        _ => 0,
+                    })
+                    .sum();
+                let mut r = bam::Record::new();
+                r.set(qn, Some(&cigar), &vec![b'A'; qlen], &vec![30u8; qlen]);
+                r.set_tid(tid);
+                r.set_pos(pos);
+                r.set_flags(flag);
+                r
+            };
+            // 1. Spliced pair whose intron skips chr1:120 (exon1: 50..90, N: 90..200, exon2: 200..240) -> KEEP
+            w.write(&make(
+                b"intron_skip",
+                0,
+                50,
+                CigarString(vec![
+                    Cigar::Match(40),
+                    Cigar::RefSkip(110),
+                    Cigar::Match(40),
+                ]),
+                99,
+            ))
+            .unwrap();
+            w.write(&make(
+                b"intron_skip",
+                0,
+                210,
+                CigarString(vec![Cigar::Match(40)]),
+                147,
+            ))
+            .unwrap();
+            // 2. Spliced read whose SECOND exon hits chr1:720 -> REMAP both mates
+            w.write(&make(
+                b"second_exon_hit",
+                0,
+                300,
+                CigarString(vec![
+                    Cigar::SoftClip(5),
+                    Cigar::Match(20),
+                    Cigar::RefSkip(380),
+                    Cigar::Match(40),
+                ]),
+                99,
+            ))
+            .unwrap();
+            w.write(&make(
+                b"second_exon_hit",
+                0,
+                800,
+                CigarString(vec![Cigar::Match(40)]),
+                147,
+            ))
+            .unwrap();
+            // 3. Read on chr2 (no variants) -> KEEP
+            w.write(&make(
+                b"no_var_chr2",
+                1,
+                100,
+                CigarString(vec![Cigar::Match(50)]),
+                99,
+            ))
+            .unwrap();
+        }
+
+        let stats = filter_bam_by_variants(
+            bam_p.to_str().unwrap(),
+            bed_p.to_str().unwrap(),
+            remap_p.to_str().unwrap(),
+            keep_p.to_str().unwrap(),
+            true,
+            1,
+        )
+        .unwrap();
+        assert_eq!(stats.unique_remap_names, 1);
+        assert_eq!(stats.remap_reads, 2);
+        assert_eq!(stats.keep_reads, 3);
+
+        let mut rr = bam::Reader::from_path(&remap_p).unwrap();
+        let remap_qns: Vec<Vec<u8>> = rr.records().map(|r| r.unwrap().qname().to_vec()).collect();
+        assert_eq!(
+            remap_qns,
+            vec![b"second_exon_hit".to_vec(), b"second_exon_hit".to_vec()]
+        );
+
+        let mut kr = bam::Reader::from_path(&keep_p).unwrap();
+        let keep_qns: Vec<Vec<u8>> = kr.records().map(|r| r.unwrap().qname().to_vec()).collect();
+        assert_eq!(
+            keep_qns,
+            vec![
+                b"intron_skip".to_vec(),
+                b"intron_skip".to_vec(),
+                b"no_var_chr2".to_vec(),
+            ]
+        );
     }
 }
